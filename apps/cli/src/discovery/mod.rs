@@ -114,6 +114,9 @@ pub enum Command {
         state: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Add the rpf9-*.lut pair in this directory first
+        #[arg(long)]
+        merge: Option<PathBuf>,
         #[arg(long)]
         overwrite: bool,
         #[arg(long)]
@@ -170,9 +173,10 @@ pub fn run(command: Command) -> Result<(), String> {
         Command::Export {
             state,
             output,
+            merge,
             overwrite,
             json,
-        } => export(&state, &output, overwrite, json),
+        } => export(&state, &output, merge.as_deref(), overwrite, json),
     }
 }
 
@@ -190,6 +194,7 @@ fn scan(
     max_directory_depth: usize,
     json: bool,
 ) -> Result<(), String> {
+    let baseline_dir = baseline;
     let baseline = match baseline {
         Some(directory) => Some(read_baseline(directory)?),
         None => None,
@@ -261,7 +266,7 @@ fn scan(
     })?;
     let mut exported = Vec::new();
     if let Some(directory) = lut {
-        exported = store.export(directory, overwrite)?;
+        exported = store.export(directory, overwrite, baseline_dir)?;
     }
     let document = summary(
         &store,
@@ -395,9 +400,15 @@ fn reconcile(state: &Path, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn export(state: &Path, output_dir: &Path, overwrite: bool, json: bool) -> Result<(), String> {
+fn export(
+    state: &Path,
+    output_dir: &Path,
+    merge: Option<&Path>,
+    overwrite: bool,
+    json: bool,
+) -> Result<(), String> {
     let store = Store::open(state, None, false)?;
-    let files = store.export(output_dir, overwrite)?;
+    let files = store.export(output_dir, overwrite, merge)?;
     let values: Vec<Value> = files
         .iter()
         .map(|file| {
@@ -746,7 +757,7 @@ mod tests {
     fn empty_output_directories_are_created() {
         let temp = tempfile::tempdir().unwrap();
         let store = Store::open(&temp.path().join("s.sqlite"), Some(Path::new("r")), true).unwrap();
-        let files = store.export(&temp.path().join("lut"), false).unwrap();
+        let files = store.export(&temp.path().join("lut"), false, None).unwrap();
         assert_eq!(files.len(), 2);
         assert!(temp.path().join("lut/rpf9-hash64.lut").is_file());
     }

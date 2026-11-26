@@ -91,7 +91,7 @@ CREATE TABLE IF NOT EXISTS hash (
     row_type   INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS hash_identity ON hash(run, namespace, value, entry, method, field);
+CREATE UNIQUE INDEX IF NOT EXISTS hash_identity ON hash(run, namespace, value, entry, method, field);
 
 CREATE TABLE IF NOT EXISTS candidate (
     id        INTEGER PRIMARY KEY,
@@ -274,6 +274,7 @@ impl Store {
             .map_err(|err| format!("cannot set the checkpoint interval: {err}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| format!("cannot create the state schema: {err}"))?;
+        ensure_hash_identity(&conn)?;
         let version: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| {
                 row.get(0)
@@ -321,6 +322,7 @@ impl Store {
             .map_err(|err| format!("cannot open an in-memory database: {err}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| format!("cannot create the state schema: {err}"))?;
+        ensure_hash_identity(&conn)?;
         conn.execute(
             "INSERT INTO meta (key, value) VALUES ('schema', ?1)",
             params![SCHEMA_VERSION.to_string()],
@@ -977,7 +979,15 @@ impl Store {
 
     /// Writes the canonical LUT pair: every discovered key, with the names a
     /// verified match established.
-    pub fn export(&self, directory: &Path, overwrite: bool) -> Result<Vec<ExportFile>, String> {
+    ///
+    /// With `merge`, the LUT pair in that directory is added first, so a key
+    /// or name an earlier scan established is never dropped by this one.
+    pub fn export(
+        &self,
+        directory: &Path,
+        overwrite: bool,
+        merge: Option<&Path>,
+    ) -> Result<Vec<ExportFile>, String> {
         fs::create_dir_all(directory)
             .map_err(|err| format!("cannot create {}: {err}", directory.display()))?;
         let mut files = Vec::new();
@@ -1036,6 +1046,18 @@ impl Store {
                 }
             }
             drop(statement);
+            if let Some(merge) = merge {
+                let path = merge.join(format!("rpf9-{namespace}.lut"));
+                if path.is_file() {
+                    let previous = lforge_rage9::rpf::names::Lut::read(&path)
+                        .map_err(|err| format!("{}: {err}", path.display()))?;
+                    for entry in previous.entries() {
+                        names.push((entry.hash, entry.name.clone()));
+                    }
+                    keys.extend(previous.unnamed().iter().copied());
+                    keys.extend(previous.entries().iter().map(|entry| entry.hash));
+                }
+            }
             let table = lforge_rage9::rpf::names::Lut::with_unnamed(class, names, keys)
                 .map_err(|err| err.to_string())?;
             let path = directory.join(format!("rpf9-{namespace}.lut"));
@@ -1093,6 +1115,39 @@ fn parse_key(value: &str, class: Class) -> Option<Key> {
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+/// A state file written by an earlier build can hold a `hash_identity` index
+/// without its uniqueness constraint. The index is repaired once, after
+/// exact duplicate rows are collapsed.
+fn ensure_hash_identity(conn: &Connection) -> Result<(), String> {
+    let mut statement = conn
+        .prepare("PRAGMA index_list('hash')")
+        .map_err(|err| format!("cannot list the hash indexes: {err}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+        })
+        .map_err(|err| format!("cannot read the hash indexes: {err}"))?;
+    let mut unique = false;
+    for row in rows {
+        let (name, is_unique) = row.map_err(|err| format!("cannot read an index: {err}"))?;
+        if name == "hash_identity" && is_unique == 1 {
+            unique = true;
+        }
+    }
+    if unique {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS hash_identity;
+         DELETE FROM hash WHERE id NOT IN
+           (SELECT MIN(id) FROM hash
+            GROUP BY run, namespace, value, entry, method, field);
+         CREATE UNIQUE INDEX hash_identity
+           ON hash(run, namespace, value, entry, method, field);",
+    )
+    .map_err(|err| format!("cannot repair the hash identity index: {err}"))
 }
 
 fn find_unfinished(conn: &Connection) -> Result<Option<RunRow>, String> {

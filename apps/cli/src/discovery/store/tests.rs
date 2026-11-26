@@ -191,7 +191,7 @@ fn export_writes_every_key_and_only_verified_names() {
         )
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let files = store.export(temp.path(), false).unwrap();
+    let files = store.export(temp.path(), false, None).unwrap();
     let file = files
         .iter()
         .find(|file| file.namespace == "hash64")
@@ -221,7 +221,7 @@ fn a_key32_name_needs_a_class_verified_row_type() {
         )
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
-    let files = store.export(temp.path(), false).unwrap();
+    let files = store.export(temp.path(), false, None).unwrap();
     let file = files.iter().find(|file| file.namespace == "key32").unwrap();
     assert_eq!(file.named, 0, "type 0 is not a key32 class");
 
@@ -233,7 +233,7 @@ fn a_key32_name_needs_a_class_verified_row_type() {
             &[NewHash::stored(key, "rpf_row", Some(255))],
         )
         .unwrap();
-    let files = store.export(temp.path(), true).unwrap();
+    let files = store.export(temp.path(), true, None).unwrap();
     let file = files.iter().find(|file| file.namespace == "key32").unwrap();
     assert_eq!(file.named, 1);
 }
@@ -316,6 +316,45 @@ fn state_survives_reopening_the_file() {
     assert_eq!(stats.matched_strings, 1);
     assert_eq!(stats.entries_scanned, 1);
     assert_eq!(stats.archives_completed, 1);
+}
+
+#[test]
+fn export_merges_a_previous_lut_instead_of_dropping_it() {
+    use lforge_rage9::rpf::names::Lut;
+
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let discovered = hash64_of("levels/props/a");
+    store
+        .add_batch(
+            entry,
+            &[text("levels/props/a.rpf", "value")],
+            &[NewHash::stored(discovered, "rpf_row", Some(0))],
+        )
+        .unwrap();
+    let previous_named = hash64_of("levels/previous/b");
+    let previous_unnamed = Key::Hash64(0x1111_2222_3333_4444);
+    let previous = Lut::with_unnamed(
+        Class::Hash64,
+        [(previous_named, "levels/previous/b.rpf".to_string())],
+        [previous_unnamed],
+    )
+    .unwrap();
+    let merge = tempfile::tempdir().unwrap();
+    std::fs::write(merge.path().join("rpf9-hash64.lut"), previous.to_text()).unwrap();
+    let output = tempfile::tempdir().unwrap();
+    let files = store
+        .export(output.path(), false, Some(merge.path()))
+        .unwrap();
+    let file = files
+        .iter()
+        .find(|file| file.namespace == "hash64")
+        .unwrap();
+    assert_eq!(file.keys, 3);
+    let text = std::fs::read_to_string(&file.path).unwrap();
+    assert!(text.contains("levels/props/a.rpf"), "{text}");
+    assert!(text.contains("levels/previous/b.rpf"), "{text}");
+    assert!(text.contains(&previous_unnamed.canonical()), "{text}");
 }
 
 #[test]
