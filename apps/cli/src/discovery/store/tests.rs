@@ -4,7 +4,7 @@ fn store() -> Store {
     Store::in_memory().unwrap()
 }
 
-fn text<'a>(text: &'a str, origin: &'a str) -> TextCandidate<'a> {
+pub(super) fn text<'a>(text: &'a str, origin: &'a str) -> TextCandidate<'a> {
     TextCandidate {
         text,
         origin,
@@ -12,9 +12,23 @@ fn text<'a>(text: &'a str, origin: &'a str) -> TextCandidate<'a> {
     }
 }
 
+pub(super) fn entry(store: &mut Store, archive_name: &str, ordinal: i64) -> i64 {
+    new_entry(store, archive_name, ordinal)
+}
+
+pub(super) fn hash64(text: &str) -> Key {
+    hash64_of(text)
+}
+
+pub(super) fn stored(key: Key) -> NewHash {
+    NewHash::stored(key, "rpf_row", Some(0))
+}
+
 /// A fresh entry in a fresh archive, and its identity.
 fn new_entry(store: &mut Store, archive_name: &str, ordinal: i64) -> i64 {
-    let (archive, _) = store.ensure_archive(archive_name, "test", 0, None).unwrap();
+    let (archive, _) = store
+        .ensure_archive(archive_name, "test", 0, None, false, None)
+        .unwrap();
     store.begin_archive(archive).unwrap();
     store
         .record_entry(
@@ -197,7 +211,9 @@ fn export_writes_every_key_and_only_verified_names() {
         .find(|file| file.namespace == "hash64")
         .unwrap();
     assert_eq!(file.keys, 2);
-    assert_eq!(file.named, 1);
+    assert_eq!(file.named_keys, 1);
+    assert_eq!(file.name_records, 1);
+    assert_eq!(file.string_records, 0);
     assert_eq!(file.unnamed, 1);
     let text = std::fs::read_to_string(&file.path).unwrap();
     assert!(text.contains("levels/props/a"), "{text}");
@@ -209,7 +225,7 @@ fn export_writes_every_key_and_only_verified_names() {
 }
 
 #[test]
-fn a_key32_name_needs_a_class_verified_row_type() {
+fn a_key32_name_needs_a_class_verified_row() {
     let mut store = store();
     let entry = new_entry(&mut store, "a.rpf", 0);
     let key = key32_of("levels/props/a");
@@ -217,13 +233,14 @@ fn a_key32_name_needs_a_class_verified_row_type() {
         .add_batch(
             entry,
             &[text("levels/props/a", "value")],
-            &[NewHash::stored(key, "rpf_row", Some(0))],
+            &[NewHash::unclassified(32, key.value(), "rpf_row", Some(0))],
         )
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let files = store.export(temp.path(), false, None).unwrap();
     let file = files.iter().find(|file| file.namespace == "key32").unwrap();
-    assert_eq!(file.named, 0, "type 0 is not a key32 class");
+    assert_eq!(file.keys, 0, "an unverified column is not a key32 key");
+    assert_eq!(store.stats().unwrap().unclassified_values, 1);
 
     let second = new_entry(&mut store, "b.rpf", 0);
     store
@@ -235,19 +252,23 @@ fn a_key32_name_needs_a_class_verified_row_type() {
         .unwrap();
     let files = store.export(temp.path(), true, None).unwrap();
     let file = files.iter().find(|file| file.namespace == "key32").unwrap();
-    assert_eq!(file.named, 1);
+    assert_eq!(file.named_keys, 1);
 }
 
 #[test]
 fn a_completed_archive_is_not_reported_as_pending() {
     let mut store = store();
-    let (archive, complete) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+    let (archive, complete) = store
+        .ensure_archive("a.rpf", "rpf9", 0, None, true, None)
+        .unwrap();
     assert!(!complete);
     store.begin_archive(archive).unwrap();
     store
         .finish_archive(archive, status::COMPLETE_WITH_FAILURES, None, 3, 100)
         .unwrap();
-    let (same, complete) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+    let (same, complete) = store
+        .ensure_archive("a.rpf", "rpf9", 0, None, true, None)
+        .unwrap();
     assert_eq!(same, archive);
     assert!(complete);
     let stats = store.stats().unwrap();
@@ -271,7 +292,10 @@ fn retry_resets_failed_archives_and_entries() {
             None,
         )
         .unwrap();
-    let archive = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap().0;
+    let archive = store
+        .ensure_archive("a.rpf", "rpf9", 0, None, false, None)
+        .unwrap()
+        .0;
     store
         .finish_archive(archive, status::FAILED, Some("bad"), 0, 0)
         .unwrap();
@@ -287,8 +311,10 @@ fn state_survives_reopening_the_file() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("state.sqlite");
     {
-        let mut store = Store::open(&path, Some(Path::new("root")), true).unwrap();
-        let (archive, _) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+        let mut store = Store::open(&path, Some(Path::new("root")), true, true).unwrap();
+        let (archive, _) = store
+            .ensure_archive("a.rpf", "rpf9", 0, None, false, None)
+            .unwrap();
         store.begin_archive(archive).unwrap();
         let entry = store
             .record_entry(archive, 0, "row", None, Some(0), "a.rpf#0", Some(1))
@@ -311,7 +337,7 @@ fn state_survives_reopening_the_file() {
             .finish_archive(archive, status::COMPLETE, None, 1, 1)
             .unwrap();
     }
-    let reopened = Store::open(&path, Some(Path::new("root")), false).unwrap();
+    let reopened = Store::open(&path, Some(Path::new("root")), false, false).unwrap();
     let stats = reopened.stats().unwrap();
     assert_eq!(stats.matched_strings, 1);
     assert_eq!(stats.entries_scanned, 1);

@@ -20,10 +20,10 @@ use lforge_binary::Source;
 use lforge_core::archive::{self, Format, Identified};
 use lforge_core::zip as zip_archive;
 use lforge_rage9::rpf::metadata::Entry;
-use lforge_rage9::rpf::names::Key;
+use lforge_rage9::rpf::names::{Class, Key};
 
 use super::scan::{self, Input, ScanLimits};
-use super::store::{NewHash, Store, status};
+use super::store::{InputIdentity, NewHash, Store, status};
 use crate::native::{self, Alternates};
 
 /// The metadata area one archive may have.
@@ -93,6 +93,33 @@ impl Failure {
     }
 }
 
+/// The key class an RPF row type establishes for its name columns. Only the
+/// types the research verified are assigned; every other type keeps its raw
+/// values as `unclassified` evidence, because the namespace of those columns
+/// is not established.
+fn row_class(type_id: Option<u8>) -> Option<Class> {
+    match type_id {
+        Some(0) => Some(Class::Hash64),
+        Some(11 | 14 | 255) => Some(Class::Key32),
+        _ => None,
+    }
+}
+
+/// The identity of a root file, used to notice a changed input.
+fn input_identity(path: &Path) -> Option<InputIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(InputIdentity {
+        size: metadata.len(),
+        mtime,
+    })
+}
+
 pub struct Walker<'a> {
     store: &'a mut Store,
     limits: Limits,
@@ -157,9 +184,14 @@ impl<'a> Walker<'a> {
             Ok(format) => format.name(),
             Err(_) => "unknown",
         };
-        let (id, complete) =
-            self.store
-                .ensure_archive(logical, format_name, depth, parent_entry)?;
+        let (id, complete) = self.store.ensure_archive(
+            logical,
+            format_name,
+            depth,
+            parent_entry,
+            depth == 0,
+            input_identity(path),
+        )?;
         if complete {
             return Ok(());
         }
@@ -265,11 +297,20 @@ impl<'a> Walker<'a> {
                 None,
             )?;
             let mut hashes = Vec::new();
+            let class = row_class(type_id);
             if let Ok(Some(hash)) = entry.name_hash {
-                hashes.push(NewHash::stored(Key::Hash64(hash), "rpf_row", type_id));
+                hashes.push(match class {
+                    Some(Class::Hash64) => NewHash::stored(Key::Hash64(hash), "rpf_row", type_id),
+                    _ => NewHash::unclassified(64, hash, "rpf_row", type_id),
+                });
             }
-            if let Ok(Some(key)) = entry.name_key {
-                hashes.push(NewHash::stored(Key::Key32(key), "rpf_row", type_id));
+            if let Ok(Some(key)) = entry.name_key
+                && key != 0
+            {
+                hashes.push(match class {
+                    Some(Class::Key32) => NewHash::stored(Key::Key32(key), "rpf_row", type_id),
+                    _ => NewHash::unclassified(32, u64::from(key), "rpf_row", type_id),
+                });
             }
             let discovered = hashes.len() as u64;
             let state = native::contents_state(

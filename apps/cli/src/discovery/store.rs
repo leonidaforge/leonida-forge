@@ -16,14 +16,17 @@ use std::fs;
 use std::path::Path;
 
 use lforge_rage9::rpf::names::{
-    Class, HashCandidate, Key, candidate_variants, hash_variant, path_like,
+    Class, HashCandidate, Key, candidate_variants, hash_variant, path_like, relative_path,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema of every document this command writes.
 pub const DOCUMENT_SCHEMA: &str = "leonida-forge.discovery/1";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// The extraction and matching rules that a checkpoint depends on. A run
+/// recorded with another value is invalidated before it is extended.
+pub const PIPELINE_VERSION: i64 = 2;
 
 const SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
@@ -34,11 +37,15 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 
 CREATE TABLE IF NOT EXISTS run (
-    id          INTEGER PRIMARY KEY,
-    root        TEXT NOT NULL,
-    started_at  TEXT NOT NULL,
-    finished_at TEXT,
-    status      TEXT NOT NULL
+    id                 INTEGER PRIMARY KEY,
+    root               TEXT NOT NULL,
+    started_at         TEXT NOT NULL,
+    finished_at        TEXT,
+    status             TEXT NOT NULL,
+    active_seconds     REAL NOT NULL DEFAULT 0,
+    pipeline           INTEGER NOT NULL DEFAULT 0,
+    roots              TEXT NOT NULL DEFAULT '',
+    inventory_complete INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS archive (
@@ -53,10 +60,26 @@ CREATE TABLE IF NOT EXISTS archive (
     entries        INTEGER NOT NULL DEFAULT 0,
     bytes          INTEGER NOT NULL DEFAULT 0,
     updated_at     TEXT NOT NULL,
+    root           INTEGER NOT NULL DEFAULT 0,
+    input_size     INTEGER,
+    input_mtime    INTEGER,
     UNIQUE (run, logical_path)
 );
 
 CREATE INDEX IF NOT EXISTS archive_parent ON archive(run, parent_entry);
+CREATE INDEX IF NOT EXISTS archive_root ON archive(run, root, status);
+
+CREATE TABLE IF NOT EXISTS root_input (
+    run        INTEGER NOT NULL REFERENCES run(id),
+    path       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    size       INTEGER,
+    mtime      INTEGER,
+    status     TEXT NOT NULL,
+    reason     TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (run, path)
+);
 
 CREATE TABLE IF NOT EXISTS entry (
     id           INTEGER PRIMARY KEY,
@@ -88,7 +111,9 @@ CREATE TABLE IF NOT EXISTS hash (
     method     TEXT NOT NULL,
     field      TEXT NOT NULL DEFAULT '',
     confidence TEXT NOT NULL,
-    row_type   INTEGER
+    row_type   INTEGER,
+    width      INTEGER NOT NULL DEFAULT 64,
+    kind       TEXT NOT NULL DEFAULT 'stored'
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS hash_identity ON hash(run, namespace, value, entry, method, field);
@@ -120,7 +145,7 @@ CREATE TABLE IF NOT EXISTS candidate_key (
     value     TEXT NOT NULL,
     candidate INTEGER NOT NULL REFERENCES candidate(id),
     variant   TEXT NOT NULL,
-    name      TEXT NOT NULL,
+    text      TEXT NOT NULL,
     UNIQUE (run, namespace, value, candidate, variant)
 );
 
@@ -130,7 +155,7 @@ CREATE TABLE IF NOT EXISTS match (
     value       TEXT NOT NULL,
     candidate   INTEGER NOT NULL REFERENCES candidate(id),
     variant     TEXT NOT NULL,
-    name        TEXT NOT NULL,
+    text        TEXT NOT NULL,
     hash_method TEXT NOT NULL,
     row_type    INTEGER,
     UNIQUE (run, namespace, value, candidate, variant, hash_method, row_type)
@@ -155,6 +180,10 @@ pub struct RunRow {
     pub started_at: String,
     pub finished_at: Option<String>,
     pub status: String,
+    pub active_seconds: f64,
+    pub pipeline: i64,
+    pub roots: String,
+    pub inventory_complete: bool,
 }
 
 /// One text candidate with the context it was found in.
@@ -165,12 +194,53 @@ pub struct TextCandidate<'a> {
     pub format: &'a str,
 }
 
+/// The namespace a discovered value belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Namespace {
+    /// The algorithm and namespace are established.
+    Known(Class),
+    /// A stored value whose algorithm is not established, with its width in
+    /// bits. It is kept as evidence and never matches a candidate.
+    Unclassified(u8),
+}
+
+impl Namespace {
+    pub fn name(self) -> &'static str {
+        match self {
+            Namespace::Known(class) => class.namespace(),
+            Namespace::Unclassified(_) => "unclassified",
+        }
+    }
+
+    pub fn width(self) -> u8 {
+        match self {
+            Namespace::Known(class) => class.width() as u8 * 4,
+            Namespace::Unclassified(width) => width,
+        }
+    }
+
+    pub fn canonical(self, value: u64) -> String {
+        match self.width() {
+            64 => format!("0x{value:016X}"),
+            _ => format!("0x{value:08X}"),
+        }
+    }
+}
+
+impl From<Class> for Namespace {
+    fn from(class: Class) -> Self {
+        Namespace::Known(class)
+    }
+}
+
 /// One key discovered in an entry, with the evidence for it.
 #[derive(Debug, Clone)]
 pub struct NewHash {
-    pub key: Key,
+    pub namespace: Namespace,
+    pub value: u64,
     pub method: String,
     pub field: Option<String>,
+    /// `stored`, `reference`, `literal`, `unclassified` or `baseline`.
     pub confidence: &'static str,
     pub row_type: Option<u8>,
 }
@@ -178,22 +248,43 @@ pub struct NewHash {
 impl NewHash {
     pub fn stored(key: Key, method: &str, row_type: Option<u8>) -> Self {
         Self {
-            key,
+            namespace: Namespace::Known(key.class()),
+            value: key.value(),
             method: method.to_string(),
             field: None,
             confidence: "stored",
             row_type,
         }
     }
+
+    /// A stored value in a field whose algorithm the archive did not
+    /// establish.
+    pub fn unclassified(width: u8, value: u64, method: &str, row_type: Option<u8>) -> Self {
+        Self {
+            namespace: Namespace::Unclassified(width),
+            value,
+            method: method.to_string(),
+            field: None,
+            confidence: "unclassified",
+            row_type,
+        }
+    }
+
+    /// How the value was established: `stored`, `reference`, `literal`,
+    /// `unclassified` or `baseline`.
+    pub fn kind(&self) -> &'static str {
+        self.confidence
+    }
 }
 
 impl From<&HashCandidate> for NewHash {
     fn from(value: &HashCandidate) -> Self {
         Self {
-            key: value.key,
+            namespace: Namespace::Known(value.key.class()),
+            value: value.key.value(),
             method: value.method.to_string(),
             field: value.field.clone(),
-            confidence: value.confidence.name(),
+            confidence: "literal",
             row_type: None,
         }
     }
@@ -212,11 +303,16 @@ pub struct Stats {
     pub entries_failed: u64,
     pub entries_unsupported: u64,
     pub entries_pending: u64,
+    pub roots: u64,
+    pub roots_complete: u64,
+    pub roots_failed: u64,
     pub bytes: u64,
     pub hashes: u64,
     pub unique_hashes: u64,
     pub unique_hash64: u64,
     pub unique_key32: u64,
+    pub unclassified_values: u64,
+    pub baseline_keys: u64,
     pub hashes_by_method: BTreeMap<String, u64>,
     pub hashes_by_confidence: BTreeMap<String, u64>,
     pub strings: u64,
@@ -224,6 +320,13 @@ pub struct Stats {
     pub matched_strings: u64,
     pub matches: u64,
     pub matched_keys: u64,
+    pub matched_baseline_keys: u64,
+    pub named_keys: u64,
+    pub filename_keys: u64,
+    pub string_keys: u64,
+    pub unnamed_keys: u64,
+    pub name_records: u64,
+    pub string_records: u64,
     pub ambiguous_keys: u64,
     pub collisions: u64,
     pub resolved_hashes: u64,
@@ -241,6 +344,32 @@ pub struct FailureRow {
     pub status: String,
 }
 
+/// One input path the run was asked to analyse.
+#[derive(Debug, Clone)]
+pub struct RootSpec {
+    pub path: String,
+    pub kind: &'static str,
+    pub size: Option<u64>,
+    pub mtime: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RootRow {
+    pub path: String,
+    pub kind: String,
+    pub size: Option<u64>,
+    pub mtime: Option<i64>,
+    pub status: String,
+    pub reason: Option<String>,
+}
+
+/// Size and modification time of one root file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputIdentity {
+    pub size: u64,
+    pub mtime: i64,
+}
+
 pub struct Store {
     conn: Connection,
     run: RunRow,
@@ -252,8 +381,15 @@ impl Store {
     /// With `root`, an unfinished run in the file is resumed unless `new_run`
     /// is set, so several invocations can add archives to one analysis. With
     /// `new_run`, a new run is started and `root` is its label. Without
-    /// `root`, the most recent run is selected.
-    pub fn open(state: &Path, root: Option<&Path>, new_run: bool) -> Result<Self, String> {
+    /// `root`, the most recent run is selected. `write` declares that the
+    /// caller extends the run, which allows a pipeline mismatch to invalidate
+    /// the derived rows.
+    pub fn open(
+        state: &Path,
+        root: Option<&Path>,
+        new_run: bool,
+        write: bool,
+    ) -> Result<Self, String> {
         if let Some(parent) = state.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -274,21 +410,29 @@ impl Store {
             .map_err(|err| format!("cannot set the checkpoint interval: {err}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| format!("cannot create the state schema: {err}"))?;
-        ensure_hash_identity(&conn)?;
         let version: Option<String> = conn
             .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |row| {
                 row.get(0)
             })
             .optional()
             .map_err(|err| format!("cannot read the schema version: {err}"))?;
-        match version {
-            Some(version) if version != SCHEMA_VERSION.to_string() => {
+        match version.as_deref() {
+            Some(version) if version == SCHEMA_VERSION.to_string() => {}
+            Some("1") => {
+                migrate_v1(&conn)?;
+                conn.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'schema'",
+                    params![SCHEMA_VERSION.to_string()],
+                )
+                .map_err(|err| format!("cannot record the schema version: {err}"))?;
+            }
+            Some(version) => {
                 return Err(format!(
                     "the state file uses schema {version}; this build writes {SCHEMA_VERSION}"
                 ));
             }
-            Some(_) => {}
             None => {
+                migrate_v1(&conn)?;
                 conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema', ?1)",
                     params![SCHEMA_VERSION.to_string()],
@@ -296,6 +440,7 @@ impl Store {
                 .map_err(|err| format!("cannot record the schema version: {err}"))?;
             }
         }
+        ensure_hash_identity(&conn)?;
         let run = match root {
             Some(root) => {
                 let root_text = root.to_string_lossy().into_owned();
@@ -312,7 +457,11 @@ impl Store {
             None => latest_run(&conn)?
                 .ok_or_else(|| format!("{} holds no discovery run", state.display()))?,
         };
-        Ok(Self { conn, run })
+        let mut store = Self { conn, run };
+        if write {
+            store.invalidate_other_pipeline()?;
+        }
+        Ok(store)
     }
 
     /// An empty store for tests.
@@ -332,6 +481,71 @@ impl Store {
         Ok(Self { conn, run })
     }
 
+    /// Removes every derived row when the run was written by another pipeline
+    /// version, so no result mixes incompatible rules.
+    fn invalidate_other_pipeline(&mut self) -> Result<(), String> {
+        if self.run.pipeline == PIPELINE_VERSION {
+            return Ok(());
+        }
+        let had_rows: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM archive WHERE run = ?1",
+                params![self.run.id],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cannot inspect the run: {err}"))?;
+        if had_rows > 0 {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|err| format!("cannot begin the invalidation: {err}"))?;
+            for statement in [
+                "DELETE FROM match WHERE run = ?1",
+                "DELETE FROM occurrence WHERE run = ?1",
+                "DELETE FROM candidate_key WHERE run = ?1",
+                "DELETE FROM candidate WHERE run = ?1",
+                "DELETE FROM hash WHERE run = ?1 AND method != 'baseline'",
+                "DELETE FROM entry WHERE archive IN (SELECT id FROM archive WHERE run = ?1)",
+            ] {
+                tx.execute(statement, params![self.run.id])
+                    .map_err(|err| format!("cannot invalidate derived rows: {err}"))?;
+            }
+            tx.execute(
+                "UPDATE archive SET status = 'pending', reason = NULL, entries = 0, bytes = 0, \
+                 updated_at = ?2 WHERE run = ?1",
+                params![self.run.id, now()],
+            )
+            .map_err(|err| format!("cannot reset the archives: {err}"))?;
+            tx.execute(
+                "UPDATE run SET pipeline = ?1, status = 'pending', finished_at = NULL, \
+                 active_seconds = 0.0, inventory_complete = 0 WHERE id = ?2",
+                params![PIPELINE_VERSION, self.run.id],
+            )
+            .map_err(|err| format!("cannot reset the run: {err}"))?;
+            tx.commit()
+                .map_err(|err| format!("cannot commit the invalidation: {err}"))?;
+            self.conn
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('invalidated_at', ?1) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![now()],
+                )
+                .map_err(|err| format!("cannot record the invalidation: {err}"))?;
+            self.run = latest_run(&self.conn)?
+                .ok_or_else(|| "the run disappeared during invalidation".to_string())?;
+        } else if self.run.pipeline != PIPELINE_VERSION {
+            self.conn
+                .execute(
+                    "UPDATE run SET pipeline = ?1 WHERE id = ?2",
+                    params![PIPELINE_VERSION, self.run.id],
+                )
+                .map_err(|err| format!("cannot stamp the run pipeline: {err}"))?;
+            self.run.pipeline = PIPELINE_VERSION;
+        }
+        Ok(())
+    }
+
     pub fn run(&self) -> &RunRow {
         &self.run
     }
@@ -348,36 +562,186 @@ impl Store {
         Ok(())
     }
 
+    /// Adds the time this invocation spent working, so the reported duration
+    /// excludes the gaps between resumed invocations.
+    pub fn add_active(&mut self, seconds: f64) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE run SET active_seconds = active_seconds + ?1 WHERE id = ?2",
+                params![seconds.max(0.0), self.run.id],
+            )
+            .map_err(|err| format!("cannot record the active time: {err}"))?;
+        self.run.active_seconds += seconds.max(0.0);
+        Ok(())
+    }
+
+    /// Records the inputs this invocation was asked to analyse. Root identity
+    /// is the input size and modification time; a change resets the root.
+    pub fn record_roots(
+        &mut self,
+        roots: &[RootSpec],
+        inventory_complete: bool,
+    ) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("cannot start a transaction: {err}"))?;
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT INTO root_input
+                       (run, path, kind, size, mtime, status, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                     ON CONFLICT (run, path) DO UPDATE SET
+                       kind = excluded.kind,
+                       status = CASE
+                         WHEN root_input.size IS NOT excluded.size
+                           OR root_input.mtime IS NOT excluded.mtime THEN ?6
+                         ELSE root_input.status END,
+                       reason = CASE
+                         WHEN root_input.size IS NOT excluded.size
+                           OR root_input.mtime IS NOT excluded.mtime THEN NULL
+                         ELSE root_input.reason END,
+                       size = excluded.size,
+                       mtime = excluded.mtime,
+                       updated_at = excluded.updated_at",
+                )
+                .map_err(|err| format!("cannot prepare a root insert: {err}"))?;
+            for root in roots {
+                insert
+                    .execute(params![
+                        self.run.id,
+                        root.path,
+                        root.kind,
+                        root.size.map(|value| value as i64),
+                        root.mtime,
+                        status::PENDING,
+                        now()
+                    ])
+                    .map_err(|err| format!("cannot record a root: {err}"))?;
+            }
+        }
+        tx.execute(
+            "UPDATE run SET roots = ?1, inventory_complete = ?2 WHERE id = ?3",
+            params![
+                roots
+                    .iter()
+                    .map(|root| root.path.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\u{0}"),
+                i64::from(inventory_complete),
+                self.run.id
+            ],
+        )
+        .map_err(|err| format!("cannot record the run roots: {err}"))?;
+        tx.commit()
+            .map_err(|err| format!("cannot commit the roots: {err}"))?;
+        self.run.inventory_complete = inventory_complete;
+        self.run.roots = roots
+            .iter()
+            .map(|root| root.path.as_str())
+            .collect::<Vec<_>>()
+            .join("\u{0}");
+        Ok(())
+    }
+
+    pub fn mark_root(
+        &mut self,
+        path: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE root_input SET status = ?1, reason = ?2, updated_at = ?3
+                 WHERE run = ?4 AND path = ?5",
+                params![status, reason, now(), self.run.id, path],
+            )
+            .map_err(|err| format!("cannot mark the root: {err}"))?;
+        Ok(())
+    }
+
+    pub fn roots(&self) -> Result<Vec<RootRow>, String> {
+        let mut statement = self
+            .conn
+            .prepare(
+                "SELECT path, kind, size, mtime, status, reason FROM root_input
+                 WHERE run = ?1 ORDER BY path",
+            )
+            .map_err(|err| format!("cannot query the roots: {err}"))?;
+        let rows = statement
+            .query_map(params![self.run.id], |row| {
+                Ok(RootRow {
+                    path: row.get(0)?,
+                    kind: row.get(1)?,
+                    size: row.get::<_, Option<i64>>(2)?.map(|value| value as u64),
+                    mtime: row.get(3)?,
+                    status: row.get(4)?,
+                    reason: row.get(5)?,
+                })
+            })
+            .map_err(|err| format!("cannot read the roots: {err}"))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|err| format!("cannot read a root: {err}"))
+    }
+
     /// Adds or reuses one archive and returns its identity and whether it was
-    /// already complete.
+    /// already complete. A root file whose size or modification time changed
+    /// is reset before it is read again.
     pub fn ensure_archive(
         &mut self,
         logical_path: &str,
         format: &str,
         depth: usize,
         parent_entry: Option<i64>,
+        root: bool,
+        input: Option<InputIdentity>,
     ) -> Result<(i64, bool), String> {
-        let existing: Option<(i64, String)> = self
+        let existing: Option<(i64, String, Option<i64>, Option<i64>)> = self
             .conn
             .query_row(
-                "SELECT id, status FROM archive WHERE run = ?1 AND logical_path = ?2",
+                "SELECT id, status, input_size, input_mtime FROM archive
+                 WHERE run = ?1 AND logical_path = ?2",
                 params![self.run.id, logical_path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(|err| format!("cannot query the archive: {err}"))?;
-        if let Some((id, status)) = existing {
-            let complete = matches!(
-                status.as_str(),
-                status::COMPLETE | status::COMPLETE_WITH_FAILURES
-            );
+        if let Some((id, status, size, mtime)) = existing {
+            let same_input = match input {
+                Some(input) => size == Some(input.size as i64) && mtime == Some(input.mtime),
+                None => true,
+            };
+            if !same_input {
+                self.begin_archive(id)?;
+            }
+            self.conn
+                .execute(
+                    "UPDATE archive SET root = MAX(root, ?1),
+                       input_size = COALESCE(?2, input_size),
+                       input_mtime = COALESCE(?3, input_mtime)
+                     WHERE id = ?4",
+                    params![
+                        i64::from(root),
+                        input.map(|input| input.size as i64),
+                        input.map(|input| input.mtime),
+                        id
+                    ],
+                )
+                .map_err(|err| format!("cannot update the archive input: {err}"))?;
+            let complete = same_input
+                && matches!(
+                    status.as_str(),
+                    status::COMPLETE | status::COMPLETE_WITH_FAILURES
+                );
             return Ok((id, complete));
         }
         self.conn
             .execute(
                 "INSERT INTO archive
-                   (run, logical_path, format, depth, parent_entry, status, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                   (run, logical_path, format, depth, parent_entry, status, updated_at,
+                    root, input_size, input_mtime)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     self.run.id,
                     logical_path,
@@ -385,11 +749,58 @@ impl Store {
                     depth as i64,
                     parent_entry,
                     status::PENDING,
-                    now()
+                    now(),
+                    i64::from(root),
+                    input.map(|input| input.size as i64),
+                    input.map(|input| input.mtime)
                 ],
             )
             .map_err(|err| format!("cannot record the archive: {err}"))?;
         Ok((self.conn.last_insert_rowid(), false))
+    }
+
+    /// Adds keys established elsewhere as matching targets. They carry
+    /// `baseline` evidence and no entry, so they never count as discoveries.
+    pub fn add_baseline(&mut self, keys: &[Key]) -> Result<(), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("cannot start a transaction: {err}"))?;
+        {
+            let mut insert = tx
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO hash
+                       (run, namespace, value, entry, method, field, confidence, row_type,
+                        width, kind)
+                     VALUES (?1, ?2, ?3, NULL, 'baseline', '', 'baseline', NULL, ?4, 'stored')",
+                )
+                .map_err(|err| format!("cannot prepare a baseline insert: {err}"))?;
+            for key in keys {
+                insert
+                    .execute(params![
+                        self.run.id,
+                        key.class().namespace(),
+                        key.canonical(),
+                        key.class().width() as i64 * 4
+                    ])
+                    .map_err(|err| format!("cannot insert a baseline key: {err}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|err| format!("cannot commit the baseline: {err}"))?;
+        Ok(())
+    }
+
+    /// The status of the archive recorded under one logical path.
+    pub fn archive_status(&self, logical_path: &str) -> Result<Option<String>, String> {
+        self.conn
+            .query_row(
+                "SELECT status FROM archive WHERE run = ?1 AND logical_path = ?2",
+                params![self.run.id, logical_path],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| format!("cannot read the archive status: {err}"))
     }
 
     /// Clears an archive's entries and hashes before it is read again.
@@ -537,6 +948,8 @@ impl Store {
             .conn
             .transaction()
             .map_err(|err| format!("cannot start a transaction: {err}"))?;
+        let added_keys: u64;
+        let added_hashes: u64;
         {
             let mut insert_candidate = tx
                 .prepare_cached(
@@ -556,16 +969,17 @@ impl Store {
             let mut insert_key = tx
                 .prepare_cached(
                     "INSERT OR IGNORE INTO candidate_key
-                       (run, namespace, value, candidate, variant, name)
+                       (run, namespace, value, candidate, variant, text)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .map_err(|err| format!("cannot prepare a key insert: {err}"))?;
-            let mut known: BTreeMap<&str, i64> = BTreeMap::new();
+            let mut known: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
+            let mut keys_added = 0u64;
             for text in texts {
-                let id = match known.get(text.text) {
-                    Some(id) => *id,
+                let (id, fresh) = match known.get(text.text) {
+                    Some(entry) => *entry,
                     None => {
-                        insert_candidate
+                        let inserted = insert_candidate
                             .execute(params![
                                 self.run.id,
                                 text.text,
@@ -575,19 +989,24 @@ impl Store {
                         let id: i64 = candidate_id
                             .query_row(params![self.run.id, text.text], |row| row.get(0))
                             .map_err(|err| format!("cannot read a candidate: {err}"))?;
-                        known.insert(text.text, id);
-                        id
+                        let fresh = inserted > 0;
+                        known.insert(text.text, (id, fresh));
+                        (id, fresh)
                     }
                 };
                 insert_occurrence
                     .execute(params![self.run.id, id, entry, text.origin, text.format])
                     .map_err(|err| format!("cannot insert an occurrence: {err}"))?;
+                // A known text has already produced every key it can produce.
+                if !fresh {
+                    continue;
+                }
                 for variant in candidate_variants(text.text) {
                     for class in [Class::Hash64, Class::Key32] {
                         let Some(key) = hash_variant(&variant, class) else {
                             continue;
                         };
-                        insert_key
+                        keys_added += insert_key
                             .execute(params![
                                 self.run.id,
                                 class.namespace(),
@@ -596,34 +1015,45 @@ impl Store {
                                 variant.kind.text(),
                                 variant.display
                             ])
-                            .map_err(|err| format!("cannot insert a candidate key: {err}"))?;
+                            .map_err(|err| format!("cannot insert a candidate key: {err}"))?
+                            as u64;
                     }
                 }
             }
             let mut insert_hash = tx
                 .prepare_cached(
                     "INSERT OR IGNORE INTO hash
-                       (run, namespace, value, entry, method, field, confidence, row_type)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                       (run, namespace, value, entry, method, field, confidence, row_type,
+                        width, kind)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )
                 .map_err(|err| format!("cannot prepare a hash insert: {err}"))?;
+            let mut hashes_added = 0u64;
             for hash in hashes {
-                insert_hash
+                hashes_added += insert_hash
                     .execute(params![
                         self.run.id,
-                        hash.key.class().namespace(),
-                        hash.key.canonical(),
+                        hash.namespace.name(),
+                        hash.namespace.canonical(hash.value),
                         entry,
                         hash.method,
                         hash.field.as_deref().unwrap_or(""),
                         hash.confidence,
-                        hash.row_type.map(i64::from)
+                        hash.row_type.map(i64::from),
+                        i64::from(hash.namespace.width()),
+                        hash.kind()
                     ])
-                    .map_err(|err| format!("cannot insert a hash: {err}"))?;
+                    .map_err(|err| format!("cannot insert a hash: {err}"))?
+                    as u64;
             }
+            added_keys = keys_added;
+            added_hashes = hashes_added;
         }
         tx.commit()
             .map_err(|err| format!("cannot commit the batch: {err}"))?;
+        if added_keys == 0 && added_hashes == 0 {
+            return Ok(0);
+        }
         self.reconcile()
     }
 
@@ -654,8 +1084,8 @@ impl Store {
         let matched_candidates = tx
             .execute(
                 "INSERT OR IGNORE INTO match
-                   (run, namespace, value, candidate, variant, name, hash_method, row_type)
-                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.name,
+                   (run, namespace, value, candidate, variant, text, hash_method, row_type)
+                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.text,
                         h.method, h.row_type
                  FROM candidate_key ck
                  JOIN hash h
@@ -667,8 +1097,8 @@ impl Store {
         let matched_hashes = tx
             .execute(
                 "INSERT OR IGNORE INTO match
-                   (run, namespace, value, candidate, variant, name, hash_method, row_type)
-                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.name,
+                   (run, namespace, value, candidate, variant, text, hash_method, row_type)
+                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.text,
                         h.method, h.row_type
                  FROM hash h
                  JOIN candidate_key ck
@@ -708,6 +1138,37 @@ impl Store {
         Ok(())
     }
 
+    /// Every key in this run that no verified text matched.
+    pub fn unmatched_keys(&self) -> Result<Vec<Key>, String> {
+        let mut keys = Vec::new();
+        for class in [Class::Hash64, Class::Key32] {
+            let mut statement = self
+                .conn
+                .prepare(
+                    "SELECT DISTINCT h.value FROM hash h
+                     WHERE h.run = ?1 AND h.namespace = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM match m
+                         WHERE m.run = h.run AND m.namespace = h.namespace
+                           AND m.value = h.value)
+                     ORDER BY h.value",
+                )
+                .map_err(|err| format!("cannot prepare the unmatched query: {err}"))?;
+            let rows = statement
+                .query_map(params![self.run.id, class.namespace()], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| format!("cannot read the unmatched keys: {err}"))?;
+            for row in rows {
+                let value = row.map_err(|err| format!("cannot read an unmatched key: {err}"))?;
+                if let Some(key) = parse_key(&value, class) {
+                    keys.push(key);
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     pub fn stats(&self) -> Result<Stats, String> {
         let mut stats = Stats::default();
         let count = |sql: &str| -> Result<u64, String> {
@@ -728,6 +1189,13 @@ impl Store {
             "SELECT COUNT(*) FROM archive WHERE run = ?1 AND status IN ('pending', 'scanning')",
         )?;
         stats.nested_archives = count("SELECT COUNT(*) FROM archive WHERE run = ?1 AND depth > 0")?;
+        stats.roots = count("SELECT COUNT(*) FROM root_input WHERE run = ?1")?;
+        stats.roots_complete = count(
+            "SELECT COUNT(*) FROM root_input WHERE run = ?1
+             AND status IN ('complete', 'complete_with_failures')",
+        )?;
+        stats.roots_failed =
+            count("SELECT COUNT(*) FROM root_input WHERE run = ?1 AND status = 'failed'")?;
         stats.entries_discovered = count(
             "SELECT COUNT(*) FROM entry e JOIN archive a ON a.id = e.archive WHERE a.run = ?1",
         )?;
@@ -758,16 +1226,22 @@ impl Store {
             .map(|value| value as u64)
             .map_err(|err| format!("cannot sum bytes: {err}"))?;
         stats.hashes = count("SELECT COUNT(*) FROM hash WHERE run = ?1")?;
-        stats.unique_hashes = count(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT namespace, value FROM hash WHERE run = ?1)",
-        )?;
         stats.unique_hash64 = count(
             "SELECT COUNT(*) FROM (SELECT DISTINCT value FROM hash
-              WHERE run = ?1 AND namespace = 'hash64')",
+              WHERE run = ?1 AND namespace = 'hash64' AND method != 'baseline')",
         )?;
         stats.unique_key32 = count(
             "SELECT COUNT(*) FROM (SELECT DISTINCT value FROM hash
-              WHERE run = ?1 AND namespace = 'key32')",
+              WHERE run = ?1 AND namespace = 'key32' AND method != 'baseline')",
+        )?;
+        stats.unique_hashes = stats.unique_hash64 + stats.unique_key32;
+        stats.baseline_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT namespace, value FROM hash
+              WHERE run = ?1 AND method = 'baseline')",
+        )?;
+        stats.unclassified_values = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT width, value FROM hash
+              WHERE run = ?1 AND namespace = 'unclassified')",
         )?;
         stats.strings = count("SELECT COUNT(*) FROM candidate WHERE run = ?1")?;
         stats.path_like_strings =
@@ -778,28 +1252,64 @@ impl Store {
         stats.matched_keys = count(
             "SELECT COUNT(*) FROM (SELECT DISTINCT namespace, value FROM match WHERE run = ?1)",
         )?;
+        stats.matched_baseline_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value FROM match m
+              JOIN hash h ON h.run = m.run AND h.namespace = m.namespace
+                AND h.value = m.value
+              WHERE m.run = ?1 AND h.method = 'baseline')",
+        )?;
+        stats.filename_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value FROM match m
+              JOIN candidate c ON c.id = m.candidate
+              WHERE m.run = ?1 AND c.path_like = 1 AND m.variant IN ('exact', 'stem'))",
+        )?;
+        stats.string_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value FROM match m
+              JOIN candidate c ON c.id = m.candidate
+              WHERE m.run = ?1 AND c.path_like = 0 AND m.variant IN ('exact', 'stem')
+                AND (m.namespace, m.value) NOT IN (
+                  SELECT m2.namespace, m2.value FROM match m2
+                  JOIN candidate c2 ON c2.id = m2.candidate
+                  WHERE m2.run = ?1 AND c2.path_like = 1
+                    AND m2.variant IN ('exact', 'stem')))",
+        )?;
+        stats.named_keys = stats.filename_keys + stats.string_keys;
+        stats.unnamed_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT h.namespace, h.value FROM hash h
+              WHERE h.run = ?1 AND h.namespace IN ('hash64', 'key32')
+                AND NOT EXISTS (
+                  SELECT 1 FROM match m
+                  WHERE m.run = h.run AND m.namespace = h.namespace
+                    AND m.value = h.value
+                    AND m.variant IN ('exact', 'stem')))",
+        )?;
+        stats.name_records = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value, c.text FROM match m
+              JOIN candidate c ON c.id = m.candidate
+              WHERE m.run = ?1 AND c.path_like = 1 AND m.variant IN ('exact', 'stem'))",
+        )?;
+        stats.string_records = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value, m.text FROM match m
+              JOIN candidate c ON c.id = m.candidate
+              WHERE m.run = ?1 AND c.path_like = 0 AND m.variant IN ('exact', 'stem'))",
+        )?;
         stats.ambiguous_keys = count(
-            "SELECT COUNT(*) FROM (SELECT namespace, value FROM match WHERE run = ?1
-              GROUP BY namespace, value HAVING COUNT(DISTINCT name) > 1)",
+            "SELECT COUNT(*) FROM (SELECT m.namespace, m.value FROM match m
+              JOIN candidate c ON c.id = m.candidate
+              WHERE m.run = ?1 AND c.path_like = 1 AND m.variant IN ('exact', 'stem')
+              GROUP BY m.namespace, m.value HAVING COUNT(DISTINCT c.text) > 1)",
         )?;
         stats.collisions = count(
             "SELECT COUNT(*) FROM (SELECT m.namespace, m.value FROM match m
-              JOIN candidate c ON c.id = m.candidate
-              WHERE m.run = ?1
-              GROUP BY m.namespace, m.value HAVING COUNT(DISTINCT c.text) > 1)",
+              WHERE m.run = ?1 AND m.variant IN ('exact', 'stem')
+              GROUP BY m.namespace, m.value HAVING COUNT(DISTINCT m.text) > 1)",
         )?;
-        stats.resolved_hashes = count(
-            "SELECT COUNT(*) FROM (SELECT DISTINCT m.namespace, m.value FROM match m
-              JOIN candidate c ON c.id = m.candidate
-              WHERE m.run = ?1
-                AND c.path_like = 1
-                AND m.variant IN ('exact', 'stem')
-                AND (m.namespace = 'hash64' OR EXISTS (
-                  SELECT 1 FROM hash h
-                  WHERE h.run = m.run AND h.namespace = 'key32'
-                    AND h.value = m.value AND h.row_type IN (11, 14, 255))))",
+        stats.resolved_hashes = stats.named_keys;
+        let canonical = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT namespace, value FROM hash
+              WHERE run = ?1 AND namespace IN ('hash64', 'key32'))",
         )?;
-        stats.unresolved_hashes = stats.unique_hashes.saturating_sub(stats.resolved_hashes);
+        stats.unresolved_hashes = canonical.saturating_sub(stats.named_keys);
         stats.failures = count(
             "SELECT COUNT(*) FROM entry e JOIN archive a ON a.id = e.archive
              WHERE a.run = ?1 AND e.status IN ('failed', 'unsupported')",
@@ -977,11 +1487,14 @@ impl Store {
         Ok(archives as u64)
     }
 
-    /// Writes the canonical LUT pair: every discovered key, with the names a
-    /// verified match established.
+    /// Writes the canonical LUT pair: every discovered key, with the names and
+    /// strings a verified match established.
     ///
-    /// With `merge`, the LUT pair in that directory is added first, so a key
-    /// or name an earlier scan established is never dropped by this one.
+    /// A match becomes a filename record only when its text is a safe relative
+    /// path; every other exact match becomes a string record, so a valid text
+    /// is never dropped for failing the filename policy. With `merge`, the LUT
+    /// pair in that directory is added first, so a key or text an earlier scan
+    /// established is never dropped by this one.
     pub fn export(
         &self,
         directory: &Path,
@@ -1014,52 +1527,104 @@ impl Store {
             }
             drop(statement);
             let mut names: Vec<(Key, String)> = Vec::new();
+            let mut strings: Vec<(Key, String)> = Vec::new();
+            let mut string_groups: BTreeMap<(Key, String), (Option<String>, Option<String>)> =
+                BTreeMap::new();
+            let mut invalid_filenames = 0u64;
+            let mut unsafe_texts = 0u64;
             let mut statement = self
                 .conn
                 .prepare(
-                    "SELECT DISTINCT m.value, m.name
-                     FROM match m
-                     JOIN candidate c ON c.id = m.candidate
-                     WHERE m.run = ?1 AND m.namespace = ?2
-                       AND c.path_like = 1
-                       AND m.variant IN ('exact', 'stem')
-                       AND (
-                         m.namespace = 'hash64'
-                         OR EXISTS (
-                           SELECT 1 FROM hash h
-                           WHERE h.run = m.run AND h.namespace = 'key32'
-                             AND h.value = m.value AND h.row_type IN (11, 14, 255)
-                         )
-                       )
-                     ORDER BY m.value, m.name",
+                    "SELECT m.value, m.variant, m.text, c.text, c.path_like
+                     FROM match m JOIN candidate c ON c.id = m.candidate
+                     WHERE m.run = ?1 AND m.namespace = ?2 AND m.variant IN ('exact', 'stem')
+                     ORDER BY m.value, m.text",
                 )
-                .map_err(|err| format!("cannot prepare the name query: {err}"))?;
+                .map_err(|err| format!("cannot prepare the match query: {err}"))?;
             let rows = statement
                 .query_map(params![self.run.id, namespace], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i64>(4)? != 0,
+                    ))
                 })
-                .map_err(|err| format!("cannot read the names: {err}"))?;
+                .map_err(|err| format!("cannot read the matches: {err}"))?;
             for row in rows {
-                let (value, name) = row.map_err(|err| format!("cannot read a name: {err}"))?;
-                if let Some(key) = parse_key(&value, class) {
-                    names.push((key, name));
+                let (value, variant, text, candidate, path_like) =
+                    row.map_err(|err| format!("cannot read a match: {err}"))?;
+                let Some(key) = parse_key(&value, class) else {
+                    continue;
+                };
+                if path_like && relative_path(&candidate).is_some() {
+                    names.push((key, candidate));
+                } else {
+                    let group = string_groups.entry((key, candidate)).or_default();
+                    if variant == "exact" {
+                        group.0 = Some(text);
+                    } else {
+                        group.1 = Some(text);
+                    }
                 }
             }
+            let unused_variants = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM match WHERE run = ?1 AND namespace = ?2
+                     AND variant NOT IN ('exact', 'stem')",
+                    params![self.run.id, namespace],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map(|value| value as u64)
+                .map_err(|err| format!("cannot count the other variants: {err}"))?;
             drop(statement);
+            for ((key, candidate), (exact, stem)) in string_groups {
+                let chosen = exact.or(stem);
+                match chosen {
+                    Some(text) if safe_text(&text) => {
+                        if path_like(&candidate) {
+                            invalid_filenames += 1;
+                        }
+                        strings.push((key, text));
+                    }
+                    _ => unsafe_texts += 1,
+                }
+            }
             if let Some(merge) = merge {
                 let path = merge.join(format!("rpf9-{namespace}.lut"));
                 if path.is_file() {
                     let previous = lforge_rage9::rpf::names::Lut::read(&path)
                         .map_err(|err| format!("{}: {err}", path.display()))?;
+                    if previous.namespace() != class {
+                        return Err(format!(
+                            "{} holds {} records, not {namespace}",
+                            path.display(),
+                            previous.namespace().namespace()
+                        ));
+                    }
                     for entry in previous.entries() {
                         names.push((entry.hash, entry.name.clone()));
                     }
-                    keys.extend(previous.unnamed().iter().copied());
+                    for string in previous.strings() {
+                        strings.push((string.hash, string.text.clone()));
+                    }
                     keys.extend(previous.entries().iter().map(|entry| entry.hash));
+                    keys.extend(previous.strings().iter().map(|string| string.hash));
+                    keys.extend(previous.unnamed().iter().copied());
                 }
             }
-            let table = lforge_rage9::rpf::names::Lut::with_unnamed(class, names, keys)
+            let table = lforge_rage9::rpf::names::Lut::with_matches(class, names, strings, keys)
                 .map_err(|err| err.to_string())?;
+            let keys = table.keys() as u64;
+            let named_keys = table.keys_with_text() as u64;
+            let unnamed = table.unnamed().len() as u64;
+            if keys != named_keys + unnamed {
+                return Err(format!(
+                    "{namespace}: {keys} keys, {named_keys} with text, {unnamed} unnamed"
+                ));
+            }
             let path = directory.join(format!("rpf9-{namespace}.lut"));
             let text = table.to_text();
             crate::output::write_file(&path, overwrite, |writer| {
@@ -1068,23 +1633,38 @@ impl Store {
                     .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
                 Ok(text.len() as u64)
             })?;
+            let mut ambiguous: BTreeMap<String, std::collections::BTreeSet<&str>> = BTreeMap::new();
+            let mut texts: BTreeMap<String, std::collections::BTreeSet<&str>> = BTreeMap::new();
+            for entry in table.entries() {
+                ambiguous
+                    .entry(entry.hash.canonical())
+                    .or_default()
+                    .insert(entry.name.as_str());
+                texts
+                    .entry(entry.hash.canonical())
+                    .or_default()
+                    .insert(entry.name.as_str());
+            }
+            for string in table.strings() {
+                texts
+                    .entry(string.hash.canonical())
+                    .or_default()
+                    .insert(string.text.as_str());
+            }
             files.push(ExportFile {
                 path: path.display().to_string(),
                 namespace: namespace.to_string(),
-                keys: table.keys() as u64,
-                named: table.entries().len() as u64,
-                unnamed: table.unnamed().len() as u64,
-                ambiguous: {
-                    let mut by_key: BTreeMap<String, std::collections::BTreeSet<&str>> =
-                        BTreeMap::new();
-                    for entry in table.entries() {
-                        by_key
-                            .entry(entry.hash.canonical())
-                            .or_default()
-                            .insert(entry.name.as_str());
-                    }
-                    by_key.values().filter(|names| names.len() > 1).count() as u64
-                },
+                keys,
+                named_keys,
+                name_records: table.entries().len() as u64,
+                string_records: table.strings().len() as u64,
+                unnamed,
+                ambiguous_keys: ambiguous.values().filter(|names| names.len() > 1).count() as u64,
+                collision_keys: texts.values().filter(|texts| texts.len() > 1).count() as u64,
+                invalid_filenames,
+                unused_variants,
+                unsafe_texts,
+                duplicates: table.duplicates() as u64,
             });
         }
         Ok(files)
@@ -1096,9 +1676,24 @@ pub struct ExportFile {
     pub path: String,
     pub namespace: String,
     pub keys: u64,
-    pub named: u64,
+    pub named_keys: u64,
+    pub name_records: u64,
+    pub string_records: u64,
     pub unnamed: u64,
-    pub ambiguous: u64,
+    pub ambiguous_keys: u64,
+    pub collision_keys: u64,
+    /// Matches whose text is path-like but not a safe relative path; an exact
+    /// match is kept as a string record instead.
+    pub invalid_filenames: u64,
+    /// Matches whose variant policy never produces a record.
+    pub unused_variants: u64,
+    pub unsafe_texts: u64,
+    pub duplicates: u64,
+}
+
+/// A text that can be written to a line-oriented record without escaping.
+fn safe_text(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(|c| c.is_control() || c == '\u{7f}')
 }
 
 fn parse_key(value: &str, class: Class) -> Option<Key> {
@@ -1152,7 +1747,8 @@ fn ensure_hash_identity(conn: &Connection) -> Result<(), String> {
 
 fn find_unfinished(conn: &Connection) -> Result<Option<RunRow>, String> {
     conn.query_row(
-        "SELECT id, root, started_at, finished_at, status FROM run
+        "SELECT id, root, started_at, finished_at, status, active_seconds, pipeline, roots, \
+         inventory_complete FROM run
          WHERE finished_at IS NULL
          ORDER BY id DESC LIMIT 1",
         [],
@@ -1164,7 +1760,8 @@ fn find_unfinished(conn: &Connection) -> Result<Option<RunRow>, String> {
 
 fn latest_run(conn: &Connection) -> Result<Option<RunRow>, String> {
     conn.query_row(
-        "SELECT id, root, started_at, finished_at, status FROM run
+        "SELECT id, root, started_at, finished_at, status, active_seconds, pipeline, roots, \
+         inventory_complete FROM run
          ORDER BY id DESC LIMIT 1",
         [],
         read_run,
@@ -1180,14 +1777,18 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         started_at: row.get(2)?,
         finished_at: row.get(3)?,
         status: row.get(4)?,
+        active_seconds: row.get(5)?,
+        pipeline: row.get(6)?,
+        roots: row.get(7)?,
+        inventory_complete: row.get::<_, i64>(8)? != 0,
     })
 }
 
 fn create_run(conn: &Connection, root: &str) -> Result<RunRow, String> {
     let started = now();
     conn.execute(
-        "INSERT INTO run (root, started_at, status) VALUES (?1, ?2, 'running')",
-        params![root, started],
+        "INSERT INTO run (root, started_at, status, pipeline) VALUES (?1, ?2, 'running', ?3)",
+        params![root, started, PIPELINE_VERSION],
     )
     .map_err(|err| format!("cannot create the run: {err}"))?;
     Ok(RunRow {
@@ -1196,8 +1797,77 @@ fn create_run(conn: &Connection, root: &str) -> Result<RunRow, String> {
         started_at: started,
         finished_at: None,
         status: "running".to_string(),
+        active_seconds: 0.0,
+        pipeline: PIPELINE_VERSION,
+        roots: String::new(),
+        inventory_complete: false,
     })
 }
 
+/// Brings a schema 1 file to schema 2: columns are added in place, the
+/// per-candidate name copy is dropped, and matched text is backfilled from it.
+fn migrate_v1(conn: &Connection) -> Result<(), String> {
+    let additions = [
+        ("run", "active_seconds", "REAL NOT NULL DEFAULT 0"),
+        ("run", "pipeline", "INTEGER NOT NULL DEFAULT 0"),
+        ("run", "roots", "TEXT NOT NULL DEFAULT ''"),
+        ("run", "inventory_complete", "INTEGER NOT NULL DEFAULT 0"),
+        ("archive", "root", "INTEGER NOT NULL DEFAULT 0"),
+        ("archive", "input_size", "INTEGER"),
+        ("archive", "input_mtime", "INTEGER"),
+        ("hash", "width", "INTEGER NOT NULL DEFAULT 64"),
+        ("hash", "kind", "TEXT NOT NULL DEFAULT 'stored'"),
+        ("match", "text", "TEXT NOT NULL DEFAULT ''"),
+    ];
+    for (table, column, declaration) in additions {
+        if !has_column(conn, table, column)? {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {declaration}"),
+                [],
+            )
+            .map_err(|err| format!("cannot add {table}.{column}: {err}"))?;
+        }
+    }
+    if has_column(conn, "candidate_key", "name")? {
+        if !has_column(conn, "candidate_key", "text")? {
+            conn.execute(
+                "ALTER TABLE candidate_key ADD COLUMN text TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|err| format!("cannot add candidate_key.text: {err}"))?;
+        }
+        conn.execute("UPDATE candidate_key SET text = name WHERE text = ''", [])
+            .map_err(|err| format!("cannot backfill the candidate text: {err}"))?;
+        conn.execute("ALTER TABLE candidate_key DROP COLUMN name", [])
+            .map_err(|err| format!("cannot drop the copied candidate names: {err}"))?;
+    }
+    if has_column(conn, "match", "name")? {
+        conn.execute("UPDATE match SET text = name WHERE text = ''", [])
+            .map_err(|err| format!("cannot backfill the matched text: {err}"))?;
+        conn.execute("ALTER TABLE match DROP COLUMN name", [])
+            .map_err(|err| format!("cannot drop the copied match names: {err}"))?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS archive_root ON archive(run, root, status);")
+        .map_err(|err| format!("cannot add the archive index: {err}"))?;
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info('{table}')"))
+        .map_err(|err| format!("cannot inspect {table}: {err}"))?;
+    let rows = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| format!("cannot read the columns of {table}: {err}"))?;
+    for row in rows {
+        if row.map_err(|err| format!("cannot read a column of {table}: {err}"))? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(test)]
+mod inventory_tests;
 #[cfg(test)]
 mod tests;

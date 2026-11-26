@@ -125,6 +125,34 @@ pub enum Command {
 }
 
 pub fn run(command: Command) -> Result<(), String> {
+    let json = command.json();
+    let result = dispatch(command);
+    if let Err(err) = &result
+        && json
+    {
+        print_json(&json!({
+            "schema": DOCUMENT_SCHEMA,
+            "kind": "error",
+            "error": err,
+        }))?;
+    }
+    result
+}
+
+impl Command {
+    fn json(&self) -> bool {
+        match self {
+            Command::Scan { json, .. }
+            | Command::Status { json, .. }
+            | Command::Failures { json, .. }
+            | Command::Retry { json, .. }
+            | Command::Reconcile { json, .. }
+            | Command::Export { json, .. } => *json,
+        }
+    }
+}
+
+fn dispatch(command: Command) -> Result<(), String> {
     match command {
         Command::Scan {
             roots,
@@ -200,30 +228,70 @@ fn scan(
         None => None,
     };
     let started = Instant::now();
-    let mut store = Store::open(state, arguments.first().map(PathBuf::as_path), new_run)?;
+    let mut store = Store::open(
+        state,
+        arguments.first().map(PathBuf::as_path),
+        new_run,
+        true,
+    )?;
+    if let Some(baseline) = &baseline {
+        let keys: Vec<Key> = baseline.keys.iter().copied().collect();
+        store.add_baseline(&keys)?;
+    }
     let cancel = AtomicBool::new(false);
+    // One input row per argument, so a later invocation can tell which inputs
+    // were analysed and which were not.
+    let mut inputs: Vec<Input> = Vec::new();
     let mut roots = BTreeSet::new();
-    let mut discovery_truncated = false;
     for argument in arguments {
         let (found, cut) =
             walk::discover_roots(argument, max_directory_depth, limits.max_archives, &cancel)?;
+        inputs.push(Input {
+            argument: argument.to_string_lossy().into_owned(),
+            archives: found
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect(),
+            truncated: cut,
+            directory: argument.is_dir(),
+        });
         roots.extend(found);
-        discovery_truncated |= cut;
     }
     let roots: Vec<PathBuf> = roots.into_iter().collect();
-    if roots.is_empty() {
-        return Err("no .rpf or .zip archive was found".to_string());
-    }
+    let specs: Vec<store::RootSpec> = inputs
+        .iter()
+        .map(|input| store::RootSpec {
+            path: input.argument.clone(),
+            kind: if input.directory {
+                "directory"
+            } else {
+                "archive"
+            },
+            size: fs::metadata(&input.argument)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| meta.len()),
+            mtime: fs::metadata(&input.argument)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_secs() as i64),
+        })
+        .collect();
+    let discovered_truncated = inputs.iter().any(|input| input.truncated);
+    store.record_roots(&specs, !discovered_truncated)?;
     let temp_root = temp.join(format!("run-{}", store.run().id));
     fs::create_dir_all(&temp_root)
         .map_err(|err| format!("cannot create {}: {err}", temp_root.display()))?;
     let cleaned = clean_completed(&store, &temp_root)?;
     let run = store.run().clone();
     eprintln!(
-        "run {}: {} ({} root archives)",
+        "run {}: {} ({} archives under {} input(s))",
         run.id,
         run.root,
-        roots.len()
+        roots.len(),
+        inputs.len()
     );
     let mut walker = walk::Walker::new(&mut store, limits, executable, &temp_root, &cancel);
     let mut cancelled = false;
@@ -240,7 +308,7 @@ fn scan(
                 break;
             }
         }
-        let progress = walker.progress().clone();
+        let progress = walker.progress();
         eprintln!(
             "progress:  {} archives, {} nested, {} entries, {}",
             progress.archives_started,
@@ -249,12 +317,20 @@ fn scan(
             human_bytes(progress.bytes)
         );
     }
+    let progress = walker.progress().clone();
     drop(walker);
+    for input in &inputs {
+        let (status, reason) = input_outcome(&store, input)?;
+        store.mark_root(&input.argument, status, reason.as_deref())?;
+    }
     let matched = store.reconcile()?;
+    store.add_active(started.elapsed().as_secs_f64())?;
     let stats = store.stats()?;
+    let roots_complete = stats.roots == stats.roots_complete;
     let complete = !cancelled
         && stopped.is_none()
-        && !discovery_truncated
+        && !discovered_truncated
+        && roots_complete
         && stats.archives_pending == 0
         && stats.archives_failed == 0;
     store.finish_run(if cancelled {
@@ -268,17 +344,23 @@ fn scan(
     if let Some(directory) = lut {
         exported = store.export(directory, overwrite, baseline_dir)?;
     }
+    let invocation = Invocation {
+        seconds: started.elapsed().as_secs_f64(),
+        archives_started: progress.archives_started,
+        entries: progress.entries,
+        bytes: progress.bytes,
+    };
     let document = summary(
         &store,
         &stats,
-        &roots,
-        discovery_truncated,
+        &inputs,
+        discovered_truncated,
         matched,
         &temp_root,
         cleaned,
         &exported,
         baseline.as_ref(),
-        started.elapsed().as_secs_f64(),
+        invocation,
         stopped.as_deref(),
     )?;
     if json {
@@ -292,15 +374,85 @@ fn scan(
         Err(format!("the scan stopped: {reason}"))
     } else {
         Err(format!(
-            "the scan is incomplete: {} archives pending, {} failed, discovery truncated: {}",
-            stats.archives_pending, stats.archives_failed, discovery_truncated
+            "the scan is incomplete: {} inputs complete of {}, {} archives pending, {} failed, \
+             discovery truncated: {}",
+            stats.roots_complete,
+            stats.roots,
+            stats.archives_pending,
+            stats.archives_failed,
+            discovered_truncated
         ))
     }
 }
 
+/// One path the invocation was asked to analyse.
+#[derive(Debug, Clone)]
+struct Input {
+    argument: String,
+    archives: Vec<String>,
+    truncated: bool,
+    directory: bool,
+}
+
+/// The root status of one input, from the archives the walk assigned to it.
+fn input_outcome(store: &Store, input: &Input) -> Result<(&'static str, Option<String>), String> {
+    if input.truncated {
+        return Ok((
+            store::status::PENDING,
+            Some("the directory walk was truncated".to_string()),
+        ));
+    }
+    if input.archives.is_empty() {
+        return Ok((
+            store::status::COMPLETE,
+            Some("no archive was found".to_string()),
+        ));
+    }
+    let mut pending = 0u64;
+    let mut failed = 0u64;
+    let mut failures = 0u64;
+    for archive in &input.archives {
+        match store.archive_status(archive)?.as_deref() {
+            Some(store::status::COMPLETE) => {}
+            Some(store::status::COMPLETE_WITH_FAILURES) => failures += 1,
+            Some(store::status::FAILED) => failed += 1,
+            _ => pending += 1,
+        }
+    }
+    if failed > 0 {
+        return Ok((
+            store::status::FAILED,
+            Some(format!("{failed} archive(s) failed")),
+        ));
+    }
+    if pending > 0 {
+        return Ok((
+            store::status::PENDING,
+            Some(format!("{pending} archive(s) not read")),
+        ));
+    }
+    Ok((
+        store::status::COMPLETE,
+        if failures > 0 {
+            Some(format!("{failures} archive(s) complete with failures"))
+        } else {
+            None
+        },
+    ))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Invocation {
+    seconds: f64,
+    archives_started: u64,
+    entries: u64,
+    bytes: u64,
+}
+
 fn status(state: &Path, json: bool) -> Result<(), String> {
-    let store = Store::open(state, None, false)?;
+    let store = Store::open(state, None, false, false)?;
     let stats = store.stats()?;
+    let roots = store.roots()?;
     let run = store.run();
     let document = json!({
         "schema": DOCUMENT_SCHEMA,
@@ -311,7 +463,18 @@ fn status(state: &Path, json: bool) -> Result<(), String> {
             "started_at": run.started_at,
             "finished_at": run.finished_at,
             "status": run.status,
+            "active_seconds": run.active_seconds,
+            "inventory_complete": run.inventory_complete,
         },
+        "complete": run.status == "complete",
+        "roots": roots.iter().map(|root| json!({
+            "path": root.path,
+            "kind": root.kind,
+            "size": root.size,
+            "mtime": root.mtime,
+            "status": root.status,
+            "reason": root.reason,
+        })).collect::<Vec<_>>(),
         "stats": stats_json(&stats),
     });
     if json {
@@ -319,13 +482,28 @@ fn status(state: &Path, json: bool) -> Result<(), String> {
     } else {
         println!("run:        {} ({})", run.id, run.root);
         println!("state:      {}", run.status);
+        println!(
+            "active:     {:.1} s, inventory complete: {}",
+            run.active_seconds, run.inventory_complete
+        );
+        for root in &roots {
+            println!(
+                "input:      {} [{}]{}",
+                root.path,
+                root.status,
+                root.reason
+                    .as_deref()
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            );
+        }
         print_stats(&stats);
     }
     Ok(())
 }
 
 fn failures(state: &Path, limit: usize, json: bool) -> Result<(), String> {
-    let store = Store::open(state, None, false)?;
+    let store = Store::open(state, None, false, false)?;
     let rows = store.failures(limit)?;
     let values: Vec<Value> = rows
         .iter()
@@ -366,7 +544,7 @@ fn failures(state: &Path, limit: usize, json: bool) -> Result<(), String> {
 }
 
 fn retry(state: &Path, json: bool) -> Result<(), String> {
-    let mut store = Store::open(state, None, false)?;
+    let mut store = Store::open(state, None, false, true)?;
     let reset = store.retry_failed()?;
     let document = json!({
         "schema": DOCUMENT_SCHEMA,
@@ -382,7 +560,7 @@ fn retry(state: &Path, json: bool) -> Result<(), String> {
 }
 
 fn reconcile(state: &Path, json: bool) -> Result<(), String> {
-    let mut store = Store::open(state, None, false)?;
+    let mut store = Store::open(state, None, false, true)?;
     let added = store.reconcile()?;
     let stats = store.stats()?;
     let document = json!({
@@ -407,7 +585,7 @@ fn export(
     overwrite: bool,
     json: bool,
 ) -> Result<(), String> {
-    let store = Store::open(state, None, false)?;
+    let store = Store::open(state, None, false, false)?;
     let files = store.export(output_dir, overwrite, merge)?;
     let values: Vec<Value> = files
         .iter()
@@ -416,9 +594,16 @@ fn export(
                 "path": file.path,
                 "namespace": file.namespace,
                 "keys": file.keys,
-                "named": file.named,
+                "named_keys": file.named_keys,
+                "name_records": file.name_records,
+                "string_records": file.string_records,
                 "unnamed": file.unnamed,
-                "ambiguous_keys": file.ambiguous,
+                "ambiguous_keys": file.ambiguous_keys,
+                "collision_keys": file.collision_keys,
+                "invalid_filenames": file.invalid_filenames,
+                "unused_variants": file.unused_variants,
+                "unsafe_texts": file.unsafe_texts,
+                "duplicates": file.duplicates,
             })
         })
         .collect();
@@ -432,9 +617,23 @@ fn export(
     } else {
         for file in &files {
             println!(
-                "{}: {} keys ({} named, {} unnamed, {} ambiguous)",
-                file.path, file.keys, file.named, file.unnamed, file.ambiguous
+                "{}: {} keys ({} with text: {} name records, {} string records; {} unnamed; \
+                 {} ambiguous, {} collisions)",
+                file.path,
+                file.keys,
+                file.named_keys,
+                file.name_records,
+                file.string_records,
+                file.unnamed,
+                file.ambiguous_keys,
+                file.collision_keys
             );
+            if file.invalid_filenames > 0 || file.unsafe_texts > 0 {
+                println!(
+                    "  excluded: {} invalid filenames, {} unsafe texts, {} unused variants",
+                    file.invalid_filenames, file.unsafe_texts, file.unused_variants
+                );
+            }
         }
     }
     Ok(())
@@ -459,14 +658,14 @@ fn clean_completed(store: &Store, temp_root: &Path) -> Result<u64, String> {
 fn summary(
     store: &Store,
     stats: &Stats,
-    roots: &[PathBuf],
+    inputs: &[Input],
     discovery_truncated: bool,
     matched: u64,
     temp_root: &Path,
     cleaned: u64,
     exported: &[store::ExportFile],
     baseline: Option<&Baseline>,
-    seconds: f64,
+    invocation: Invocation,
     stopped: Option<&str>,
 ) -> Result<Value, String> {
     let run = store.run();
@@ -484,14 +683,29 @@ fn summary(
             "started_at": run.started_at,
             "finished_at": run.finished_at,
             "status": run.status,
+            "active_seconds": run.active_seconds,
+            "inventory_complete": run.inventory_complete,
         },
         "discovery": {
-            "root_archives": roots.len(),
+            "inputs": inputs.iter().map(|input| json!({
+                "path": input.argument,
+                "kind": if input.directory { "directory" } else { "archive" },
+                "archives": input.archives.len(),
+                "truncated": input.truncated,
+            })).collect::<Vec<_>>(),
             "directory_walk_truncated": discovery_truncated,
             "stopped": stopped,
-            "seconds": seconds,
-            "bytes_per_second": if seconds > 0.0 { (stats.bytes as f64 / seconds) as u64 } else { 0 },
-            "entries_per_second": if seconds > 0.0 { (stats.entries_discovered as f64 / seconds) as u64 } else { 0 },
+            "seconds": invocation.seconds,
+            "archives_started": invocation.archives_started,
+            "archives_per_second": if invocation.seconds > 0.0 {
+                (invocation.archives_started as f64 / invocation.seconds) as u64
+            } else { 0 },
+            "bytes_per_second": if invocation.seconds > 0.0 {
+                (invocation.bytes as f64 / invocation.seconds) as u64
+            } else { 0 },
+            "entries_per_second": if invocation.seconds > 0.0 {
+                (invocation.entries as f64 / invocation.seconds) as u64
+            } else { 0 },
         },
         "stats": stats_json(stats),
         "baseline": baseline_value,
@@ -506,9 +720,16 @@ fn summary(
             "path": file.path,
             "namespace": file.namespace,
             "keys": file.keys,
-            "named": file.named,
+            "named_keys": file.named_keys,
+            "name_records": file.name_records,
+            "string_records": file.string_records,
             "unnamed": file.unnamed,
-            "ambiguous_keys": file.ambiguous,
+            "ambiguous_keys": file.ambiguous_keys,
+            "collision_keys": file.collision_keys,
+            "invalid_filenames": file.invalid_filenames,
+            "unused_variants": file.unused_variants,
+            "unsafe_texts": file.unsafe_texts,
+            "duplicates": file.duplicates,
         })).collect::<Vec<_>>(),
     }))
 }
@@ -538,7 +759,11 @@ fn read_baseline(directory: &Path) -> Result<Baseline, String> {
             baseline.keys.insert(entry.hash);
             baseline.named.insert(entry.hash);
         }
+        for string in lut.strings() {
+            baseline.keys.insert(string.hash);
+        }
         baseline.unnamed.extend(lut.unnamed().iter().copied());
+        baseline.keys.extend(lut.unnamed().iter().copied());
     }
     if baseline.keys.is_empty() && baseline.unnamed.is_empty() {
         return Err(format!(
@@ -556,6 +781,7 @@ fn baseline_json(store: &Store, baseline: &Baseline) -> Result<Value, String> {
         discovered.extend(store.discovered_keys(class)?);
         named.extend(store.named_keys(class)?);
     }
+    let unresolved = store.unmatched_keys()?.len();
     Ok(json!({
         "keys": baseline.keys.len(),
         "named": baseline.named.len(),
@@ -563,7 +789,7 @@ fn baseline_json(store: &Store, baseline: &Baseline) -> Result<Value, String> {
         "known_hashes_encountered": discovered.intersection(&baseline.keys).count(),
         "new_hashes": discovered.difference(&baseline.keys).count(),
         "previously_unresolved_resolved": named.intersection(&baseline.unnamed).count(),
-        "still_unresolved": discovered.difference(&named).count(),
+        "still_unresolved": unresolved,
     }))
 }
 
@@ -602,6 +828,11 @@ fn directory_size(directory: &Path) -> u64 {
 
 fn stats_json(stats: &Stats) -> Value {
     json!({
+        "roots": {
+            "total": stats.roots,
+            "complete": stats.roots_complete,
+            "failed": stats.roots_failed,
+        },
         "archives": {
             "discovered": stats.archives_discovered,
             "completed": stats.archives_completed,
@@ -623,6 +854,8 @@ fn stats_json(stats: &Stats) -> Value {
             "unique": stats.unique_hashes,
             "unique_hash64": stats.unique_hash64,
             "unique_key32": stats.unique_key32,
+            "baseline_keys": stats.baseline_keys,
+            "unclassified_values": stats.unclassified_values,
             "by_method": stats.hashes_by_method,
             "by_confidence": stats.hashes_by_confidence,
             "resolved": stats.resolved_hashes,
@@ -636,6 +869,13 @@ fn stats_json(stats: &Stats) -> Value {
         "matches": {
             "records": stats.matches,
             "keys": stats.matched_keys,
+            "baseline_keys": stats.matched_baseline_keys,
+            "named_keys": stats.named_keys,
+            "filename_keys": stats.filename_keys,
+            "string_keys": stats.string_keys,
+            "unnamed_keys": stats.unnamed_keys,
+            "name_records": stats.name_records,
+            "string_records": stats.string_records,
             "ambiguous_keys": stats.ambiguous_keys,
             "collision_keys": stats.collisions,
         },
@@ -644,6 +884,10 @@ fn stats_json(stats: &Stats) -> Value {
 }
 
 fn print_stats(stats: &Stats) {
+    println!(
+        "inputs:     {} total, {} complete, {} failed",
+        stats.roots, stats.roots_complete, stats.roots_failed
+    );
     println!(
         "archives:   {} discovered, {} complete, {} complete with failures, {} failed, {} pending \
          ({} nested)",
@@ -664,11 +908,14 @@ fn print_stats(stats: &Stats) {
     );
     println!("bytes:      {}", human_bytes(stats.bytes));
     println!(
-        "hashes:     {} occurrences, {} unique ({} hash64, {} key32), {} resolved, {} unresolved",
+        "hashes:     {} occurrences, {} unique ({} hash64, {} key32), {} baseline, \
+         {} unclassified values, {} resolved, {} unresolved",
         stats.hashes,
         stats.unique_hashes,
         stats.unique_hash64,
         stats.unique_key32,
+        stats.baseline_keys,
+        stats.unclassified_values,
         stats.resolved_hashes,
         stats.unresolved_hashes
     );
@@ -693,8 +940,16 @@ fn print_stats(stats: &Stats) {
         stats.strings, stats.path_like_strings, stats.matched_strings
     );
     println!(
-        "matches:    {} records, {} keys, {} ambiguous keys, {} collision keys",
-        stats.matches, stats.matched_keys, stats.ambiguous_keys, stats.collisions
+        "matches:    {} records, {} keys ({} named: {} filename, {} string; {} unnamed; \
+         {} ambiguous, {} collisions)",
+        stats.matches,
+        stats.matched_keys,
+        stats.named_keys,
+        stats.filename_keys,
+        stats.string_keys,
+        stats.unnamed_keys,
+        stats.ambiguous_keys,
+        stats.collisions
     );
 }
 
@@ -707,15 +962,19 @@ fn print_summary(document: &Value) {
     );
     println!("state:      {}", run["status"].as_str().unwrap_or("?"));
     println!(
-        "discovery:  {} root archives, directory walk truncated: {}",
-        document["discovery"]["root_archives"], document["discovery"]["directory_walk_truncated"]
+        "discovery:  {} inputs, directory walk truncated: {}",
+        document["discovery"]["inputs"]
+            .as_array()
+            .map(|inputs| inputs.len())
+            .unwrap_or(0),
+        document["discovery"]["directory_walk_truncated"]
     );
     for file in document["export"].as_array().into_iter().flatten() {
         println!(
-            "export:     {} ({} keys, {} named, {} unnamed)",
+            "export:     {} ({} keys: {} with text, {} unnamed)",
             file["path"].as_str().unwrap_or("?"),
             file["keys"],
-            file["named"],
+            file["named_keys"],
             file["unnamed"]
         );
     }
@@ -756,7 +1015,13 @@ mod tests {
     #[test]
     fn empty_output_directories_are_created() {
         let temp = tempfile::tempdir().unwrap();
-        let store = Store::open(&temp.path().join("s.sqlite"), Some(Path::new("r")), true).unwrap();
+        let store = Store::open(
+            &temp.path().join("s.sqlite"),
+            Some(Path::new("r")),
+            true,
+            true,
+        )
+        .unwrap();
         let files = store.export(&temp.path().join("lut"), false, None).unwrap();
         assert_eq!(files.len(), 2);
         assert!(temp.path().join("lut/rpf9-hash64.lut").is_file());

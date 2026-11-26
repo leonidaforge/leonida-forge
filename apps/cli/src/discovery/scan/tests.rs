@@ -6,7 +6,9 @@ use crate::discovery::store::Store;
 
 fn setup() -> (Store, i64) {
     let mut store = Store::in_memory().unwrap();
-    let (archive, _) = store.ensure_archive("test.rpf", "rpf9", 0, None).unwrap();
+    let (archive, _) = store
+        .ensure_archive("test.rpf", "rpf9", 0, None, false, None)
+        .unwrap();
     store.begin_archive(archive).unwrap();
     let entry = store
         .record_entry(archive, 0, "row", None, Some(0), "test.rpf#0", Some(1))
