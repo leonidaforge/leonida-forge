@@ -214,9 +214,17 @@ pub fn extract(kind: Kind, bytes: &[u8], limits: Limits) -> Extracted {
                 scan_whole(decode(bytes).1, bytes, limits, &mut out);
             }
         }
-        Kind::Ini => extract_lines(bytes, LineKind::Ini, limits, &mut out),
-        Kind::Toml => extract_lines(bytes, LineKind::Toml, limits, &mut out),
-        Kind::Yaml => extract_lines(bytes, LineKind::Yaml, limits, &mut out),
+        Kind::Ini => extract_lines(bytes, LineKind::Ini, true, limits, &mut out),
+        Kind::Toml => {
+            if !extract_toml(bytes, limits, &mut out) {
+                extract_lines(bytes, LineKind::Toml, false, limits, &mut out);
+            }
+        }
+        Kind::Yaml => {
+            if !extract_yaml(bytes, limits, &mut out) {
+                extract_lines(bytes, LineKind::Yaml, false, limits, &mut out);
+            }
+        }
         Kind::Delimited(separator) => extract_delimited(bytes, separator, limits, &mut out),
         Kind::Rbf0 => {
             if !extract_rbf0(bytes, limits, &mut out) {
@@ -525,9 +533,46 @@ fn extract_json(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
             return false;
         }
     };
+    walk_document(&value, limits, out);
+    true
+}
+
+/// TOML and YAML documents are normalised to the same model the JSON walker
+/// uses, so every structured format yields keys, values and literals by the
+/// same rules. A document that does not parse leaves `parsed` false and the
+/// caller scans it instead.
+fn extract_toml(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
+    let (text, _) = decode(bytes);
+    match toml::from_str::<serde_json::Value>(&text) {
+        Ok(value) => {
+            walk_document(&value, limits, out);
+            true
+        }
+        Err(err) => {
+            out.warnings.push(format!("toml: {err}"));
+            false
+        }
+    }
+}
+
+fn extract_yaml(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
+    let (text, _) = decode(bytes);
+    match serde_yaml_ng::from_str::<serde_json::Value>(&text) {
+        Ok(value) => {
+            walk_document(&value, limits, out);
+            true
+        }
+        Err(err) => {
+            out.warnings.push(format!("yaml: {err}"));
+            false
+        }
+    }
+}
+
+fn walk_document(value: &serde_json::Value, limits: Limits, out: &mut Extracted) {
     out.parsed = true;
     let mut collector = Collector::new(limits);
-    let mut stack = vec![(&value, None::<String>)];
+    let mut stack = vec![(value, None::<String>)];
     while let Some((value, hint)) = stack.pop() {
         if collector.at_limit() {
             out.truncated = true;
@@ -563,7 +608,6 @@ fn extract_json(bytes: &[u8], limits: Limits, out: &mut Extracted) -> bool {
         }
     }
     collector.finish(out);
-    true
 }
 
 fn json_number_hash(number: &serde_json::Number, field: Option<&str>) -> Option<HashCandidate> {
@@ -599,9 +643,17 @@ enum LineKind {
     Yaml,
 }
 
-fn extract_lines(bytes: &[u8], kind: LineKind, limits: Limits, out: &mut Extracted) {
+fn extract_lines(
+    bytes: &[u8],
+    kind: LineKind,
+    structural: bool,
+    limits: Limits,
+    out: &mut Extracted,
+) {
     let (text, _) = decode(bytes);
-    out.parsed = true;
+    if structural {
+        out.parsed = true;
+    }
     let mut collector = Collector::new(limits);
     for line in text.lines() {
         if collector.at_limit() {

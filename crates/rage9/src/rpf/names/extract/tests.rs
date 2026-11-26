@@ -258,3 +258,36 @@ fn the_string_limit_is_reported() {
     assert!(extracted.truncated);
     assert_eq!(extracted.candidates.len(), 1);
 }
+
+#[test]
+fn toml_is_parsed_as_a_document() {
+    let document = b"[section]\nname = \"levels/props/a.ytd\"\nhash = \"0x0123456789ABCDEF\"\n";
+    let extracted = extract(Kind::Toml, document, limits());
+    assert!(extracted.parsed);
+    assert!(has(&extracted, "levels/props/a.ytd"));
+    assert!(has(&extracted, "section"));
+    assert!(
+        extracted
+            .hashes
+            .iter()
+            .any(|hash| hash.method == "hex_literal")
+    );
+}
+
+#[test]
+fn yaml_values_are_parsed_as_documents() {
+    let document = b"textures:\n  - levels/props/a.ytd\n  - levels/props/b.ytd\n";
+    let extracted = extract(Kind::Yaml, document, limits());
+    assert!(extracted.parsed);
+    assert!(has(&extracted, "levels/props/a.ytd"));
+    assert!(has(&extracted, "textures"));
+}
+
+#[test]
+fn malformed_toml_records_a_warning_and_falls_back_to_a_scan() {
+    let document = b"[section\nname = \"levels/props/a.ytd\"\n";
+    let extracted = extract(Kind::Toml, document, limits());
+    assert!(!extracted.parsed);
+    assert!(!extracted.warnings.is_empty());
+    assert!(has(&extracted, "levels/props/a.ytd"));
+}
