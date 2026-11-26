@@ -215,3 +215,24 @@ fn a_schema_one_file_is_migrated_in_place() {
     assert_eq!(candidate_text, "a/b.c");
     assert_eq!(match_text, "a/b.c");
 }
+
+#[test]
+fn a_candidate_column_is_matched_without_claiming_a_class() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    // Type 111 does not establish a class, so the column is a candidate key:
+    // a name is written only if the text reproduces it.
+    let key = hash64("levels/props/a");
+    store
+        .add_batch(
+            entry,
+            &[text("levels/props/a.rpf", "value")],
+            &[NewHash::candidate(key, "rpf_row_hash64", Some(111))],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.matches, 1);
+    assert_eq!(stats.named_keys, 1);
+    assert_eq!(stats.candidate_keys, 1);
+    assert_eq!(stats.unique_hashes, 1);
+}

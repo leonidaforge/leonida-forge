@@ -856,6 +856,7 @@ fn stats_json(stats: &Stats) -> Value {
             "unique_key32": stats.unique_key32,
             "baseline_keys": stats.baseline_keys,
             "unclassified_values": stats.unclassified_values,
+            "candidate_keys": stats.candidate_keys,
             "by_method": stats.hashes_by_method,
             "by_confidence": stats.hashes_by_confidence,
             "resolved": stats.resolved_hashes,
@@ -909,12 +910,13 @@ fn print_stats(stats: &Stats) {
     println!("bytes:      {}", human_bytes(stats.bytes));
     println!(
         "hashes:     {} occurrences, {} unique ({} hash64, {} key32), {} baseline, \
-         {} unclassified values, {} resolved, {} unresolved",
+         {} candidate, {} unclassified values, {} resolved, {} unresolved",
         stats.hashes,
         stats.unique_hashes,
         stats.unique_hash64,
         stats.unique_key32,
         stats.baseline_keys,
+        stats.candidate_keys,
         stats.unclassified_values,
         stats.resolved_hashes,
         stats.unresolved_hashes

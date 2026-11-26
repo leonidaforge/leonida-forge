@@ -26,7 +26,7 @@ pub const DOCUMENT_SCHEMA: &str = "leonida-forge.discovery/1";
 const SCHEMA_VERSION: i64 = 2;
 /// The extraction and matching rules that a checkpoint depends on. A run
 /// recorded with another value is invalidated before it is extended.
-pub const PIPELINE_VERSION: i64 = 2;
+pub const PIPELINE_VERSION: i64 = 3;
 
 const SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
@@ -259,6 +259,7 @@ impl NewHash {
 
     /// A stored value in a field whose algorithm the archive did not
     /// establish.
+    #[allow(dead_code)]
     pub fn unclassified(width: u8, value: u64, method: &str, row_type: Option<u8>) -> Self {
         Self {
             namespace: Namespace::Unclassified(width),
@@ -266,6 +267,20 @@ impl NewHash {
             method: method.to_string(),
             field: None,
             confidence: "unclassified",
+            row_type,
+        }
+    }
+
+    /// A value whose width places it in a namespace but whose field the
+    /// archive did not establish. A name is only written for it when the text
+    /// reproduces the value, so it widens discovery without claiming a class.
+    pub fn candidate(key: Key, method: &str, row_type: Option<u8>) -> Self {
+        Self {
+            namespace: Namespace::Known(key.class()),
+            value: key.value(),
+            method: method.to_string(),
+            field: None,
+            confidence: "candidate",
             row_type,
         }
     }
@@ -312,6 +327,7 @@ pub struct Stats {
     pub unique_hash64: u64,
     pub unique_key32: u64,
     pub unclassified_values: u64,
+    pub candidate_keys: u64,
     pub baseline_keys: u64,
     pub hashes_by_method: BTreeMap<String, u64>,
     pub hashes_by_confidence: BTreeMap<String, u64>,
@@ -1242,6 +1258,10 @@ impl Store {
         stats.unclassified_values = count(
             "SELECT COUNT(*) FROM (SELECT DISTINCT width, value FROM hash
               WHERE run = ?1 AND namespace = 'unclassified')",
+        )?;
+        stats.candidate_keys = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT namespace, value FROM hash
+              WHERE run = ?1 AND confidence = 'candidate')",
         )?;
         stats.strings = count("SELECT COUNT(*) FROM candidate WHERE run = ?1")?;
         stats.path_like_strings =

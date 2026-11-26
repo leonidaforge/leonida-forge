@@ -94,9 +94,10 @@ impl Failure {
 }
 
 /// The key class an RPF row type establishes for its name columns. Only the
-/// types the research verified are assigned; every other type keeps its raw
-/// values as `unclassified` evidence, because the namespace of those columns
-/// is not established.
+/// types the research verified are assigned: type 0 stores a 64-bit name hash,
+/// types 11, 14 and 255 a 32-bit key. Every other type stores its columns as
+/// candidate keys: they are matched by width, so a name is only written when
+/// the text reproduces the value, but the type does not establish the class.
 fn row_class(type_id: Option<u8>) -> Option<Class> {
     match type_id {
         Some(0) => Some(Class::Hash64),
@@ -301,7 +302,7 @@ impl<'a> Walker<'a> {
             if let Ok(Some(hash)) = entry.name_hash {
                 hashes.push(match class {
                     Some(Class::Hash64) => NewHash::stored(Key::Hash64(hash), "rpf_row", type_id),
-                    _ => NewHash::unclassified(64, hash, "rpf_row", type_id),
+                    _ => NewHash::candidate(Key::Hash64(hash), "rpf_row_hash64", type_id),
                 });
             }
             if let Ok(Some(key)) = entry.name_key
@@ -309,7 +310,7 @@ impl<'a> Walker<'a> {
             {
                 hashes.push(match class {
                     Some(Class::Key32) => NewHash::stored(Key::Key32(key), "rpf_row", type_id),
-                    _ => NewHash::unclassified(32, u64::from(key), "rpf_row", type_id),
+                    _ => NewHash::candidate(Key::Key32(key), "rpf_row_key32", type_id),
                 });
             }
             let discovered = hashes.len() as u64;
