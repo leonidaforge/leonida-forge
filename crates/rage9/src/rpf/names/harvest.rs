@@ -306,6 +306,14 @@ fn looks_like_name(text: &str) -> bool {
         && text.chars().any(|c| matches!(c, '.' | '/' | '\\'))
 }
 
+/// Whether `text` is a relative path-like candidate: it contains an ASCII
+/// alphanumeric character and a `.`, `/` or `\`, does not begin or end with a
+/// separator or a dot, and has no `..` component. A LUT record requires this
+/// stronger evidence than a candidate kept only in the analysis state.
+pub fn path_like(text: &str) -> bool {
+    looks_like_name(text)
+}
+
 /// A small, evidence-bounded set of variants. Absolute scheme prefixes and
 /// leading separators are removed; a stem is the text before the last `.`, as
 /// the engine splits it.

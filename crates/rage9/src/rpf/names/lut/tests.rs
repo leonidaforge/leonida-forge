@@ -75,17 +75,76 @@ fn preserves_spaces_inside_names() {
 fn rejects_malformed_declarations_and_records() {
     for text in [
         "# namespace: hash64\n0x0000000000000001\tname.bin\n",
-        "# leonida-forge-lut: 2\n# namespace: hash64\n",
+        "# leonida-forge-lut: 3\n# namespace: hash64\n",
         "# leonida-forge-lut: 1\n# namespace: other\n",
         "# leonida-forge-lut: 1\n0x0000000000000001\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x1\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n1234\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0xZZZZZZZZZZZZZZZZ\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x0000000000000001\n",
+        "# leonida-forge-lut: 2\n# namespace: hash64\n0x1\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x0000000000000001\tsynthetic/\u{202e}bad.bin\n",
     ] {
         assert!(Lut::parse(text.as_bytes()).is_err(), "{text:?}");
     }
+}
+
+#[test]
+fn an_unnamed_key_round_trips_in_version_two() {
+    let named = hash64(b"synthetic/asset");
+    let unnamed = Key::Hash64(0x0000_0000_0000_0001);
+    let table = Lut::with_unnamed(
+        Class::Hash64,
+        [(Key::Hash64(named), "synthetic/asset.bin".to_string())],
+        [unnamed, unnamed],
+    )
+    .unwrap();
+    assert_eq!(table.entries().len(), 1);
+    assert_eq!(table.unnamed(), &[unnamed]);
+    assert_eq!(table.keys(), 2);
+    let text = table.to_text();
+    assert!(
+        text.starts_with("# leonida-forge-lut: 2\n# namespace: hash64\n"),
+        "{text}"
+    );
+    assert!(text.contains("0x0000000000000001\n"), "{text}");
+    assert!(!text.contains("0x0000000000000001\t"), "{text}");
+    let parsed = lut(&text);
+    assert_eq!(parsed.unnamed(), &[unnamed]);
+    assert_eq!(parsed.entries(), table.entries());
+    assert_eq!(parsed.to_text(), text);
+}
+
+#[test]
+fn a_key_that_has_a_name_is_not_written_twice() {
+    let hash = hash64(b"synthetic/asset");
+    let table = Lut::with_unnamed(
+        Class::Hash64,
+        [(Key::Hash64(hash), "synthetic/asset.bin".to_string())],
+        [Key::Hash64(hash)],
+    )
+    .unwrap();
+    assert!(table.unnamed().is_empty());
+    assert!(table.to_text().starts_with("# leonida-forge-lut: 1\n"));
+}
+
+#[test]
+fn an_unnamed_key_must_use_the_declared_namespace() {
+    assert!(
+        Lut::with_unnamed(Class::Hash64, [], [Key::Key32(1)]).is_err(),
+        "a key32 key cannot be written into a hash64 LUT"
+    );
+}
+
+#[test]
+fn version_one_files_stay_readable_and_are_written_unchanged() {
+    let hash = hash64(b"synthetic/asset");
+    let text = format!(
+        "# leonida-forge-lut: 1\n# namespace: hash64\n\n0x{hash:016X}\tsynthetic/asset.bin\n"
+    );
+    let parsed = lut(&text);
+    assert!(parsed.unnamed().is_empty());
+    assert_eq!(parsed.to_text(), text);
 }
 
 #[test]

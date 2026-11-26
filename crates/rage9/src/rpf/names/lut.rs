@@ -1,5 +1,5 @@
-//! Leonida Forge LUT v1: a versioned, namespace-specific text file of
-//! hash-to-name mappings.
+//! Leonida Forge LUT: a versioned, namespace-specific text file of
+//! hash-to-name mappings and of discovered keys that have no name yet.
 //!
 //! The first records are declarations:
 //!
@@ -8,12 +8,17 @@
 //! # namespace: hash64
 //! ```
 //!
-//! Every other non-comment line is `HASH<TAB>NAME`. Hashes use a `0x` prefix,
-//! exactly 16 digits for `hash64` and exactly 8 for `key32`, and are written
-//! in uppercase. Names are UTF-8 display strings without control characters
-//! and keep their internal spaces. Records are sorted by hash and then name,
-//! so serialization is deterministic. Exact duplicates are dropped; different
-//! names for one hash are kept as separate candidates.
+//! Version 1 writes `HASH<TAB>NAME` for every record. Version 2, written only
+//! when at least one key has no name, adds `HASH` records without a name. The
+//! reader accepts both, so a version 1 file stays readable.
+//!
+//! Hashes use a `0x` prefix, exactly 16 digits for `hash64` and exactly 8 for
+//! `key32`, and are written in uppercase. Names are UTF-8 display strings
+//! without control characters and keep their internal spaces. Records are
+//! sorted by hash and then name, so serialization is deterministic. Exact
+//! duplicates are dropped; different names for one hash are kept as separate
+//! candidates. An unnamed key is retained even when no name was found, so the
+//! LUT holds the complete discovered key set.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -25,10 +30,15 @@ use super::resolve::verifies;
 use super::table::{MAX_ENTRIES, MAX_LINE, checked_name};
 use super::{Class, Key};
 
-/// The only supported format version.
+/// The format version written when every record has a name.
 pub const VERSION: u32 = 1;
-/// Larger LUT files are rejected.
-pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// The format version written when at least one record is an unnamed key.
+pub const VERSION_UNNAMED: u32 = 2;
+/// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
+/// the complete key set.
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Unnamed keys one LUT may hold.
+pub const MAX_UNNAMED: usize = 4 << 20;
 
 const VERSION_MARKER: &str = "# leonida-forge-lut:";
 const NAMESPACE_MARKER: &str = "# namespace:";
@@ -74,6 +84,8 @@ pub struct LutEntry {
 pub struct Lut {
     namespace: Class,
     entries: Vec<LutEntry>,
+    /// Keys with no name, in ascending order.
+    unnamed: Vec<Key>,
     duplicates: usize,
 }
 
@@ -99,6 +111,8 @@ impl Lut {
         let mut version = None;
         let mut namespace = None;
         let mut entries = Vec::new();
+        let mut unnamed = Vec::new();
+        let mut unnamed_seen = HashSet::new();
         let mut seen = HashSet::new();
         let mut duplicates = 0;
         for (number, raw) in bytes.split(|&byte| byte == b'\n').enumerate() {
@@ -114,10 +128,12 @@ impl Lut {
                     .trim()
                     .parse()
                     .map_err(|_| invalid(line_number, "the format version is not a number"))?;
-                if declared != VERSION {
+                if !matches!(declared, VERSION | VERSION_UNNAMED) {
                     return Err(invalid(
                         line_number,
-                        &format!("unsupported format version {declared}; expected {VERSION}"),
+                        &format!(
+                            "unsupported format version {declared}; expected {VERSION} or {VERSION_UNNAMED}"
+                        ),
                     ));
                 }
                 version = Some(declared);
@@ -139,21 +155,36 @@ impl Lut {
             }
             let namespace = namespace
                 .ok_or_else(|| invalid(line_number, "a record appears before the namespace"))?;
-            version.ok_or_else(|| {
+            let declared_version = version.ok_or_else(|| {
                 invalid(line_number, "a record appears before the format version")
             })?;
-            let (hash, name) = text
-                .split_once('\t')
-                .ok_or_else(|| invalid(line_number, "the record has no tab"))?;
+            if line.len() > MAX_LINE {
+                return Err(invalid(line_number, "the line is too long"));
+            }
+            let Some((hash, name)) = text.split_once('\t') else {
+                if declared_version < VERSION_UNNAMED {
+                    return Err(invalid(line_number, "the record has no tab"));
+                }
+                let hash = parse_hash(text.trim(), namespace, line_number)?;
+                if unnamed.len() >= MAX_UNNAMED {
+                    return Err(invalid(
+                        line_number,
+                        &format!("more than {MAX_UNNAMED} unnamed keys"),
+                    ));
+                }
+                if !unnamed_seen.insert(hash) {
+                    duplicates += 1;
+                    continue;
+                }
+                unnamed.push(hash);
+                continue;
+            };
             if name.contains('\t') {
                 return Err(invalid(line_number, "the name contains a tab"));
             }
             let hash = parse_hash(hash.trim(), namespace, line_number)?;
             let name = checked_name(name)
                 .ok_or_else(|| invalid(line_number, "the name is empty or contains controls"))?;
-            if line.len() > MAX_LINE {
-                return Err(invalid(line_number, "the line is too long"));
-            }
             let entry = LutEntry {
                 verified: verifies(&name, hash),
                 hash,
@@ -171,8 +202,8 @@ impl Lut {
             }
             entries.push(entry);
         }
-        let version_ok = version.ok_or_else(|| invalid(0, "the format version is missing"))?;
-        if version_ok != VERSION {
+        let version = version.ok_or_else(|| invalid(0, "the format version is missing"))?;
+        if !matches!(version, VERSION | VERSION_UNNAMED) {
             return Err(invalid(0, "unsupported format version"));
         }
         let namespace = namespace.ok_or_else(|| invalid(0, "the namespace is missing"))?;
@@ -182,9 +213,11 @@ impl Lut {
                 .cmp(&b.hash.value())
                 .then_with(|| a.name.cmp(&b.name))
         });
+        unnamed.sort_by_key(|key| key.value());
         Ok(Self {
             namespace,
             entries,
+            unnamed,
             duplicates,
         })
     }
@@ -194,6 +227,16 @@ impl Lut {
     pub fn new(
         namespace: Class,
         mappings: impl IntoIterator<Item = (Key, String)>,
+    ) -> Result<Self, LutError> {
+        Self::with_unnamed(namespace, mappings, [])
+    }
+
+    /// [`Lut::new`] plus keys that have no name. A key that also carries a
+    /// name is written once, as the named record.
+    pub fn with_unnamed(
+        namespace: Class,
+        mappings: impl IntoIterator<Item = (Key, String)>,
+        unnamed: impl IntoIterator<Item = Key>,
     ) -> Result<Self, LutError> {
         let mut entries = Vec::new();
         let mut seen = HashSet::new();
@@ -231,9 +274,29 @@ impl Lut {
                 .cmp(&b.hash.value())
                 .then_with(|| a.name.cmp(&b.name))
         });
+        let named: HashSet<Key> = entries.iter().map(|entry| entry.hash).collect();
+        let mut keys = Vec::new();
+        let mut key_seen = HashSet::new();
+        for key in unnamed {
+            if key.class() != namespace {
+                return Err(invalid(
+                    0,
+                    &format!("{} is not a {} key", key.canonical(), namespace.namespace()),
+                ));
+            }
+            if named.contains(&key) || !key_seen.insert(key) {
+                continue;
+            }
+            if keys.len() >= MAX_UNNAMED {
+                return Err(invalid(0, &format!("more than {MAX_UNNAMED} unnamed keys")));
+            }
+            keys.push(key);
+        }
+        keys.sort_by_key(|key| key.value());
         Ok(Self {
             namespace,
             entries,
+            unnamed: keys,
             duplicates,
         })
     }
@@ -246,6 +309,11 @@ impl Lut {
         &self.entries
     }
 
+    /// Keys discovered without a name, in ascending order.
+    pub fn unnamed(&self) -> &[Key] {
+        &self.unnamed
+    }
+
     pub fn duplicates(&self) -> usize {
         self.duplicates
     }
@@ -254,17 +322,50 @@ impl Lut {
         self.entries.iter().filter(|entry| entry.verified).count()
     }
 
+    /// Every key the LUT holds, named or not.
+    pub fn keys(&self) -> usize {
+        let named: HashSet<u64> = self
+            .entries
+            .iter()
+            .map(|entry| entry.hash.value())
+            .collect();
+        named.len() + self.unnamed.len()
+    }
+
     /// Canonical text: declarations, a blank line, then sorted records.
     pub fn to_text(&self) -> String {
+        let version = if self.unnamed.is_empty() {
+            VERSION
+        } else {
+            VERSION_UNNAMED
+        };
         let mut text = format!(
-            "{VERSION_MARKER} {VERSION}\n{NAMESPACE_MARKER} {}\n\n",
+            "{VERSION_MARKER} {version}\n{NAMESPACE_MARKER} {}\n\n",
             self.namespace.namespace()
         );
-        for entry in &self.entries {
-            text.push_str(&entry.hash.canonical());
-            text.push('\t');
-            text.push_str(&entry.name);
-            text.push('\n');
+        let mut named = self.entries.iter().peekable();
+        let mut unnamed = self.unnamed.iter().peekable();
+        loop {
+            match (named.peek(), unnamed.peek()) {
+                (Some(entry), Some(key)) if key.value() < entry.hash.value() => {
+                    text.push_str(&key.canonical());
+                    text.push('\n');
+                    unnamed.next();
+                }
+                (Some(entry), _) => {
+                    text.push_str(&entry.hash.canonical());
+                    text.push('\t');
+                    text.push_str(&entry.name);
+                    text.push('\n');
+                    named.next();
+                }
+                (None, Some(key)) => {
+                    text.push_str(&key.canonical());
+                    text.push('\n');
+                    unnamed.next();
+                }
+                (None, None) => break,
+            }
         }
         text
     }

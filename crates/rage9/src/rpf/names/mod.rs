@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use super::metadata::{Entry, Error, Metadata};
 
 pub mod builtin;
+pub mod extract;
 pub mod harvest;
 pub mod index;
 pub mod lut;
@@ -25,9 +26,12 @@ pub mod resolve;
 pub mod table;
 
 pub use builtin::Builtin;
+pub use extract::{
+    Extracted, HashCandidate, Kind as ExtractKind, Origin, Scanner, detect, extract, hash_literal,
+};
 pub use harvest::{
     Limits, Variant, VariantKind, candidate_variants, extract_identifiers, extract_strings,
-    hash_variant,
+    hash_variant, path_like,
 };
 pub use index::{HashIndex, Occurrence};
 pub use lut::{Lut, LutEntry, LutError};

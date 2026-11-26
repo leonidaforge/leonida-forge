@@ -1253,7 +1253,7 @@ fn occurrence_allows(types: &Types, type_id: Option<u8>, class: Class, variant: 
     }
 }
 
-fn extension_of(name: &str) -> Option<String> {
+pub(crate) fn extension_of(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let dot = base.rfind('.')?;
     (dot + 1 < base.len()).then(|| base[dot + 1..].to_string())
@@ -1562,6 +1562,7 @@ struct LutAudit {
     verified: usize,
     unverified: Vec<String>,
     duplicate_records: usize,
+    unnamed: usize,
     keys: usize,
     ambiguous_keys: usize,
     ambiguous_examples: Vec<String>,
@@ -1586,6 +1587,7 @@ impl LutAudit {
             "unverified": self.unverified.len(),
             "unverified_examples": self.unverified,
             "duplicate_records": self.duplicate_records,
+            "unnamed": self.unnamed,
             "keys": self.keys,
             "ambiguous_keys": self.ambiguous_keys,
             "ambiguous_examples": self.ambiguous_examples,
@@ -1605,6 +1607,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         namespace: Some(lut.namespace().namespace().to_string()),
         entries: lut.entries().len(),
         duplicate_records: lut.duplicates(),
+        unnamed: lut.unnamed().len(),
         ..LutAudit::default()
     };
     let mut by_key: BTreeMap<(Class, u64), BTreeSet<Vec<u8>>> = BTreeMap::new();
@@ -1639,7 +1642,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         }
     }
     audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
-    audit.keys = by_key.len();
+    audit.keys = by_key.len() + lut.unnamed().len();
     audit.ambiguous_keys = by_key.values().filter(|names| names.len() > 1).count();
     for ((class, value), names) in by_key.iter().filter(|(_, names)| names.len() > 1).take(20) {
         let key = match class {
@@ -1741,11 +1744,12 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                 Some(problem) => println!("{}: not read: {problem}", audit.file),
                 None => {
                     println!(
-                        "{}: {} entries ({} verified), {} keys, {} ambiguous keys, {} \
-                         normalized duplicates, {} path-unsafe names, {} duplicate records",
+                        "{}: {} entries ({} verified), {} unnamed keys, {} keys, {} ambiguous keys, \
+                         {} normalized duplicates, {} path-unsafe names, {} duplicate records",
                         audit.file,
                         audit.entries,
                         audit.verified,
+                        audit.unnamed,
                         audit.keys,
                         audit.ambiguous_keys,
                         audit.normalized_duplicates,
