@@ -1561,8 +1561,13 @@ struct LutAudit {
     entries: usize,
     verified: usize,
     unverified: Vec<String>,
+    strings: usize,
+    verified_strings: usize,
+    unverified_strings: Vec<String>,
     duplicate_records: usize,
     unnamed: usize,
+    named_keys: usize,
+    keys_with_text: usize,
     keys: usize,
     ambiguous_keys: usize,
     ambiguous_examples: Vec<String>,
@@ -1575,7 +1580,10 @@ struct LutAudit {
 
 impl LutAudit {
     fn ok(&self) -> bool {
-        self.problem.is_none() && self.verified == self.entries
+        self.problem.is_none()
+            && self.verified == self.entries
+            && self.verified_strings == self.strings
+            && self.keys == self.keys_with_text + self.unnamed
     }
 
     fn json(&self) -> Value {
@@ -1586,8 +1594,13 @@ impl LutAudit {
             "verified": self.verified,
             "unverified": self.unverified.len(),
             "unverified_examples": self.unverified,
+            "strings": self.strings,
+            "verified_strings": self.verified_strings,
+            "unverified_strings": self.unverified_strings,
             "duplicate_records": self.duplicate_records,
             "unnamed": self.unnamed,
+            "named_keys": self.named_keys,
+            "keys_with_text": self.keys_with_text,
             "keys": self.keys,
             "ambiguous_keys": self.ambiguous_keys,
             "ambiguous_examples": self.ambiguous_examples,
@@ -1606,6 +1619,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         file: file.to_string(),
         namespace: Some(lut.namespace().namespace().to_string()),
         entries: lut.entries().len(),
+        strings: lut.strings().len(),
         duplicate_records: lut.duplicates(),
         unnamed: lut.unnamed().len(),
         ..LutAudit::default()
@@ -1642,7 +1656,23 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         }
     }
     audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
-    audit.keys = by_key.len() + lut.unnamed().len();
+    for string in lut.strings() {
+        if string.verified {
+            audit.verified_strings += 1;
+        } else if audit.unverified_strings.len() < 20 {
+            audit
+                .unverified_strings
+                .push(format!("{} {}", string.hash.canonical(), string.text));
+        }
+        let normalized = lforge_rage9::rpf::names::table::normalized(&string.text);
+        by_key
+            .entry((string.hash.class(), string.hash.value()))
+            .or_default()
+            .insert(normalized);
+    }
+    audit.named_keys = lut.named_keys();
+    audit.keys_with_text = lut.keys_with_text();
+    audit.keys = lut.keys();
     audit.ambiguous_keys = by_key.values().filter(|names| names.len() > 1).count();
     for ((class, value), names) in by_key.iter().filter(|(_, names)| names.len() > 1).take(20) {
         let key = match class {
@@ -1744,13 +1774,18 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                 Some(problem) => println!("{}: not read: {problem}", audit.file),
                 None => {
                     println!(
-                        "{}: {} entries ({} verified), {} unnamed keys, {} keys, {} ambiguous keys, \
-                         {} normalized duplicates, {} path-unsafe names, {} duplicate records",
+                        "{}: {} entries ({} verified), {} strings ({} verified), {} unnamed keys, \
+                         {} keys ({} with text, {} named), {} ambiguous keys, {} normalized \
+                         duplicates, {} path-unsafe names, {} duplicate records",
                         audit.file,
                         audit.entries,
                         audit.verified,
+                        audit.strings,
+                        audit.verified_strings,
                         audit.unnamed,
                         audit.keys,
+                        audit.keys_with_text,
+                        audit.named_keys,
                         audit.ambiguous_keys,
                         audit.normalized_duplicates,
                         audit.path_unsafe,
@@ -1758,6 +1793,9 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                     );
                     for example in &audit.unverified {
                         println!("  unverified: {example}");
+                    }
+                    for example in &audit.unverified_strings {
+                        println!("  unverified string: {example}");
                     }
                     for example in &audit.ambiguous_examples {
                         println!("  ambiguous: {example}");

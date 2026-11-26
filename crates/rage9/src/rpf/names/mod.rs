@@ -34,7 +34,7 @@ pub use harvest::{
     hash_variant, path_like,
 };
 pub use index::{HashIndex, Occurrence};
-pub use lut::{Lut, LutEntry, LutError};
+pub use lut::{Lut, LutEntry, LutError, LutString};
 pub use resolve::{
     CandidateOutcome, CandidateResult, Name, Namespace, Resolution, ResolutionSet, Resolver,
     RowNames,

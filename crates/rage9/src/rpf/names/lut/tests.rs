@@ -75,7 +75,7 @@ fn preserves_spaces_inside_names() {
 fn rejects_malformed_declarations_and_records() {
     for text in [
         "# namespace: hash64\n0x0000000000000001\tname.bin\n",
-        "# leonida-forge-lut: 3\n# namespace: hash64\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n",
         "# leonida-forge-lut: 1\n# namespace: other\n",
         "# leonida-forge-lut: 1\n0x0000000000000001\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x1\tname.bin\n",
@@ -83,10 +83,75 @@ fn rejects_malformed_declarations_and_records() {
         "# leonida-forge-lut: 1\n# namespace: hash64\n0xZZZZZZZZZZZZZZZZ\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x0000000000000001\n",
         "# leonida-forge-lut: 2\n# namespace: hash64\n0x1\n",
+        "# leonida-forge-lut: 2\n# namespace: hash64\n0x0000000000000001\ttext\tstring\n",
+        "# leonida-forge-lut: 3\n# namespace: hash64\n0x0000000000000001\ttext\tfilename\n",
+        "# leonida-forge-lut: 3\n# namespace: hash64\n0x0000000000000001\ttext\tstring\textra\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x0000000000000001\tsynthetic/\u{202e}bad.bin\n",
     ] {
         assert!(Lut::parse(text.as_bytes()).is_err(), "{text:?}");
     }
+}
+
+#[test]
+fn string_records_round_trip_in_version_three() {
+    let key = Key::Hash64(hash64(b"DiffuseTex"));
+    let table = Lut::with_matches(
+        Class::Hash64,
+        [(
+            Key::Hash64(hash64(b"synthetic/asset")),
+            "synthetic/asset.bin".to_string(),
+        )],
+        [(key, "DiffuseTex".to_string())],
+        [Key::Hash64(0x0000_0000_0000_0001)],
+    )
+    .unwrap();
+    assert_eq!(table.strings().len(), 1);
+    assert!(table.strings()[0].verified);
+    assert_eq!(table.keys(), 3);
+    let text = table.to_text();
+    assert!(text.starts_with("# leonida-forge-lut: 3\n"), "{text}");
+    assert!(text.contains("DiffuseTex\tstring\n"), "{text}");
+    let parsed = lut(&text);
+    assert_eq!(parsed.strings(), table.strings());
+    assert_eq!(parsed.entries(), table.entries());
+    assert_eq!(parsed.to_text(), text);
+}
+
+#[test]
+fn a_filename_text_is_not_repeated_as_a_string() {
+    let hash = hash64(b"synthetic/asset");
+    let table = Lut::with_matches(
+        Class::Hash64,
+        [(Key::Hash64(hash), "synthetic/asset.bin".to_string())],
+        [(Key::Hash64(hash), "synthetic/asset.bin".to_string())],
+        [],
+    )
+    .unwrap();
+    assert!(table.strings().is_empty());
+    assert_eq!(table.duplicates(), 1);
+    assert_eq!(table.keys(), 1);
+    assert_eq!(table.named_keys(), 1);
+    assert_eq!(table.keys_with_text(), 1);
+}
+
+#[test]
+fn the_key_count_is_named_plus_unnamed() {
+    let named = Key::Hash64(hash64(b"synthetic/asset"));
+    let texted = Key::Hash64(hash64(b"DiffuseTex"));
+    let unnamed = Key::Hash64(0x0000_0000_0000_0002);
+    let table = Lut::with_matches(
+        Class::Hash64,
+        [(named, "synthetic/asset.bin".to_string())],
+        [(texted, "DiffuseTex".to_string())],
+        [unnamed],
+    )
+    .unwrap();
+    assert_eq!(table.keys(), 3);
+    assert_eq!(table.keys_with_text(), 2);
+    assert_eq!(table.keys() - table.keys_with_text(), 1);
+    assert_eq!(table.named_keys(), 1);
+    assert_eq!(table.strings().len(), 1);
+    assert_eq!(table.unnamed().len(), 1);
 }
 
 #[test]
