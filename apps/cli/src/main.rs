@@ -2,6 +2,7 @@ mod archive;
 mod census;
 mod context;
 mod debug;
+mod discovery;
 mod inspect;
 mod metadata;
 mod metadata_names;
@@ -63,6 +64,9 @@ enum Command {
     /// Diagnostic tools for development, format research and regressions
     #[command(subcommand)]
     Debug(debug::Command),
+    /// Scan archives, executables and loose files for strings and name hashes
+    #[command(subcommand)]
+    Discovery(discovery::Command),
 }
 
 /// A command failure with the exit code that describes it.
@@ -144,6 +148,7 @@ fn run() -> ExitCode {
         Command::Info { json } => info(json),
         Command::Archive { options, command } => archive::run(options, command),
         Command::Debug(command) => debug::run(command),
+        Command::Discovery(command) => discovery::run(command).map_err(CliError::from),
     };
     report(result)
 }

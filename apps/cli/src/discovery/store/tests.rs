@@ -1,0 +1,341 @@
+use super::*;
+
+fn store() -> Store {
+    Store::in_memory().unwrap()
+}
+
+fn text<'a>(text: &'a str, origin: &'a str) -> TextCandidate<'a> {
+    TextCandidate {
+        text,
+        origin,
+        format: "test",
+    }
+}
+
+/// A fresh entry in a fresh archive, and its identity.
+fn new_entry(store: &mut Store, archive_name: &str, ordinal: i64) -> i64 {
+    let (archive, _) = store.ensure_archive(archive_name, "test", 0, None).unwrap();
+    store.begin_archive(archive).unwrap();
+    store
+        .record_entry(
+            archive,
+            ordinal,
+            "row",
+            None,
+            Some(0),
+            &format!("{archive_name}#{ordinal}"),
+            Some(1),
+        )
+        .unwrap()
+}
+
+fn hash64_of(text: &str) -> Key {
+    Key::Hash64(lforge_rage9::rpf::names::hash64(text.as_bytes()))
+}
+
+fn key32_of(text: &str) -> Key {
+    Key::Key32(lforge_rage9::rpf::names::joaat(text.as_bytes()))
+}
+
+#[test]
+fn a_string_found_before_its_hash_still_matches() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    store
+        .add_batch(entry, &[text("levels/props/a", "value")], &[])
+        .unwrap();
+    assert_eq!(store.stats().unwrap().matches, 0);
+    store
+        .add_batch(
+            entry,
+            &[],
+            &[NewHash::stored(
+                hash64_of("levels/props/a"),
+                "rpf_row",
+                Some(0),
+            )],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_hashes, 1);
+    assert_eq!(stats.matched_strings, 1);
+    assert_eq!(stats.resolved_hashes, 1);
+    assert_eq!(stats.unresolved_hashes, 0);
+}
+
+#[test]
+fn a_hash_found_before_its_string_still_matches() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    store
+        .add_batch(
+            entry,
+            &[],
+            &[NewHash::stored(
+                hash64_of("levels/props/a"),
+                "rpf_row",
+                Some(0),
+            )],
+        )
+        .unwrap();
+    assert_eq!(store.stats().unwrap().matches, 0);
+    store
+        .add_batch(entry, &[text("levels/props/a", "value")], &[])
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.matched_strings, 1);
+}
+
+#[test]
+fn a_string_and_its_hash_in_different_archives_still_match() {
+    let mut store = store();
+    let first = new_entry(&mut store, "a.rpf", 0);
+    let second = new_entry(&mut store, "b.rpf", 0);
+    store
+        .add_batch(first, &[text("levels/props/a", "value")], &[])
+        .unwrap();
+    store
+        .add_batch(
+            second,
+            &[],
+            &[NewHash::stored(
+                hash64_of("levels/props/a"),
+                "rpf_row",
+                Some(0),
+            )],
+        )
+        .unwrap();
+    assert_eq!(store.stats().unwrap().matched_strings, 1);
+}
+
+#[test]
+fn duplicate_candidates_and_hashes_are_idempotent() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let hash = NewHash::stored(hash64_of("levels/props/a"), "rpf_row", Some(0));
+    for _ in 0..3 {
+        store
+            .add_batch(
+                entry,
+                &[
+                    text("levels/props/a", "value"),
+                    text("levels/props/a", "attribute_value"),
+                ],
+                std::slice::from_ref(&hash),
+            )
+            .unwrap();
+    }
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.hashes, 1);
+    assert_eq!(stats.strings, 1);
+    assert_eq!(stats.matched_strings, 1);
+}
+
+#[test]
+fn two_names_for_one_hash_are_both_kept_and_reported_ambiguous() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let key = hash64_of("levels/props/a");
+    store
+        .add_batch(
+            entry,
+            &[
+                text("levels/props/a", "value"),
+                text("levels/props/a.bin", "value"),
+            ],
+            &[NewHash::stored(key, "rpf_row", Some(0))],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.unique_hashes, 1);
+    assert_eq!(stats.matched_strings, 2);
+    assert_eq!(stats.collisions, 1);
+    assert_eq!(stats.ambiguous_keys, 1);
+}
+
+#[test]
+fn an_unmatched_string_stays_out_of_the_lut() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    store
+        .add_batch(
+            entry,
+            &[text("levels/unknown/asset", "value")],
+            &[NewHash::stored(
+                hash64_of("levels/props/other"),
+                "rpf_row",
+                Some(0),
+            )],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.strings, 1);
+    assert_eq!(stats.matched_strings, 0);
+    assert_eq!(stats.unresolved_hashes, 1);
+}
+
+#[test]
+fn export_writes_every_key_and_only_verified_names() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let matched = hash64_of("levels/props/a");
+    let unmatched = Key::Hash64(0x1234_5678_9ABC_DEF0);
+    store
+        .add_batch(
+            entry,
+            &[text("levels/props/a", "value")],
+            &[
+                NewHash::stored(matched, "rpf_row", Some(0)),
+                NewHash::stored(unmatched, "rpf_row", Some(0)),
+            ],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let files = store.export(temp.path(), false).unwrap();
+    let file = files
+        .iter()
+        .find(|file| file.namespace == "hash64")
+        .unwrap();
+    assert_eq!(file.keys, 2);
+    assert_eq!(file.named, 1);
+    assert_eq!(file.unnamed, 1);
+    let text = std::fs::read_to_string(&file.path).unwrap();
+    assert!(text.contains("levels/props/a"), "{text}");
+    assert!(text.starts_with("# leonida-forge-lut: 2\n"), "{text}");
+    let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
+    assert_eq!(parsed.entries().len(), 1);
+    assert_eq!(parsed.unnamed().len(), 1);
+    assert!(parsed.entries()[0].verified);
+}
+
+#[test]
+fn a_key32_name_needs_a_class_verified_row_type() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let key = key32_of("levels/props/a");
+    store
+        .add_batch(
+            entry,
+            &[text("levels/props/a", "value")],
+            &[NewHash::stored(key, "rpf_row", Some(0))],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let files = store.export(temp.path(), false).unwrap();
+    let file = files.iter().find(|file| file.namespace == "key32").unwrap();
+    assert_eq!(file.named, 0, "type 0 is not a key32 class");
+
+    let second = new_entry(&mut store, "b.rpf", 0);
+    store
+        .add_batch(
+            second,
+            &[text("levels/props/a", "value")],
+            &[NewHash::stored(key, "rpf_row", Some(255))],
+        )
+        .unwrap();
+    let files = store.export(temp.path(), true).unwrap();
+    let file = files.iter().find(|file| file.namespace == "key32").unwrap();
+    assert_eq!(file.named, 1);
+}
+
+#[test]
+fn a_completed_archive_is_not_reported_as_pending() {
+    let mut store = store();
+    let (archive, complete) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+    assert!(!complete);
+    store.begin_archive(archive).unwrap();
+    store
+        .finish_archive(archive, status::COMPLETE_WITH_FAILURES, None, 3, 100)
+        .unwrap();
+    let (same, complete) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+    assert_eq!(same, archive);
+    assert!(complete);
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.archives_with_failures, 1);
+    assert_eq!(stats.archives_pending, 0);
+}
+
+#[test]
+fn retry_resets_failed_archives_and_entries() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    store
+        .finish_entry(
+            entry,
+            status::FAILED,
+            Some("decoding"),
+            Some("bad"),
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+    let archive = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap().0;
+    store
+        .finish_archive(archive, status::FAILED, Some("bad"), 0, 0)
+        .unwrap();
+    assert_eq!(store.stats().unwrap().entries_failed, 1);
+    assert_eq!(store.stats().unwrap().archives_failed, 1);
+    assert_eq!(store.retry_failed().unwrap(), 1);
+    assert_eq!(store.stats().unwrap().entries_failed, 0);
+    assert_eq!(store.stats().unwrap().archives_pending, 1);
+}
+
+#[test]
+fn state_survives_reopening_the_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.sqlite");
+    {
+        let mut store = Store::open(&path, Some(Path::new("root")), true).unwrap();
+        let (archive, _) = store.ensure_archive("a.rpf", "rpf9", 0, None).unwrap();
+        store.begin_archive(archive).unwrap();
+        let entry = store
+            .record_entry(archive, 0, "row", None, Some(0), "a.rpf#0", Some(1))
+            .unwrap();
+        store
+            .add_batch(
+                entry,
+                &[text("levels/props/a", "value")],
+                &[NewHash::stored(
+                    hash64_of("levels/props/a"),
+                    "rpf_row",
+                    Some(0),
+                )],
+            )
+            .unwrap();
+        store
+            .finish_entry(entry, status::SCANNED, None, None, 1, 1, 1, Some("binary"))
+            .unwrap();
+        store
+            .finish_archive(archive, status::COMPLETE, None, 1, 1)
+            .unwrap();
+    }
+    let reopened = Store::open(&path, Some(Path::new("root")), false).unwrap();
+    let stats = reopened.stats().unwrap();
+    assert_eq!(stats.matched_strings, 1);
+    assert_eq!(stats.entries_scanned, 1);
+    assert_eq!(stats.archives_completed, 1);
+}
+
+#[test]
+fn failures_are_listed_with_their_stage() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    store
+        .finish_entry(
+            entry,
+            status::FAILED,
+            Some("compression"),
+            Some("unsupported compression"),
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+    let failures = store.failures(10).unwrap();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].stage, "compression");
+    assert_eq!(failures[0].reason, "unsupported compression");
+}
