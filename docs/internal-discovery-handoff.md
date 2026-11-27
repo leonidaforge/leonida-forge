@@ -1,105 +1,164 @@
 # Archive string and hash discovery: handoff
 
-State of the discovery pipeline after the review, hardening and first full
-execution attempt. Written 2026-11-26.
+Third round: correctness of the baseline and of the evidence model, the
+performance fix, and the execution. Written 2026-11-27.
 
-## Result
+## Repository status
 
-The implementation is hardened and committed on `feat/archive-string-hash-discovery`.
-The full run over `D:\GTA VI` is started and incomplete. It is resumable, and no
-result is presented as complete.
+- `leonida-forge` worktree `worktrees/archive-string-hash-discovery/leonida-forge`,
+  branch `feat/archive-string-hash-discovery`, head `d5c9a8c` before the last
+  test commit; the working tree is clean after each commit.
+- `research` worktree `worktrees/archive-string-hash-discovery/research`, branch
+  `feat/archive-string-hash-discovery`, head `bc97042`.
+- Neither branch is merged or pushed. `main` is untouched.
+- The analysis binary was built with `CARGO_TARGET_DIR=F:\research\build\asd`
+  from the committed revision at the time, SHA-256 `4EBEF91F...`. The shared
+  `leonida-forge/target` directory is used by every worktree and is not a
+  trustworthy identity for a run; the second run used it, which is why this
+  build is isolated.
 
-## What changed
+## Evidence integrity
 
-Commit `6697543` adds the LUT version 3 string record. A match whose text
-reproduces the key but is not a usable relative path is written as
-`HASH<TAB>TEXT<TAB>string`. Before, such a match produced an unnamed key and the
-text was lost. Version selection is derived from the content: 3 when a string
-record exists, 2 when only unnamed keys exist, 1 otherwise.
+- Canonical baseline: `research/names/rpf9-hash64.lut` and
+  `rpf9-key32.lut` at research commit `c24095f`, 2250 and 233 records,
+  SHA-256 `B7092C20...` and `59AD8DE1...`. A snapshot with those digests is at
+  `F:\research\archive-string-hash-discovery\baseline-c24095f`.
+- The second run used `analysis/lut-merged` as its baseline. That file came from
+  the first pipeline, which recorded both row columns as keys for every type; it
+  holds 4999 `hash64` and 2865 `key32` keys, most of which were never published.
+  Loading it would have re-imported keys the corrected rules do not establish.
+  It is not used, and no state file was migrated from it: the contaminated keys
+  cannot be separated from the legitimate ones without re-deriving them, so the
+  new run starts from an empty state and the canonical LUT only.
+- A key now carries its evidence: `stored` (a field whose class the archive
+  establishes), `literal` (a hexadecimal literal or a number under a hash field
+  name), `candidate` (a column whose class is not established), `baseline`
+  (from a previous LUT). The state keeps it per key, and LUT version 4 writes it
+  per record.
+- Version 4 keeps every earlier file valid: a file whose keys are all `stored`
+  is still written at version 1, 2 or 3, so a round trip is byte-identical.
+  Versions 1 to 3 read as `stored`. A reader that only knows 1 to 3 must refuse
+  version 4 rather than misread a four-field record.
+- Consumers: the resolver, the desktop application and the exporter read names
+  through `Lut::entries`, `strings` and `unnamed`, which are unchanged. A name
+  is still written only when hashing its text or its stem reproduces the key, so
+  evidence never turns a candidate match into a filename. What evidence adds is
+  the key's origin, available through `Lut::evidence`.
+- Unmatched strings stay out of the LUT. Unclassified numeric values, whose
+  namespace is unknown, are not written to either namespace file; the state
+  keeps them and the run reports their count.
 
-Commit `737f13c` fixes the key accounting and the state file. The row columns
-are no longer published as keys in both namespaces for every type. Type 0
-establishes the 64-bit column and types 11, 14 and 255 the 32-bit column; those
-are stored keys. Every other type stores each nonzero column as a candidate key
-that produces a name only when a text reproduces it. The state schema rises to
-2 and records the requested inputs with size and modification time, the time
-spent in each invocation, the pipeline version, baseline keys and per-record
-export accounting.
+## Performance
 
-Commit `068df1c` replaces the line splitting for TOML and YAML with real
-parsers. A document that fails its parser is scanned and the entry records the
-fallback. The line fallback no longer claims the document was parsed, which was
-the reason a broken document looked like a successful parse.
+Reproducible measurement of the extraction and write path, independent of
+archive traversal:
 
-The research note and the LUT format documentation are updated in
-`research/names/README.md` and `research/formats/containers/rpf9/names.md`
-(commit `d5fc551` in the research worktree).
+```text
+lforge discovery bench --payloads <dir> --state <new.sqlite> --temp <dir> --json
+```
 
-## Verified by test
+Two corpora: 12 real payloads extracted read-only from the installation
+(7.4 MiB, mixed animation tables and binary resources), and 40 synthetic
+payloads (200 MiB) built from the measured mix: one third random binary with
+ASCII runs, one third UTF-16LE animation identifiers, one third XML documents of
+asset paths.
 
-- 86 `rpf::names` tests, including the version 3 round trip, a filename not
-  repeated as a string, the key-count invariant, TOML and YAML documents, and a
-  malformed document that falls back to a scan.
-- 64 CLI unit tests and the integration suites, including an unsafe path kept as
-  a string, a changed root file read again, root inventory identity, and a
-  checkpoint from another pipeline version invalidated.
-- `cargo clippy --workspace --all-targets -- -D warnings` and
-  `cargo test --workspace --locked` pass. The release binary builds.
+| Corpus | State | Extract | Persist | Flush | Reconcile | Total | Rate |
+| ------ | ----- | ------- | ------- | ----- | --------- | ----- | ---- |
+| 200 MiB | fresh | 4.8 s | 5.9 s | 0.05 s | 0.03 s | 12.2 s | 16.4 MiB/s |
+| 200 MiB | populated | 4.6 s | 4.3 s | 2.5 s | 0.07 s | 11.8 s | 17.0 MiB/s |
 
-## Established from archive data
+Before: 521 MiB in 4.8 hours, about 31 KiB/s, on the same class of payloads. The
+full installation measured 10.4 MiB/s sustained over 1.4 GiB of decoded payload;
+its rate is lower because archive opening and metadata authentication are outside
+the bench.
 
-- The repository install holds 109 files, 208.6 GB, of which 22 are RPF9
-  archives totalling 150.2 GB.
-- The nested archive `D:\GTA VI\script.rpf!/row:0` authenticates and lists two
-  rows. Row 0 is not readable: it declares one chunk, encoding 2, logical size
-  1,310,720 bytes and 331,728 stored bytes, and neither the transform verifier
-  nor the recovery scanner finds a zlib stream in that region. The cause is not
-  established. The run records it as a failed entry.
-- In the first partial run, 1647 of 6540 stored row fields were type 111, which
-  no published source classifies. This is why established-only classes leave
-  most rows unnamed.
+What changed:
 
-## Assumed, not established
+- Discoveries buffer to a bounded batch (20k texts, 8 MiB of text, 60k
+  occurrences, 8k hashes) and each batch is one transaction: candidates are
+  inserted in text order, ids come back in one join driven by the batch table,
+  and keys are computed only for texts the batch created.
+- Every extracted string used to cost two candidate statements plus up to twelve
+  key rows committed per entry. That is what the previous run spent 4.8 hours on
+  for 521 MiB.
+- The candidate shape policy rejects the four to eight byte ASCII runs that
+  decoding a binary payload produces. In the previous run 1,897,189 of
+  2,802,283 stored candidates were at most four bytes and the average length was
+  4.8 bytes; most of them were not even ASCII. The policy keeps a run only when
+  it is path-shaped, or an identifier of at least six bytes with a separator or
+  at least twelve bytes. Parsed documents keep their field names at any length.
+  Rejected runs are counted per entry and summed in the stats.
+- Peak resident memory of a bench run stays under 200 MiB. The state grows by
+  roughly 0.3 MiB per MiB of decoded payload at the measured density.
 
-- Candidate columns are recorded under the namespace their width selects. A
-  name is only written when the text reproduces the value, so no name is
-  invented, but the type still does not establish the class. State and reports
-  keep the distinction.
-- A type 14 payload was described in an earlier summary as a string table
-  followed by 40-byte records whose first `u32` is the key of the same-index
-  string, from one sample. That layout is not in the research corpus and no
-  extractor was written. The generic scan already extracts the strings, and the
-  type's 32-bit column is already a stored key, so only the pairing is missing.
+Remaining bottlenecks, in order: archive authentication and metadata decode,
+which happen once per archive and sit outside the bench; payload-transform
+verification, which probes up to 8 MiB per transformed row and tries each
+candidate key state; and the candidate unique index, now the largest single
+write cost inside a flush.
 
-## Run state
+## Research
 
-- State: `F:\research\archive-string-hash-discovery\analysis2\state.sqlite`
-- Temporary: `F:\research\archive-string-hash-discovery\analysis2\temp`
-- LUT output: `F:\research\archive-string-hash-discovery\analysis2\lut`
-- Baseline: `F:\research\archive-string-hash-discovery\analysis\lut-merged`
-- Progress log: `F:\research\archive-string-hash-discovery\analysis2\progress.log`
+- Hash-bearing structures the scan extracts: RPF9 row name columns (`stored` for
+  types 0, 11, 14 and 255; `candidate` for every other type), hexadecimal
+  literals and hash-named numbers in structured payloads (`literal`).
+- Established but not extracted: the texture dictionary record name hash and the
+  drawable texture parameter `name_hash`. Both are 32-bit, both verify against
+  joaat of their own text, and both are reachable through
+  `archive resource --dictionary` and the drawable walk. The archive-wide scan has
+  no resource pass, so their keys are missing from the run. This is the largest
+  known gap and the next piece of work.
+- Type 111 is the most common type in the sample (1647 rows) with both columns
+  nonzero and no established class. Its rows are candidate keys: matched by
+  width, never claimed as a class.
+- Type 14: the first run saw types 0, 5, 11, 66, 89, 96, 111 and 255 and no type
+  14 row at all. The reported string-table-plus-40-byte-record layout cannot be
+  tested on this data, is not implemented, and is not published as a format.
+- The unreadable script row is the only type 89 row in the installation: one
+  chunk, encoding 2, 331,728 stored bytes, 1,310,720 logical, cipher type 17 with
+  key id `0x1000002D`. No candidate keystream verifies under either range rule,
+  the recovery scanner finds no zlib stream there, and the stored bytes are not
+  plain zlib, raw deflate, LZMA or bzip2. Without a second type 89 row there is
+  nothing to compare against, so the blocker stays open and the row is recorded
+  as failed.
 
-The run is incomplete: the input is pending, one archive is in progress, and no
-LUT has been published to the research corpus. Resume with:
+## Analysis
+
+The third run is in progress from a clean state with the canonical baseline:
+
+- State `F:\research\archive-string-hash-discovery\analysis3\state.sqlite`,
+  temporary `...\analysis3\temp`, LUT output `...\analysis3\lut`.
+- The baseline files are recorded in the run's report with their digests; 2483
+  keys were loaded as `baseline` matching targets.
+- At the last reading, 1.7 GiB decoded: 15,302 entries, 474,408 distinct strings
+  of which 411,651 path-shaped, 11,973 matched, 32,927 key occurrences with
+  15,303 `hash64` and 15,141 `key32` distinct values, 23,946 keys resolved and
+  8,926 unresolved. Two nested archives were in flight and no archive had failed.
+- The run reports `complete` only when every input is complete, the walk was not
+  truncated, no archive is pending or failed, and no entry failed. A run that
+  visited everything but could not read some entries reports
+  `complete_with_failures` and exits non-zero, so coverage and success cannot be
+  confused.
+
+Exact command:
 
 ```text
 lforge.exe discovery scan "D:\GTA VI" ^
-  --state F:\research\archive-string-hash-discovery\analysis2\state.sqlite ^
-  --temp F:\research\archive-string-hash-discovery\analysis2\temp ^
+  --state F:\research\archive-string-hash-discovery\analysis3\state.sqlite ^
+  --temp F:\research\archive-string-hash-discovery\analysis3\temp ^
   --executable "D:\GTA VI\game_scarlett_master.exe" ^
-  --lut F:\research\archive-string-hash-discovery\analysis2\lut ^
-  --baseline F:\research\archive-string-hash-discovery\analysis\lut-merged ^
+  --lut F:\research\archive-string-hash-discovery\analysis3\lut ^
+  --baseline F:\research\archive-string-hash-discovery\baseline-c24095f ^
   --overwrite --json
 ```
 
-Omit `--new-run` to resume. The research LUT files stay untouched until a run
-reports `complete: true`.
+Omit `--new-run` to resume. Only one writer may hold a state file; a second is
+refused by an operating-system lock on `<state>.lock`.
 
-## Measured throughput
+## Not done
 
-The run extracts about 6,000 strings per MiB of decoded payload and writes one
-candidate row per text plus up to four key rows. Observed rate is roughly
-100 KiB of payload per second. The dominant cost is per-row statements against
-SQLite state, not decompression. A batch commit across entries and a match at
-insert time instead of a join would be the next step if the full installation
-has to finish in hours rather than days.
+- The payload-level resource pass for the dictionary and drawable structures.
+- Publication of a merged LUT. The research LUT files stay untouched until a run
+  reports `complete`, and the run in progress has not finished.
+- A second type 89 sample, and the chunk method its decoder would need.
