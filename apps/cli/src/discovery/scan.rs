@@ -89,7 +89,13 @@ pub struct Outcome {
     pub format: String,
     pub strings: u64,
     pub hashes: u64,
+    /// Runs that failed the candidate shape policy.
+    pub rejected: u64,
     pub bytes: u64,
+    /// Time spent in the format-aware extraction.
+    pub extract_seconds: f64,
+    /// Time spent buffering the findings into the state.
+    pub persist_seconds: f64,
     /// A recoverable warning, such as a fallback to the scanner.
     pub stage: Option<&'static str>,
     pub reason: Option<String>,
@@ -135,7 +141,9 @@ pub fn scan_input(
             }
         }
         let bytes = document.len() as u64;
+        let extracting = std::time::Instant::now();
         let extracted = extract::extract(kind, &document, limits.strings());
+        let extract_seconds = extracting.elapsed().as_secs_f64();
         let built: Vec<NewHash> = extracted
             .hashes
             .iter()
@@ -143,8 +151,10 @@ pub fn scan_input(
             .chain(extra.iter().cloned())
             .collect();
         let hashes = built.len() as u64;
+        let persisting = std::time::Instant::now();
         let strings = persist_candidates(store, entry, kind, &extracted.candidates, &built)
             .map_err(|err| ("storage", err))?;
+        let persist_seconds = persisting.elapsed().as_secs_f64();
         let (stage, reason) = if extracted.parsed {
             let mut reason = extracted.warnings.join("; ");
             if extracted.truncated {
@@ -167,7 +177,10 @@ pub fn scan_input(
             format: kind.name().to_string(),
             strings,
             hashes,
+            rejected: extracted.rejected,
             bytes,
+            extract_seconds,
+            persist_seconds,
             stage,
             reason,
         });
@@ -187,6 +200,8 @@ pub fn scan_input(
     };
     let mut scanner = Scanner::new(stream_kind, limits.strings());
     let mut bytes = prefix.len() as u64;
+    let stream_start = std::time::Instant::now();
+    let mut persist_seconds = 0.0f64;
     scanner.push(&prefix);
     let mut strings = 0u64;
     let mut truncated = false;
@@ -200,7 +215,9 @@ pub fn scan_input(
             }
             persist_candidates(store, entry, kind, &candidates, keys)
         };
+    let persisting = std::time::Instant::now();
     strings += drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
+    persist_seconds += persisting.elapsed().as_secs_f64();
     let mut buffer = vec![0u8; CHUNK_BYTES];
     loop {
         let n = input
@@ -211,13 +228,18 @@ pub fn scan_input(
         }
         bytes += n as u64;
         scanner.push(&buffer[..n]);
+        let persisting = std::time::Instant::now();
         strings +=
             drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
+        persist_seconds += persisting.elapsed().as_secs_f64();
         truncated |= scanner.truncated();
     }
     scanner.finish();
+    let persisting = std::time::Instant::now();
     strings += drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
+    persist_seconds += persisting.elapsed().as_secs_f64();
     truncated |= scanner.truncated();
+    let extract_seconds = (stream_start.elapsed().as_secs_f64() - persist_seconds).max(0.0);
     let mut stage = None;
     let mut reason = Vec::new();
     if kind.is_structural() {
@@ -237,7 +259,10 @@ pub fn scan_input(
         format: stream_kind.name().to_string(),
         strings,
         hashes: extra.len() as u64,
+        rejected: scanner.rejected(),
         bytes,
+        extract_seconds,
+        persist_seconds,
         stage,
         reason,
     })

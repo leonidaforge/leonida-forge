@@ -291,3 +291,45 @@ fn malformed_toml_records_a_warning_and_falls_back_to_a_scan() {
     assert!(!extracted.warnings.is_empty());
     assert!(has(&extracted, "levels/props/a.ytd"));
 }
+
+#[test]
+fn binary_fragments_are_counted_not_stored() {
+    // Four byte ASCII runs are what a decoded resource yields; none is a name.
+    let document = b"\x01Ab3F\x02x9Qz\x03McKD\x04";
+    let extracted = extract(Kind::Binary, document, limits());
+    assert!(extracted.candidates.is_empty());
+    assert!(extracted.rejected >= 3);
+}
+
+#[test]
+fn identifier_and_path_shapes_are_kept() {
+    for text in [
+        "gameplay@traversal@generic@jump@vault",
+        "prop_tree_01",
+        "levels/americas/props/a.rpf",
+        "prop_café.rpf",
+    ] {
+        assert!(candidate_shape(text), "{text}");
+    }
+    for text in [
+        "Ab3F", "McKD", "x9Qz", "a", "props", "PWJ@F", "3Ki41B", "醫䌀",
+    ] {
+        assert!(!candidate_shape(text), "{text}");
+    }
+}
+
+#[test]
+fn a_document_keeps_its_short_field_names() {
+    let document = b"<item path=\"levels/a.rpf\"/>";
+    let extracted = extract(Kind::Xml, document, limits());
+    assert!(has(&extracted, "item"));
+    assert!(has(&extracted, "path"));
+    assert!(has(&extracted, "levels/a.rpf"));
+}
+
+#[test]
+fn utf8_non_ascii_text_is_kept_when_it_looks_like_a_path() {
+    let document = "prop_café.rpf".as_bytes();
+    let extracted = extract(Kind::Text(Encoding::Utf8), document, limits());
+    assert!(has(&extracted, "prop_café.rpf"));
+}

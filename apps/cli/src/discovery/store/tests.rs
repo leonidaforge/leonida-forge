@@ -4,7 +4,7 @@ fn store() -> Store {
     Store::in_memory().unwrap()
 }
 
-pub(super) fn text<'a>(text: &'a str, origin: &'a str) -> TextCandidate<'a> {
+pub(super) fn text<'a>(text: &'a str, origin: &'static str) -> TextCandidate<'a> {
     TextCandidate {
         text,
         origin,
@@ -56,11 +56,11 @@ fn a_string_found_before_its_hash_still_matches() {
     let mut store = store();
     let entry = new_entry(&mut store, "a.rpf", 0);
     store
-        .add_batch(entry, &[text("levels/props/a", "value")], &[])
+        .add_batch_now(entry, &[text("levels/props/a", "value")], &[])
         .unwrap();
     assert_eq!(store.stats().unwrap().matches, 0);
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[],
             &[NewHash::stored(
@@ -82,7 +82,7 @@ fn a_hash_found_before_its_string_still_matches() {
     let mut store = store();
     let entry = new_entry(&mut store, "a.rpf", 0);
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[],
             &[NewHash::stored(
@@ -94,7 +94,7 @@ fn a_hash_found_before_its_string_still_matches() {
         .unwrap();
     assert_eq!(store.stats().unwrap().matches, 0);
     store
-        .add_batch(entry, &[text("levels/props/a", "value")], &[])
+        .add_batch_now(entry, &[text("levels/props/a", "value")], &[])
         .unwrap();
     let stats = store.stats().unwrap();
     assert_eq!(stats.matched_strings, 1);
@@ -106,10 +106,10 @@ fn a_string_and_its_hash_in_different_archives_still_match() {
     let first = new_entry(&mut store, "a.rpf", 0);
     let second = new_entry(&mut store, "b.rpf", 0);
     store
-        .add_batch(first, &[text("levels/props/a", "value")], &[])
+        .add_batch_now(first, &[text("levels/props/a", "value")], &[])
         .unwrap();
     store
-        .add_batch(
+        .add_batch_now(
             second,
             &[],
             &[NewHash::stored(
@@ -129,7 +129,7 @@ fn duplicate_candidates_and_hashes_are_idempotent() {
     let hash = NewHash::stored(hash64_of("levels/props/a"), "rpf_row", Some(0));
     for _ in 0..3 {
         store
-            .add_batch(
+            .add_batch_now(
                 entry,
                 &[
                     text("levels/props/a", "value"),
@@ -151,7 +151,7 @@ fn two_names_for_one_hash_are_both_kept_and_reported_ambiguous() {
     let entry = new_entry(&mut store, "a.rpf", 0);
     let key = hash64_of("levels/props/a");
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[
                 text("levels/props/a", "value"),
@@ -172,7 +172,7 @@ fn an_unmatched_string_stays_out_of_the_lut() {
     let mut store = store();
     let entry = new_entry(&mut store, "a.rpf", 0);
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[text("levels/unknown/asset", "value")],
             &[NewHash::stored(
@@ -195,7 +195,7 @@ fn export_writes_every_key_and_only_verified_names() {
     let matched = hash64_of("levels/props/a");
     let unmatched = Key::Hash64(0x1234_5678_9ABC_DEF0);
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[text("levels/props/a", "value")],
             &[
@@ -230,7 +230,7 @@ fn a_key32_name_needs_a_class_verified_row() {
     let entry = new_entry(&mut store, "a.rpf", 0);
     let key = key32_of("levels/props/a");
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[text("levels/props/a", "value")],
             &[NewHash::unclassified(32, key.value(), "rpf_row", Some(0))],
@@ -244,7 +244,7 @@ fn a_key32_name_needs_a_class_verified_row() {
 
     let second = new_entry(&mut store, "b.rpf", 0);
     store
-        .add_batch(
+        .add_batch_now(
             second,
             &[text("levels/props/a", "value")],
             &[NewHash::stored(key, "rpf_row", Some(255))],
@@ -289,6 +289,7 @@ fn retry_resets_failed_archives_and_entries() {
             0,
             0,
             0,
+            0,
             None,
         )
         .unwrap();
@@ -320,7 +321,7 @@ fn state_survives_reopening_the_file() {
             .record_entry(archive, 0, "row", None, Some(0), "a.rpf#0", Some(1))
             .unwrap();
         store
-            .add_batch(
+            .add_batch_now(
                 entry,
                 &[text("levels/props/a", "value")],
                 &[NewHash::stored(
@@ -331,7 +332,17 @@ fn state_survives_reopening_the_file() {
             )
             .unwrap();
         store
-            .finish_entry(entry, status::SCANNED, None, None, 1, 1, 1, Some("binary"))
+            .finish_entry(
+                entry,
+                status::SCANNED,
+                None,
+                None,
+                1,
+                1,
+                0,
+                1,
+                Some("binary"),
+            )
             .unwrap();
         store
             .finish_archive(archive, status::COMPLETE, None, 1, 1)
@@ -352,7 +363,7 @@ fn export_merges_a_previous_lut_instead_of_dropping_it() {
     let entry = new_entry(&mut store, "a.rpf", 0);
     let discovered = hash64_of("levels/props/a");
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[text("levels/props/a.rpf", "value")],
             &[NewHash::stored(discovered, "rpf_row", Some(0))],
@@ -393,6 +404,7 @@ fn failures_are_listed_with_their_stage() {
             status::FAILED,
             Some("compression"),
             Some("unsupported compression"),
+            0,
             0,
             0,
             0,

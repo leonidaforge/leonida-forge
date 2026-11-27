@@ -10,7 +10,7 @@ fn a_verified_text_that_is_not_a_filename_is_kept_as_a_string() {
     let entry = entry(&mut store, "a.rpf", 0);
     let key = hash64("weapon_pistol");
     store
-        .add_batch(entry, &[text("weapon_pistol", "value")], &[stored(key)])
+        .add_batch_now(entry, &[text("weapon_pistol", "value")], &[stored(key)])
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let files = store.export(temp.path(), false, None).unwrap();
@@ -40,7 +40,7 @@ fn a_path_like_text_that_is_not_a_safe_path_falls_back_to_a_string() {
     // the stem, as the engine hashes it.
     let key = hash64("levels/a:b");
     store
-        .add_batch(entry, &[text("levels/a:b.rpf", "value")], &[stored(key)])
+        .add_batch_now(entry, &[text("levels/a:b.rpf", "value")], &[stored(key)])
         .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let files = store.export(temp.path(), false, None).unwrap();
@@ -143,7 +143,7 @@ fn a_checkpoint_from_another_pipeline_is_invalidated() {
         store.begin_archive(archive).unwrap();
         let entry = entry(&mut store, "a.rpf", 0);
         store
-            .add_batch(
+            .add_batch_now(
                 entry,
                 &[text("levels/props/a", "value")],
                 &[stored(hash64("levels/props/a"))],
@@ -183,6 +183,7 @@ fn a_schema_one_file_is_migrated_in_place() {
            namespace TEXT NOT NULL, value TEXT NOT NULL, entry INTEGER,
            method TEXT NOT NULL, field TEXT NOT NULL DEFAULT '',
            confidence TEXT NOT NULL, row_type INTEGER);
+         CREATE TABLE entry (id INTEGER PRIMARY KEY, rejected INTEGER NOT NULL DEFAULT 0);
          CREATE TABLE candidate_key (seq INTEGER PRIMARY KEY, run INTEGER NOT NULL,
            namespace TEXT NOT NULL, value TEXT NOT NULL, candidate INTEGER NOT NULL,
            variant TEXT NOT NULL, name TEXT NOT NULL,
@@ -197,7 +198,7 @@ fn a_schema_one_file_is_migrated_in_place() {
          INSERT INTO match VALUES (1, 'hash64', '0x1', 1, 'exact', 'a/b.c', 'rpf_row', 0);",
     )
     .unwrap();
-    migrate_v1(&conn).unwrap();
+    migrate(&conn).unwrap();
     assert!(has_column(&conn, "run", "pipeline").unwrap());
     assert!(has_column(&conn, "archive", "root").unwrap());
     assert!(has_column(&conn, "hash", "kind").unwrap());
@@ -224,7 +225,7 @@ fn a_candidate_column_is_matched_without_claiming_a_class() {
     // a name is written only if the text reproduces it.
     let key = hash64("levels/props/a");
     store
-        .add_batch(
+        .add_batch_now(
             entry,
             &[text("levels/props/a.rpf", "value")],
             &[NewHash::candidate(key, "rpf_row_hash64", Some(111))],

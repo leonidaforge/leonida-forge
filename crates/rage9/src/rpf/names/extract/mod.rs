@@ -12,6 +12,11 @@
 //! is one. Neither kind claims that a match is meaningful; hashing the text and
 //! comparing it with a stored key is what does.
 //!
+//! Only text shaped like a name or a path is kept, and only ASCII text: a run of
+//! bytes that happens to decode as letters is not evidence. The count of runs
+//! the shape policy rejected is reported per payload, so the exclusion is
+//! visible rather than silent.
+//!
 //! CDATA content is extracted, but `roxmltree` reports it as a text node, so
 //! [`Origin::Text`] covers both and the distinction is not preserved.
 
@@ -19,7 +24,7 @@ use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
 use super::table::checked_name;
-use super::{Class, Key, Limits};
+use super::{Class, Key, Limits, path_like};
 
 /// The largest document this module parses structurally. A larger payload is
 /// scanned with the streaming scanner instead.
@@ -161,6 +166,8 @@ pub struct Extracted {
     pub warnings: Vec<String>,
     /// Set when `Limits::max_strings` cut the result short.
     pub truncated: bool,
+    /// Runs that failed [`candidate_shape`] or were not ASCII.
+    pub rejected: u64,
 }
 
 /// Chooses a parser from the payload's leading bytes and its extension. The
@@ -251,6 +258,7 @@ pub struct Scanner {
     seen: HashSet<String>,
     out: Vec<Candidate>,
     truncated: bool,
+    rejected: u64,
 }
 
 impl Scanner {
@@ -264,6 +272,7 @@ impl Scanner {
             seen: HashSet::new(),
             out: Vec::new(),
             truncated: false,
+            rejected: 0,
         }
     }
 
@@ -290,6 +299,11 @@ impl Scanner {
 
     pub fn truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Runs the shape policy rejected.
+    pub fn rejected(&self) -> u64 {
+        self.rejected
     }
 
     fn at_limit(&mut self) -> bool {
@@ -403,7 +417,11 @@ impl Scanner {
             self.truncated = true;
             return;
         }
-        if !acceptable(text, &self.limits) || !self.seen.insert(text.to_string()) {
+        if !acceptable(text, &self.limits) || !candidate_shape(text) {
+            self.rejected += 1;
+            return;
+        }
+        if !self.seen.insert(text.to_string()) {
             return;
         }
         self.out.push(Candidate {
@@ -419,17 +437,50 @@ fn scan_whole(encoding: Encoding, bytes: &[u8], limits: Limits, out: &mut Extrac
     scanner.finish();
     out.candidates.extend(scanner.drain());
     out.truncated |= scanner.truncated();
+    out.rejected += scanner.rejected();
 }
 
 /// Whether `text` is a candidate: long enough, printable and not a number.
+///
+/// A parsed document names its own fields, so the shape rule does not apply
+/// here: an element or attribute name of four bytes is real data. [`Scanner`]
+/// applies [`candidate_shape`] to bytes it did not parse.
 pub fn acceptable(text: &str, limits: &Limits) -> bool {
     text.len() >= limits.min_len
         && text.len() <= limits.max_len
         && checked_name(text).is_some()
-        && text.chars().any(char::is_alphanumeric)
-        && !text.chars().all(|character| character.is_ascii_digit())
+        && !text.bytes().all(|byte| byte.is_ascii_digit())
         && !text.starts_with("0x")
         && !text.starts_with("0X")
+}
+
+/// Whether `text` is shaped like a name or a path.
+///
+/// Two shapes qualify:
+///
+/// - a relative path, which [`path_like`] requires to contain a dot or a
+///   separator;
+/// - an engine identifier: at least six bytes of letters, digits, `_`, `@` and
+///   `-`, holding a letter, and either at least twelve bytes or one of `_` and
+///   `@`.
+///
+/// Binary payloads decode into millions of four to eight byte ASCII fragments.
+/// None of them is a name, and storing them costs more than every real
+/// candidate together, so they are counted and rejected instead.
+pub fn candidate_shape(text: &str) -> bool {
+    path_like(text) || identifier_shape(text)
+}
+
+fn identifier_shape(text: &str) -> bool {
+    if text.len() < 6
+        || !text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'-'))
+        || !text.bytes().any(|byte| byte.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    text.len() >= 12 || text.contains(['_', '@'])
 }
 
 /// A key written as a hexadecimal literal of a namespace's exact width.
@@ -779,6 +830,7 @@ struct Collector {
     hashes: Vec<HashCandidate>,
     seen_hashes: HashSet<HashCandidate>,
     truncated: bool,
+    rejected: u64,
 }
 
 impl Collector {
@@ -790,6 +842,7 @@ impl Collector {
             hashes: Vec::new(),
             seen_hashes: HashSet::new(),
             truncated: false,
+            rejected: 0,
         }
     }
 
@@ -820,7 +873,11 @@ impl Collector {
         if self.at_limit() {
             return;
         }
-        if !acceptable(text, &self.limits) || !self.seen.insert(text.to_string()) {
+        if !acceptable(text, &self.limits) {
+            self.rejected += 1;
+            return;
+        }
+        if !self.seen.insert(text.to_string()) {
             return;
         }
         self.candidates.push(Candidate {
@@ -837,6 +894,7 @@ impl Collector {
 
     fn finish(self, out: &mut Extracted) {
         out.truncated |= self.truncated;
+        out.rejected += self.rejected;
         out.candidates = self.candidates;
         out.hashes = self.hashes;
     }

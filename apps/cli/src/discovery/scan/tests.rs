@@ -30,7 +30,7 @@ fn scan(
     let mut input = Input::File(&mut handle);
     let cancel = AtomicBool::new(false);
     let prefix = read_prefix(&mut input, &cancel).unwrap();
-    scan_input(
+    let outcome = scan_input(
         store,
         entry,
         &mut input,
@@ -40,7 +40,10 @@ fn scan(
         limits,
         &[],
         &cancel,
-    )
+    )?;
+    // The pipeline batches its writes; a test reads them back at once.
+    store.reconcile().unwrap();
+    Ok(outcome)
 }
 
 #[test]

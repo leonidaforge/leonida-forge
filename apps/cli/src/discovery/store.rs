@@ -23,7 +23,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// The schema of every document this command writes.
 pub const DOCUMENT_SCHEMA: &str = "leonida-forge.discovery/1";
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 /// The extraction and matching rules that a checkpoint depends on. A run
 /// recorded with another value is invalidated before it is extended.
 pub const PIPELINE_VERSION: i64 = 3;
@@ -96,6 +96,7 @@ CREATE TABLE IF NOT EXISTS entry (
     reason       TEXT,
     strings      INTEGER NOT NULL DEFAULT 0,
     hashes       INTEGER NOT NULL DEFAULT 0,
+    rejected     INTEGER NOT NULL DEFAULT 0,
     bytes        INTEGER NOT NULL DEFAULT 0,
     UNIQUE (archive, kind, ordinal)
 );
@@ -190,8 +191,8 @@ pub struct RunRow {
 #[derive(Debug, Clone, Copy)]
 pub struct TextCandidate<'a> {
     pub text: &'a str,
-    pub origin: &'a str,
-    pub format: &'a str,
+    pub origin: &'static str,
+    pub format: &'static str,
 }
 
 /// The namespace a discovered value belongs to.
@@ -332,6 +333,7 @@ pub struct Stats {
     pub hashes_by_method: BTreeMap<String, u64>,
     pub hashes_by_confidence: BTreeMap<String, u64>,
     pub strings: u64,
+    pub strings_rejected: u64,
     pub path_like_strings: u64,
     pub matched_strings: u64,
     pub matches: u64,
@@ -389,7 +391,51 @@ pub struct InputIdentity {
 pub struct Store {
     conn: Connection,
     run: RunRow,
+    pending: Pending,
+    /// Held for the life of a writing store; the operating system releases it
+    /// when the process exits.
+    _lock: Option<fs::File>,
 }
+
+/// One extracted text, shared by every occurrence of it in a batch.
+struct BatchText {
+    text: String,
+    path_like: bool,
+}
+
+/// One occurrence of a batch text in one entry.
+struct BatchOccurrence {
+    text: usize,
+    entry: i64,
+    origin: &'static str,
+    format: &'static str,
+}
+
+/// Discoveries waiting for the next write. Bounded by count and by text bytes,
+/// so a payload of dense text cannot grow the queue without limit.
+#[derive(Default)]
+struct Pending {
+    texts: Vec<BatchText>,
+    index: std::collections::HashMap<String, usize>,
+    occurrences: Vec<BatchOccurrence>,
+    hashes: Vec<(i64, NewHash)>,
+    text_bytes: usize,
+}
+
+/// What one flush committed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Flushed {
+    pub new_candidates: u64,
+    pub new_keys: u64,
+    pub occurrences: u64,
+    pub new_hashes: u64,
+}
+
+/// The most texts, text bytes, occurrences and hashes one write holds.
+const BATCH_TEXTS: usize = 20_000;
+const BATCH_BYTES: usize = 8 * 1024 * 1024;
+const BATCH_OCCURRENCES: usize = 60_000;
+const BATCH_HASHES: usize = 8_000;
 
 impl Store {
     /// Opens or creates the state file and selects a run.
@@ -412,6 +458,11 @@ impl Store {
             fs::create_dir_all(parent)
                 .map_err(|err| format!("cannot create {}: {err}", parent.display()))?;
         }
+        let lock = if write {
+            Some(acquire_lock(state)?)
+        } else {
+            None
+        };
         let conn = Connection::open(state)
             .map_err(|err| format!("cannot open {}: {err}", state.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -434,8 +485,8 @@ impl Store {
             .map_err(|err| format!("cannot read the schema version: {err}"))?;
         match version.as_deref() {
             Some(version) if version == SCHEMA_VERSION.to_string() => {}
-            Some("1") => {
-                migrate_v1(&conn)?;
+            Some("1" | "2") => {
+                migrate(&conn)?;
                 conn.execute(
                     "UPDATE meta SET value = ?1 WHERE key = 'schema'",
                     params![SCHEMA_VERSION.to_string()],
@@ -448,7 +499,7 @@ impl Store {
                 ));
             }
             None => {
-                migrate_v1(&conn)?;
+                migrate(&conn)?;
                 conn.execute(
                     "INSERT INTO meta (key, value) VALUES ('schema', ?1)",
                     params![SCHEMA_VERSION.to_string()],
@@ -473,7 +524,12 @@ impl Store {
             None => latest_run(&conn)?
                 .ok_or_else(|| format!("{} holds no discovery run", state.display()))?,
         };
-        let mut store = Self { conn, run };
+        let mut store = Self {
+            conn,
+            run,
+            pending: Pending::default(),
+            _lock: lock,
+        };
         if write {
             store.invalidate_other_pipeline()?;
         }
@@ -494,7 +550,12 @@ impl Store {
         )
         .map_err(|err| format!("cannot record the schema version: {err}"))?;
         let run = create_run(&conn, "memory")?;
-        Ok(Self { conn, run })
+        Ok(Self {
+            conn,
+            run,
+            pending: Pending::default(),
+            _lock: None,
+        })
     }
 
     /// Removes every derived row when the run was written by another pipeline
@@ -926,19 +987,22 @@ impl Store {
         reason: Option<&str>,
         strings: u64,
         hashes: u64,
+        rejected: u64,
         bytes: u64,
         format: Option<&str>,
     ) -> Result<(), String> {
         self.conn
             .execute(
                 "UPDATE entry SET status = ?1, stage = ?2, reason = ?3, strings = ?4,
-                        hashes = ?5, bytes = ?6, format = COALESCE(?7, format) WHERE id = ?8",
+                        hashes = ?5, rejected = ?6, bytes = ?7, format = COALESCE(?8, format)
+                 WHERE id = ?9",
                 params![
                     status,
                     stage,
                     reason,
                     strings as i64,
                     hashes as i64,
+                    rejected as i64,
                     bytes as i64,
                     format,
                     id
@@ -948,9 +1012,9 @@ impl Store {
         Ok(())
     }
 
-    /// Adds candidate text, its occurrences and the keys each unique text
-    /// produces, plus the entry's own discoveries. Returns the number of
-    /// matches the batch added.
+    /// Buffers one entry's candidate text and its own discoveries. The batch is
+    /// written when it reaches its bound, or by [`Store::flush`] before an
+    /// archive is marked complete.
     pub fn add_batch(
         &mut self,
         entry: i64,
@@ -960,123 +1024,244 @@ impl Store {
         if texts.is_empty() && hashes.is_empty() {
             return Ok(0);
         }
+        for text in texts {
+            let index = match self.pending.index.get(text.text) {
+                Some(index) => *index,
+                None => {
+                    let index = self.pending.texts.len();
+                    self.pending.texts.push(BatchText {
+                        text: text.text.to_string(),
+                        path_like: path_like(text.text),
+                    });
+                    self.pending.text_bytes += text.text.len();
+                    self.pending.index.insert(text.text.to_string(), index);
+                    index
+                }
+            };
+            self.pending.occurrences.push(BatchOccurrence {
+                text: index,
+                entry,
+                origin: text.origin,
+                format: text.format,
+            });
+        }
+        for hash in hashes {
+            self.pending.hashes.push((entry, hash.clone()));
+        }
+        if self.pending.texts.len() >= BATCH_TEXTS
+            || self.pending.text_bytes >= BATCH_BYTES
+            || self.pending.occurrences.len() >= BATCH_OCCURRENCES
+            || self.pending.hashes.len() >= BATCH_HASHES
+        {
+            self.flush()?;
+        }
+        Ok(0)
+    }
+
+    /// Adds one entry's discoveries and writes them immediately. Tests use it
+    /// so an assertion sees the result without waiting for a full batch.
+    #[cfg(test)]
+    pub fn add_batch_now(
+        &mut self,
+        entry: i64,
+        texts: &[TextCandidate<'_>],
+        hashes: &[NewHash],
+    ) -> Result<(), String> {
+        self.add_batch(entry, texts, hashes)?;
+        self.reconcile()?;
+        Ok(())
+    }
+
+    /// Writes everything buffered in one transaction.
+    ///
+    /// Candidates are inserted in text order, so the unique index appends
+    /// instead of scattering pages, and the ids come back in one join rather
+    /// than one lookup per text. Keys are computed only for texts this flush
+    /// created: a text that an earlier batch stored already has them.
+    pub fn flush(&mut self) -> Result<Flushed, String> {
+        if self.pending.texts.is_empty() && self.pending.hashes.is_empty() {
+            return Ok(Flushed::default());
+        }
+        let mut flushed = Flushed::default();
+        let candidate_before: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM candidate WHERE run = ?1",
+                params![self.run.id],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cannot read the candidate watermark: {err}"))?;
         let tx = self
             .conn
             .transaction()
             .map_err(|err| format!("cannot start a transaction: {err}"))?;
-        let added_keys: u64;
-        let added_hashes: u64;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS batch_text (text TEXT PRIMARY KEY, path_like INTEGER NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS batch_id (text TEXT PRIMARY KEY, id INTEGER NOT NULL, fresh INTEGER NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS batch_key (namespace TEXT NOT NULL, value TEXT NOT NULL,
+               candidate INTEGER NOT NULL, variant TEXT NOT NULL, text TEXT NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS batch_occ (text TEXT NOT NULL, entry INTEGER NOT NULL,
+               origin TEXT NOT NULL, format TEXT NOT NULL);
+             CREATE TEMP TABLE IF NOT EXISTS batch_hash (namespace TEXT NOT NULL, value TEXT NOT NULL,
+               entry INTEGER NOT NULL, method TEXT NOT NULL, field TEXT NOT NULL,
+               confidence TEXT NOT NULL, row_type INTEGER, width INTEGER NOT NULL, kind TEXT NOT NULL);
+             DELETE FROM batch_text; DELETE FROM batch_id; DELETE FROM batch_key;
+             DELETE FROM batch_occ; DELETE FROM batch_hash;",
+        )
+        .map_err(|err| format!("cannot prepare the batch tables: {err}"))?;
         {
-            let mut insert_candidate = tx
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO candidate (run, text, path_like)
-                     VALUES (?1, ?2, ?3)",
-                )
-                .map_err(|err| format!("cannot prepare a candidate insert: {err}"))?;
-            let mut candidate_id = tx
-                .prepare_cached("SELECT id FROM candidate WHERE run = ?1 AND text = ?2")
-                .map_err(|err| format!("cannot prepare a candidate lookup: {err}"))?;
-            let mut insert_occurrence = tx
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO occurrence (run, candidate, entry, origin, format)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                )
-                .map_err(|err| format!("cannot prepare an occurrence insert: {err}"))?;
-            let mut insert_key = tx
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO candidate_key
-                       (run, namespace, value, candidate, variant, text)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )
-                .map_err(|err| format!("cannot prepare a key insert: {err}"))?;
-            let mut known: BTreeMap<&str, (i64, bool)> = BTreeMap::new();
-            let mut keys_added = 0u64;
-            for text in texts {
-                let (id, fresh) = match known.get(text.text) {
-                    Some(entry) => *entry,
-                    None => {
-                        let inserted = insert_candidate
-                            .execute(params![
-                                self.run.id,
-                                text.text,
-                                i64::from(path_like(text.text))
-                            ])
-                            .map_err(|err| format!("cannot insert a candidate: {err}"))?;
-                        let id: i64 = candidate_id
-                            .query_row(params![self.run.id, text.text], |row| row.get(0))
-                            .map_err(|err| format!("cannot read a candidate: {err}"))?;
-                        let fresh = inserted > 0;
-                        known.insert(text.text, (id, fresh));
-                        (id, fresh)
-                    }
-                };
-                insert_occurrence
-                    .execute(params![self.run.id, id, entry, text.origin, text.format])
-                    .map_err(|err| format!("cannot insert an occurrence: {err}"))?;
-                // A known text has already produced every key it can produce.
-                if !fresh {
-                    continue;
-                }
-                for variant in candidate_variants(text.text) {
-                    for class in [Class::Hash64, Class::Key32] {
-                        let Some(key) = hash_variant(&variant, class) else {
-                            continue;
-                        };
-                        keys_added += insert_key
-                            .execute(params![
-                                self.run.id,
-                                class.namespace(),
+            let mut insert_text = tx
+                .prepare("INSERT INTO batch_text (text, path_like) VALUES (?1, ?2)")
+                .map_err(|err| format!("cannot prepare a text insert: {err}"))?;
+            for text in &self.pending.texts {
+                insert_text
+                    .execute(params![text.text, i64::from(text.path_like)])
+                    .map_err(|err| format!("cannot buffer a text: {err}"))?;
+            }
+            drop(insert_text);
+            tx.execute(
+                "INSERT OR IGNORE INTO candidate (run, text, path_like)
+                 SELECT ?1, text, path_like FROM batch_text ORDER BY text",
+                params![self.run.id],
+            )
+            .map_err(|err| format!("cannot insert the candidates: {err}"))?;
+            // The batch drives the join so the unique candidate index answers
+            // each probe; the candidate table is never scanned per batch.
+            tx.execute(
+                "INSERT OR REPLACE INTO batch_id (text, id, fresh)
+                 SELECT b.text, c.id, c.id > ?2
+                 FROM batch_text b CROSS JOIN candidate c
+                 WHERE c.run = ?1 AND c.text = b.text",
+                params![self.run.id, candidate_before],
+            )
+            .map_err(|err| format!("cannot read the candidate ids: {err}"))?;
+            flushed.new_candidates = tx
+                .query_row("SELECT COUNT(*) FROM batch_id WHERE fresh = 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map(|count| count as u64)
+                .map_err(|err| format!("cannot count the new candidates: {err}"))?;
+            // Keys for the texts this flush created.
+            let mut keys: Vec<(String, String, i64, &'static str, String)> = Vec::new();
+            {
+                let mut statement = tx
+                    .prepare("SELECT id, text FROM batch_id WHERE fresh = 1")
+                    .map_err(|err| format!("cannot prepare the new text query: {err}"))?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| format!("cannot read the new texts: {err}"))?;
+                for row in rows {
+                    let (id, text) = row.map_err(|err| format!("cannot read a new text: {err}"))?;
+                    for variant in candidate_variants(&text) {
+                        for class in [Class::Hash64, Class::Key32] {
+                            let Some(key) = hash_variant(&variant, class) else {
+                                continue;
+                            };
+                            keys.push((
+                                class.namespace().to_string(),
                                 key.canonical(),
                                 id,
                                 variant.kind.text(),
-                                variant.display
-                            ])
-                            .map_err(|err| format!("cannot insert a candidate key: {err}"))?
-                            as u64;
+                                variant.display.clone(),
+                            ));
+                        }
                     }
                 }
             }
-            let mut insert_hash = tx
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO hash
-                       (run, namespace, value, entry, method, field, confidence, row_type,
-                        width, kind)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                )
-                .map_err(|err| format!("cannot prepare a hash insert: {err}"))?;
-            let mut hashes_added = 0u64;
-            for hash in hashes {
-                hashes_added += insert_hash
-                    .execute(params![
-                        self.run.id,
-                        hash.namespace.name(),
-                        hash.namespace.canonical(hash.value),
-                        entry,
-                        hash.method,
-                        hash.field.as_deref().unwrap_or(""),
-                        hash.confidence,
-                        hash.row_type.map(i64::from),
-                        i64::from(hash.namespace.width()),
-                        hash.kind()
-                    ])
-                    .map_err(|err| format!("cannot insert a hash: {err}"))?
-                    as u64;
+            {
+                let mut insert_key = tx
+                    .prepare(
+                        "INSERT INTO batch_key (namespace, value, candidate, variant, text)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|err| format!("cannot prepare a key insert: {err}"))?;
+                for key in &keys {
+                    insert_key
+                        .execute(params![key.0, key.1, key.2, key.3, key.4])
+                        .map_err(|err| format!("cannot buffer a key: {err}"))?;
+                }
             }
-            added_keys = keys_added;
-            added_hashes = hashes_added;
+            flushed.new_keys = tx
+                .execute(
+                    "INSERT INTO candidate_key (run, namespace, value, candidate, variant, text)
+                     SELECT ?1, namespace, value, candidate, variant, text FROM batch_key",
+                    params![self.run.id],
+                )
+                .map(|count| count as u64)
+                .map_err(|err| format!("cannot insert the keys: {err}"))?;
+            {
+                let mut insert_occ = tx
+                    .prepare("INSERT INTO batch_occ (text, entry, origin, format) VALUES (?1, ?2, ?3, ?4)")
+                    .map_err(|err| format!("cannot prepare an occurrence insert: {err}"))?;
+                for occurrence in &self.pending.occurrences {
+                    insert_occ
+                        .execute(params![
+                            self.pending.texts[occurrence.text].text,
+                            occurrence.entry,
+                            occurrence.origin,
+                            occurrence.format
+                        ])
+                        .map_err(|err| format!("cannot buffer an occurrence: {err}"))?;
+                }
+            }
+            flushed.occurrences = tx
+                .execute(
+                    "INSERT OR IGNORE INTO occurrence (run, candidate, entry, origin, format)
+                     SELECT ?1, c.id, o.entry, o.origin, o.format
+                     FROM batch_occ o CROSS JOIN candidate c
+                     WHERE c.run = ?1 AND c.text = o.text",
+                    params![self.run.id],
+                )
+                .map(|count| count as u64)
+                .map_err(|err| format!("cannot insert the occurrences: {err}"))?;
+            {
+                let mut insert_hash = tx
+                    .prepare(
+                        "INSERT INTO batch_hash (namespace, value, entry, method, field, confidence,
+                           row_type, width, kind) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    )
+                    .map_err(|err| format!("cannot prepare a hash insert: {err}"))?;
+                for (entry, hash) in &self.pending.hashes {
+                    insert_hash
+                        .execute(params![
+                            hash.namespace.name(),
+                            hash.namespace.canonical(hash.value),
+                            entry,
+                            hash.method,
+                            hash.field.as_deref().unwrap_or(""),
+                            hash.confidence,
+                            hash.row_type.map(i64::from),
+                            i64::from(hash.namespace.width()),
+                            hash.kind()
+                        ])
+                        .map_err(|err| format!("cannot buffer a hash: {err}"))?;
+                }
+            }
+            flushed.new_hashes = tx
+                .execute(
+                    "INSERT OR IGNORE INTO hash
+                       (run, namespace, value, entry, method, field, confidence, row_type, width, kind)
+                     SELECT ?1, namespace, value, entry, method, field, confidence, row_type,
+                            width, kind
+                     FROM batch_hash",
+                    params![self.run.id],
+                )
+                .map(|count| count as u64)
+                .map_err(|err| format!("cannot insert the hashes: {err}"))?;
         }
         tx.commit()
             .map_err(|err| format!("cannot commit the batch: {err}"))?;
-        if added_keys == 0 && added_hashes == 0 {
-            return Ok(0);
-        }
-        self.reconcile()
+        self.pending = Pending::default();
+        Ok(flushed)
     }
 
     /// Matches every key not yet joined with every candidate and the reverse.
     /// Both passes are watermark-driven on their primary-key ranges, so a
     /// batch costs what it added and never rescans the tables.
     pub fn reconcile(&mut self) -> Result<u64, String> {
+        self.flush()?;
         let candidate_watermark = self.watermark("matched_candidate_seq")?;
         let hash_watermark = self.watermark("matched_hash_id")?;
         let tx = self
@@ -1266,6 +1451,16 @@ impl Store {
         stats.strings = count("SELECT COUNT(*) FROM candidate WHERE run = ?1")?;
         stats.path_like_strings =
             count("SELECT COUNT(*) FROM candidate WHERE run = ?1 AND path_like = 1")?;
+        stats.strings_rejected = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(SUM(e.rejected), 0) FROM entry e
+                 JOIN archive a ON a.id = e.archive WHERE a.run = ?1",
+                params![self.run.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|value| value as u64)
+            .map_err(|err| format!("cannot sum the rejected runs: {err}"))?;
         stats.matches = count("SELECT COUNT(*) FROM match WHERE run = ?1")?;
         stats.matched_strings =
             count("SELECT COUNT(DISTINCT candidate) FROM match WHERE run = ?1")?;
@@ -1732,6 +1927,29 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// Takes the exclusive writer lock beside the state file.
+///
+/// Two discovery writers on one state file would interleave checkpoints and
+/// double-count findings. The operating system releases the lock when the
+/// process exits, so a crashed run never blocks the next one.
+fn acquire_lock(state: &Path) -> Result<fs::File, String> {
+    let path = state.with_extension("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(fs::TryLockError::WouldBlock) => Err(format!(
+            "{} is in use by another discovery process; one writer per state file",
+            state.display()
+        )),
+        Err(fs::TryLockError::Error(err)) => Err(format!("cannot lock {}: {err}", state.display())),
+    }
+}
+
 /// A state file written by an earlier build can hold a `hash_identity` index
 /// without its uniqueness constraint. The index is repaired once, after
 /// exact duplicate rows are collapsed.
@@ -1824,9 +2042,10 @@ fn create_run(conn: &Connection, root: &str) -> Result<RunRow, String> {
     })
 }
 
-/// Brings a schema 1 file to schema 2: columns are added in place, the
-/// per-candidate name copy is dropped, and matched text is backfilled from it.
-fn migrate_v1(conn: &Connection) -> Result<(), String> {
+/// Brings an older state file to the current schema: columns are added in
+/// place, the per-candidate name copy is dropped, and matched text is
+/// backfilled from it.
+fn migrate(conn: &Connection) -> Result<(), String> {
     let additions = [
         ("run", "active_seconds", "REAL NOT NULL DEFAULT 0"),
         ("run", "pipeline", "INTEGER NOT NULL DEFAULT 0"),
@@ -1838,6 +2057,7 @@ fn migrate_v1(conn: &Connection) -> Result<(), String> {
         ("hash", "width", "INTEGER NOT NULL DEFAULT 64"),
         ("hash", "kind", "TEXT NOT NULL DEFAULT 'stored'"),
         ("match", "text", "TEXT NOT NULL DEFAULT ''"),
+        ("entry", "rejected", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (table, column, declaration) in additions {
         if !has_column(conn, table, column)? {

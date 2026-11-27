@@ -122,6 +122,29 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Replay payload files through the pipeline and time each stage
+    Bench {
+        /// Directory of payload files, replayed in name order
+        #[arg(long)]
+        payloads: PathBuf,
+        #[arg(long)]
+        state: PathBuf,
+        #[arg(long)]
+        temp: PathBuf,
+        /// Stop after this many payloads; 0 reads all of them
+        #[arg(long, default_value_t = 0)]
+        limit: usize,
+        /// Largest decoded entry that is scanned
+        #[arg(long, default_value_t = 512 * 1024 * 1024)]
+        max_entry_bytes: u64,
+        /// Largest payload parsed as a document
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        max_document_bytes: u64,
+        #[arg(long, default_value_t = 100_000)]
+        max_strings: usize,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 pub fn run(command: Command) -> Result<(), String> {
@@ -147,7 +170,8 @@ impl Command {
             | Command::Failures { json, .. }
             | Command::Retry { json, .. }
             | Command::Reconcile { json, .. }
-            | Command::Export { json, .. } => *json,
+            | Command::Export { json, .. }
+            | Command::Bench { json, .. } => *json,
         }
     }
 }
@@ -205,6 +229,28 @@ fn dispatch(command: Command) -> Result<(), String> {
             overwrite,
             json,
         } => export(&state, &output, merge.as_deref(), overwrite, json),
+        Command::Bench {
+            payloads,
+            state,
+            temp,
+            limit,
+            max_entry_bytes,
+            max_document_bytes,
+            max_strings,
+            json,
+        } => bench(
+            &payloads,
+            &state,
+            &temp,
+            limit,
+            scan::ScanLimits {
+                max_document_bytes,
+                max_strings,
+                ..scan::ScanLimits::default()
+            },
+            max_entry_bytes,
+            json,
+        ),
     }
 }
 
@@ -447,6 +493,238 @@ struct Invocation {
     archives_started: u64,
     entries: u64,
     bytes: u64,
+}
+
+/// Replays payload files through the production scan path and times each
+/// stage, so a throughput claim rests on measured bytes rather than on the
+/// counters of an earlier invocation.
+#[allow(clippy::too_many_arguments)]
+fn bench(
+    payloads: &Path,
+    state: &Path,
+    temp: &Path,
+    limit: usize,
+    limits: scan::ScanLimits,
+    max_entry_bytes: u64,
+    json: bool,
+) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = fs::read_dir(payloads)
+        .map_err(|err| format!("cannot read {}: {err}", payloads.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
+        .collect();
+    paths.sort();
+    if limit > 0 {
+        paths.truncate(limit);
+    }
+    if paths.is_empty() {
+        return Err(format!("{} holds no payload files", payloads.display()));
+    }
+    fs::create_dir_all(temp).map_err(|err| format!("cannot create {}: {err}", temp.display()))?;
+    let started = Instant::now();
+    let mut store = Store::open(state, Some(Path::new("bench")), true, true)?;
+    let (archive, _) = store.ensure_archive("bench", "bench", 0, None, true, None)?;
+    store.begin_archive(archive)?;
+    let cancel = AtomicBool::new(false);
+    let mut seconds = BenchSeconds::default();
+    let mut totals = BenchTotals::default();
+    let mut failures = 0u64;
+    for (ordinal, path) in paths.iter().enumerate() {
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_string);
+        let size = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let entry = store.record_entry(
+            archive,
+            ordinal as i64,
+            "payload",
+            None,
+            None,
+            &path.display().to_string(),
+            Some(size),
+        )?;
+        if size > max_entry_bytes {
+            failures += 1;
+            store.finish_entry(
+                entry,
+                store::status::FAILED,
+                Some("limit"),
+                Some(&format!(
+                    "the payload is {size} bytes, more than the {max_entry_bytes} byte limit"
+                )),
+                0,
+                0,
+                0,
+                0,
+                None,
+            )?;
+            continue;
+        }
+        let mut file =
+            fs::File::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+        let mut input = scan::Input::File(&mut file);
+        let reading = Instant::now();
+        let prefix = scan::read_prefix(&mut input, &cancel)?;
+        seconds.read += reading.elapsed().as_secs_f64();
+        match scan::scan_input(
+            &mut store,
+            entry,
+            &mut input,
+            prefix,
+            Some(size),
+            extension.as_deref(),
+            limits,
+            &[],
+            &cancel,
+        ) {
+            Ok(outcome) => {
+                totals.payloads += 1;
+                totals.bytes += outcome.bytes;
+                totals.strings += outcome.strings;
+                totals.rejected += outcome.rejected;
+                totals.hashes += outcome.hashes;
+                seconds.extract += outcome.extract_seconds;
+                seconds.persist += outcome.persist_seconds;
+                store.finish_entry(
+                    entry,
+                    store::status::SCANNED,
+                    outcome.stage,
+                    outcome.reason.as_deref(),
+                    outcome.strings,
+                    outcome.hashes,
+                    outcome.rejected,
+                    outcome.bytes,
+                    Some(&outcome.format),
+                )?;
+            }
+            Err((stage, reason)) => {
+                failures += 1;
+                store.finish_entry(
+                    entry,
+                    store::status::FAILED,
+                    Some(stage),
+                    Some(&reason),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                )?;
+            }
+        }
+    }
+    let flushing = Instant::now();
+    let flushed = store.flush()?;
+    seconds.flush = flushing.elapsed().as_secs_f64();
+    let reconciling = Instant::now();
+    let matched = store.reconcile()?;
+    seconds.reconcile = reconciling.elapsed().as_secs_f64();
+    seconds.total = started.elapsed().as_secs_f64();
+    store.finish_archive(
+        archive,
+        store::status::COMPLETE,
+        None,
+        totals.payloads,
+        totals.bytes,
+    )?;
+    let database_bytes = state_size(state);
+    let document = json!({
+        "schema": DOCUMENT_SCHEMA,
+        "kind": "bench",
+        "payloads": totals.payloads,
+        "failed_payloads": failures,
+        "bytes": totals.bytes,
+        "strings": totals.strings,
+        "rejected": totals.rejected,
+        "hashes": totals.hashes,
+        "new_candidates": flushed.new_candidates,
+        "new_keys": flushed.new_keys,
+        "occurrences": flushed.occurrences,
+        "new_hashes": flushed.new_hashes,
+        "matches": matched,
+        "seconds": {
+            "read": seconds.read,
+            "extract": seconds.extract,
+            "persist": seconds.persist,
+            "flush": seconds.flush,
+            "reconcile": seconds.reconcile,
+            "total": seconds.total,
+        },
+        "throughput": {
+            "bytes_per_second": ratio(totals.bytes as f64, seconds.total),
+            "strings_per_second": ratio(totals.strings as f64, seconds.total),
+            "payloads_per_second": ratio(totals.payloads as f64, seconds.total),
+        },
+        "database_bytes": database_bytes,
+    });
+    if json {
+        print_json(&document)?;
+    } else {
+        println!(
+            "replayed {} payloads, {}, {} strings ({} rejected), {} hashes",
+            totals.payloads,
+            human_bytes(totals.bytes),
+            totals.strings,
+            totals.rejected,
+            totals.hashes
+        );
+        println!(
+            "seconds:    read {:.2}, extract {:.2}, persist {:.2}, flush {:.2}, reconcile {:.2}, \
+             total {:.2}",
+            seconds.read,
+            seconds.extract,
+            seconds.persist,
+            seconds.flush,
+            seconds.reconcile,
+            seconds.total
+        );
+        println!(
+            "throughput: {}/s of decoded payload, {} strings/s, database {}",
+            human_bytes(ratio(totals.bytes as f64, seconds.total) as u64),
+            ratio(totals.strings as f64, seconds.total) as u64,
+            human_bytes(database_bytes)
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct BenchSeconds {
+    read: f64,
+    extract: f64,
+    persist: f64,
+    flush: f64,
+    reconcile: f64,
+    total: f64,
+}
+
+#[derive(Debug, Default)]
+struct BenchTotals {
+    payloads: u64,
+    bytes: u64,
+    strings: u64,
+    rejected: u64,
+    hashes: u64,
+}
+
+fn ratio(value: f64, seconds: f64) -> f64 {
+    if seconds > 0.0 { value / seconds } else { 0.0 }
+}
+
+/// The state file with its write-ahead log and shared-memory index.
+fn state_size(state: &Path) -> u64 {
+    let mut total = 0;
+    for suffix in ["", "-wal", "-shm"] {
+        let path = if suffix.is_empty() {
+            state.to_path_buf()
+        } else {
+            PathBuf::from(format!("{}{suffix}", state.display()))
+        };
+        total += fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+    }
+    total
 }
 
 fn status(state: &Path, json: bool) -> Result<(), String> {
@@ -866,6 +1144,7 @@ fn stats_json(stats: &Stats) -> Value {
             "unique": stats.strings,
             "path_like": stats.path_like_strings,
             "matched": stats.matched_strings,
+            "rejected": stats.strings_rejected,
         },
         "matches": {
             "records": stats.matches,
@@ -938,8 +1217,8 @@ fn print_stats(stats: &Stats) {
         println!("confidence: {}", confidence.join(", "));
     }
     println!(
-        "strings:    {} unique, {} path-like, {} matched",
-        stats.strings, stats.path_like_strings, stats.matched_strings
+        "strings:    {} unique, {} path-like, {} matched, {} runs rejected by the shape policy",
+        stats.strings, stats.path_like_strings, stats.matched_strings, stats.strings_rejected
     );
     println!(
         "matches:    {} records, {} keys ({} named: {} filename, {} string; {} unnamed; \

@@ -180,6 +180,7 @@ impl<'a> Walker<'a> {
         if self.cancelled() {
             return Err("cancelled".to_string());
         }
+        let started = std::time::Instant::now();
         let identified = identify(path);
         let format_name = match &identified {
             Ok(format) => format.name(),
@@ -233,6 +234,10 @@ impl<'a> Walker<'a> {
                 } else {
                     status::COMPLETE
                 };
+                // The archive is complete only once its findings are durable.
+                self.store.flush()?;
+                self.store.reconcile()?;
+                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store.finish_archive(id, state, None, entries, bytes)?;
                 self.progress.archives_completed += 1;
                 if let Err(err) = fs::remove_dir_all(&temp_dir) {
@@ -245,11 +250,15 @@ impl<'a> Walker<'a> {
                 Ok(())
             }
             Err(err) if err == "cancelled" => {
+                self.store.flush()?;
+                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store
                     .finish_archive(id, status::PENDING, Some("cancelled"), 0, 0)?;
                 Err(err)
             }
             Err(err) => {
+                self.store.flush()?;
+                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store
                     .finish_archive(id, status::FAILED, Some(&err), 0, 0)?;
                 eprintln!("failed:     {logical}: {err}");
@@ -387,6 +396,7 @@ impl<'a> Walker<'a> {
                         outcome.reason.as_deref(),
                         outcome.strings,
                         discovered + outcome.hashes,
+                        outcome.rejected,
                         outcome.bytes,
                         Some(&outcome.format),
                     )?;
@@ -404,6 +414,7 @@ impl<'a> Walker<'a> {
                         0,
                         discovered,
                         0,
+                        0,
                         None,
                     )?;
                 }
@@ -415,6 +426,7 @@ impl<'a> Walker<'a> {
                         Some("the payload is an archive and was entered"),
                         0,
                         discovered,
+                        0,
                         0,
                         None,
                     )?;
@@ -482,6 +494,7 @@ impl<'a> Walker<'a> {
                     0,
                     0,
                     0,
+                    0,
                     None,
                 )?;
                 continue;
@@ -493,6 +506,7 @@ impl<'a> Walker<'a> {
                     status::FAILED,
                     Some("transform"),
                     Some("the entry is encrypted; its payload cannot be decoded"),
+                    0,
                     0,
                     0,
                     0,
@@ -510,6 +524,7 @@ impl<'a> Walker<'a> {
                         "compression method {} is not decoded by this build",
                         entry.compression.method()
                     )),
+                    0,
                     0,
                     0,
                     0,
@@ -531,6 +546,7 @@ impl<'a> Walker<'a> {
                     0,
                     0,
                     0,
+                    0,
                     None,
                 )?;
                 continue;
@@ -543,6 +559,7 @@ impl<'a> Walker<'a> {
                     status::FAILED,
                     Some("decoding"),
                     Some(&err),
+                    0,
                     0,
                     0,
                     0,
@@ -559,6 +576,7 @@ impl<'a> Walker<'a> {
                         status::FAILED,
                         Some("storage"),
                         Some(&err.to_string()),
+                        0,
                         0,
                         0,
                         0,
@@ -594,6 +612,7 @@ impl<'a> Walker<'a> {
                         found.reason.as_deref(),
                         found.strings,
                         found.hashes,
+                        found.rejected,
                         found.bytes,
                         Some(&found.format),
                     )?;
@@ -604,6 +623,7 @@ impl<'a> Walker<'a> {
                         status::SCANNED,
                         Some("nested"),
                         Some("the payload is an archive and was entered"),
+                        0,
                         0,
                         0,
                         size,
@@ -618,6 +638,7 @@ impl<'a> Walker<'a> {
                         status::FAILED,
                         Some(err.stage),
                         Some(&err.reason),
+                        0,
                         0,
                         0,
                         0,
