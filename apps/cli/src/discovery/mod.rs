@@ -23,6 +23,7 @@ use std::time::Instant;
 use clap::Subcommand;
 use lforge_rage9::rpf::names::{Class, Key, Lut};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use store::{DOCUMENT_SCHEMA, Stats, Store};
 
@@ -1017,6 +1018,16 @@ struct Baseline {
     keys: BTreeSet<Key>,
     named: BTreeSet<Key>,
     unnamed: BTreeSet<Key>,
+    files: Vec<BaselineFile>,
+}
+
+/// One baseline file as it was read: what it held and its content digest.
+#[derive(Debug, Clone)]
+struct BaselineFile {
+    name: String,
+    version: u8,
+    records: usize,
+    sha256: String,
 }
 
 fn read_baseline(directory: &Path) -> Result<Baseline, String> {
@@ -1032,7 +1043,9 @@ fn read_baseline(directory: &Path) -> Result<Baseline, String> {
         if !path.is_file() {
             continue;
         }
-        let lut = Lut::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let bytes = fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+        let digest = Sha256::digest(&bytes);
+        let lut = Lut::parse(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
         for entry in lut.entries() {
             baseline.keys.insert(entry.hash);
             baseline.named.insert(entry.hash);
@@ -1042,6 +1055,18 @@ fn read_baseline(directory: &Path) -> Result<Baseline, String> {
         }
         baseline.unnamed.extend(lut.unnamed().iter().copied());
         baseline.keys.extend(lut.unnamed().iter().copied());
+        baseline.files.push(BaselineFile {
+            name: name.to_string(),
+            version: if !lut.strings().is_empty() {
+                3
+            } else if !lut.unnamed().is_empty() {
+                2
+            } else {
+                1
+            },
+            records: lut.entries().len() + lut.strings().len() + lut.unnamed().len(),
+            sha256: digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+        });
     }
     if baseline.keys.is_empty() && baseline.unnamed.is_empty() {
         return Err(format!(
@@ -1064,6 +1089,12 @@ fn baseline_json(store: &Store, baseline: &Baseline) -> Result<Value, String> {
         "keys": baseline.keys.len(),
         "named": baseline.named.len(),
         "unnamed": baseline.unnamed.len(),
+        "files": baseline.files.iter().map(|file| json!({
+            "name": file.name,
+            "version": file.version,
+            "records": file.records,
+            "sha256": file.sha256,
+        })).collect::<Vec<_>>(),
         "known_hashes_encountered": discovered.intersection(&baseline.keys).count(),
         "new_hashes": discovered.difference(&baseline.keys).count(),
         "previously_unresolved_resolved": named.intersection(&baseline.unnamed).count(),

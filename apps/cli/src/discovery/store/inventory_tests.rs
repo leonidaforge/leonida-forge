@@ -237,3 +237,48 @@ fn a_candidate_column_is_matched_without_claiming_a_class() {
     assert_eq!(stats.candidate_keys, 1);
     assert_eq!(stats.unique_hashes, 1);
 }
+
+#[test]
+fn export_states_the_evidence_of_each_key() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    let established = hash64("levels/props/a");
+    let candidate = hash64("levels/props/b");
+    store
+        .add_batch_now(
+            entry,
+            &[text("levels/props/a.rpf", "value")],
+            &[stored(established)],
+        )
+        .unwrap();
+    store
+        .add_batch_now(
+            entry,
+            &[text("levels/props/b.rpf", "value")],
+            &[NewHash::candidate(candidate, "rpf_row_hash64", Some(111))],
+        )
+        .unwrap();
+    store
+        .add_baseline(&[Key::Hash64(0x1111_2222_3333_4444)])
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let files = store.export(temp.path(), false, None).unwrap();
+    let file = files
+        .iter()
+        .find(|file| file.namespace == "hash64")
+        .unwrap();
+    let text = std::fs::read_to_string(&file.path).unwrap();
+    assert!(text.starts_with("# leonida-forge-lut: 4\n"), "{text}");
+    assert!(text.contains("\tname\tstored\n"), "{text}");
+    assert!(text.contains("\tname\tcandidate\n"), "{text}");
+    assert!(text.contains("\t*\tunnamed\tbaseline\n"), "{text}");
+    let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.evidence(&established),
+        lforge_rage9::rpf::names::Evidence::STORED
+    );
+    assert_eq!(
+        parsed.evidence(&candidate),
+        lforge_rage9::rpf::names::Evidence::CANDIDATE
+    );
+}

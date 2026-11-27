@@ -32,7 +32,7 @@
 //! form, then text. Exact duplicates are dropped; different text for one hash
 //! is kept as separate candidates.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -48,6 +48,9 @@ pub const VERSION: u32 = 1;
 pub const VERSION_UNNAMED: u32 = 2;
 /// The format version written when at least one record is a general string.
 pub const VERSION_STRINGS: u32 = 3;
+/// The format version written when at least one record states how its key was
+/// established.
+pub const VERSION_EVIDENCE: u32 = 4;
 /// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
 /// the complete key set.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,6 +63,84 @@ const VERSION_MARKER: &str = "# leonida-forge-lut:";
 const NAMESPACE_MARKER: &str = "# namespace:";
 /// The only third field a version 3 record may carry.
 const STRING_KIND: &str = "string";
+/// The record kinds a version 4 field may carry.
+const NAME_KIND: &str = "name";
+const UNNAMED_KIND: &str = "unnamed";
+/// The placeholder text of an unnamed version 4 record.
+const NO_TEXT: &str = "*";
+
+/// How the key of a record was established.
+///
+/// The distinction survives the LUT because a consumer cannot recover it: an
+/// algorithmic match proves that a text reproduces a value, never that the
+/// field the value came from is a hash of that text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Evidence(u8);
+
+impl Evidence {
+    /// The value was read from a stored field whose class the archive
+    /// establishes, such as an RPF9 row of a known type.
+    pub const STORED: Self = Self(1);
+    /// The value was written as a hexadecimal literal in payload text.
+    pub const LITERAL: Self = Self(2);
+    /// The value was read from a field whose class the archive does not
+    /// establish and is tested only by width.
+    pub const CANDIDATE: Self = Self(4);
+    /// The value came from a baseline LUT rather than from this run.
+    pub const BASELINE: Self = Self(8);
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Union, so a key found in several kinds of evidence carries all of them.
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn parse(token: &str) -> Option<Self> {
+        match token {
+            "stored" => Some(Self::STORED),
+            "literal" => Some(Self::LITERAL),
+            "candidate" => Some(Self::CANDIDATE),
+            "baseline" => Some(Self::BASELINE),
+            _ => None,
+        }
+    }
+
+    /// The tokens in a fixed order, so two writers agree on the text.
+    pub fn tokens(self) -> Vec<&'static str> {
+        let mut tokens = Vec::new();
+        for (flag, name) in [
+            (Self::BASELINE, "baseline"),
+            (Self::CANDIDATE, "candidate"),
+            (Self::LITERAL, "literal"),
+            (Self::STORED, "stored"),
+        ] {
+            if self.0 & flag.0 != 0 {
+                tokens.push(name);
+            }
+        }
+        tokens
+    }
+
+    fn from_field(field: &str, line: usize) -> Result<Self, LutError> {
+        let mut evidence = Self(0);
+        for token in field.split(',') {
+            let parsed = Self::parse(token.trim())
+                .ok_or_else(|| invalid(line, &format!("unknown evidence '{token}'")))?;
+            evidence = evidence.union(parsed);
+        }
+        if evidence.is_empty() {
+            return Err(invalid(line, "the evidence field is empty"));
+        }
+        Ok(evidence)
+    }
+
+    fn to_field(self) -> String {
+        self.tokens().join(",")
+    }
+}
 
 #[derive(Debug)]
 pub enum LutError {
@@ -116,6 +197,8 @@ pub struct Lut {
     strings: Vec<LutString>,
     /// Keys with no text, in ascending order.
     unnamed: Vec<Key>,
+    /// Evidence for the keys whose origin is not a stored field.
+    evidence: BTreeMap<Key, Evidence>,
     duplicates: usize,
 }
 
@@ -146,6 +229,7 @@ impl Lut {
         let mut named_seen = HashSet::new();
         let mut string_seen = HashSet::new();
         let mut unnamed_seen = HashSet::new();
+        let mut evidence_of: BTreeMap<Key, Evidence> = BTreeMap::new();
         let mut duplicates = 0;
         for (number, raw) in bytes.split(|&byte| byte == b'\n').enumerate() {
             let line_number = number + 1;
@@ -160,12 +244,15 @@ impl Lut {
                     .trim()
                     .parse()
                     .map_err(|_| invalid(line_number, "the format version is not a number"))?;
-                if !matches!(declared, VERSION | VERSION_UNNAMED | VERSION_STRINGS) {
+                if !matches!(
+                    declared,
+                    VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE
+                ) {
                     return Err(invalid(
                         line_number,
                         &format!(
                             "unsupported format version {declared}; expected {VERSION}, \
-                             {VERSION_UNNAMED} or {VERSION_STRINGS}"
+                             {VERSION_UNNAMED}, {VERSION_STRINGS} or {VERSION_EVIDENCE}"
                         ),
                     ));
                 }
@@ -195,6 +282,18 @@ impl Lut {
                 return Err(invalid(line_number, "the line is too long"));
             }
             let fields: Vec<&str> = text.split('\t').collect();
+            if declared_version < VERSION_EVIDENCE && fields.len() > 3 {
+                return Err(invalid(
+                    line_number,
+                    "a record with a fourth field needs version 4",
+                ));
+            }
+            if declared_version == VERSION_EVIDENCE && fields.len() != 4 {
+                return Err(invalid(
+                    line_number,
+                    "a version 4 record needs a hash, a value, a kind and evidence",
+                ));
+            }
             match fields.as_slice() {
                 [hash] => {
                     if declared_version < VERSION_UNNAMED {
@@ -272,11 +371,91 @@ impl Lut {
                     }
                     strings.push(string);
                 }
+                [hash, value, kind, evidence] => {
+                    let evidence = Evidence::from_field(evidence, line_number)?;
+                    let hash = parse_hash(hash.trim(), namespace, line_number)?;
+                    let previous = evidence_of.insert(hash, evidence);
+                    if let Some(previous) = previous {
+                        evidence_of.insert(hash, previous.union(evidence));
+                    }
+                    match *kind {
+                        NAME_KIND => {
+                            let name = checked_name(value).ok_or_else(|| {
+                                invalid(line_number, "the name is empty or contains controls")
+                            })?;
+                            let entry = LutEntry {
+                                verified: verifies(&name, hash),
+                                hash,
+                                name,
+                            };
+                            if !named_seen.insert(entry.clone()) {
+                                duplicates += 1;
+                                continue;
+                            }
+                            if entries.len() >= MAX_ENTRIES {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!("more than {MAX_ENTRIES} entries"),
+                                ));
+                            }
+                            entries.push(entry);
+                        }
+                        STRING_KIND => {
+                            let text_value = checked_name(value).ok_or_else(|| {
+                                invalid(line_number, "the text is empty or contains controls")
+                            })?;
+                            let string = LutString {
+                                verified: verifies(&text_value, hash),
+                                hash,
+                                text: text_value,
+                            };
+                            if !string_seen.insert(string.clone()) {
+                                duplicates += 1;
+                                continue;
+                            }
+                            if strings.len() >= MAX_STRINGS {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!("more than {MAX_STRINGS} string records"),
+                                ));
+                            }
+                            strings.push(string);
+                        }
+                        UNNAMED_KIND if *value == NO_TEXT => {
+                            if !unnamed_seen.insert(hash) {
+                                duplicates += 1;
+                                continue;
+                            }
+                            if unnamed.len() >= MAX_UNNAMED {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!("more than {MAX_UNNAMED} unnamed keys"),
+                                ));
+                            }
+                            unnamed.push(hash);
+                        }
+                        UNNAMED_KIND => {
+                            return Err(invalid(
+                                line_number,
+                                &format!("an unnamed record holds '{NO_TEXT}', not a value"),
+                            ));
+                        }
+                        other => {
+                            return Err(invalid(
+                                line_number,
+                                &format!("the record kind '{other}' is not known"),
+                            ));
+                        }
+                    }
+                }
                 _ => return Err(invalid(line_number, "the record has too many fields")),
             }
         }
         let version = version.ok_or_else(|| invalid(0, "the format version is missing"))?;
-        if !matches!(version, VERSION | VERSION_UNNAMED | VERSION_STRINGS) {
+        if !matches!(
+            version,
+            VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE
+        ) {
             return Err(invalid(0, "unsupported format version"));
         }
         let namespace = namespace.ok_or_else(|| invalid(0, "the namespace is missing"))?;
@@ -285,6 +464,7 @@ impl Lut {
             entries,
             strings,
             unnamed,
+            evidence: evidence_of,
             duplicates,
         };
         table.sort();
@@ -331,6 +511,19 @@ impl Lut {
         mappings: impl IntoIterator<Item = (Key, String)>,
         strings: impl IntoIterator<Item = (Key, String)>,
         unnamed: impl IntoIterator<Item = Key>,
+    ) -> Result<Self, LutError> {
+        Self::with_evidence(namespace, mappings, strings, unnamed, BTreeMap::new())
+    }
+
+    /// [`Lut::with_matches`] plus how each key was established. A key absent
+    /// from `evidence` was read from a stored field whose class is
+    /// established, which is what every version 1 to 3 record means.
+    pub fn with_evidence(
+        namespace: Class,
+        mappings: impl IntoIterator<Item = (Key, String)>,
+        strings: impl IntoIterator<Item = (Key, String)>,
+        unnamed: impl IntoIterator<Item = Key>,
+        evidence: BTreeMap<Key, Evidence>,
     ) -> Result<Self, LutError> {
         let mut entries = Vec::new();
         let mut named_seen = HashSet::new();
@@ -422,6 +615,7 @@ impl Lut {
             entries,
             strings: string_records,
             unnamed: keys,
+            evidence,
             duplicates,
         };
         table.sort();
@@ -430,6 +624,17 @@ impl Lut {
 
     pub fn namespace(&self) -> Class {
         self.namespace
+    }
+
+    /// How the key was established. A key the file does not state is a stored
+    /// field, which is the meaning of every version 1 to 3 record.
+    pub fn evidence(&self, key: &Key) -> Evidence {
+        self.evidence.get(key).copied().unwrap_or(Evidence::STORED)
+    }
+
+    /// The keys whose evidence the file states.
+    pub fn stated_evidence(&self) -> &BTreeMap<Key, Evidence> {
+        &self.evidence
     }
 
     /// Filename-safe names, in canonical order.
@@ -484,8 +689,18 @@ impl Lut {
     }
 
     /// Canonical text: declarations, a blank line, then sorted records.
+    ///
+    /// Version 4 is written exactly when some record states evidence other than
+    /// a stored field, so a file whose keys are all stored stays byte-identical
+    /// to what the earlier versions wrote.
     pub fn to_text(&self) -> String {
-        let version = if !self.strings.is_empty() {
+        let states_evidence = self
+            .evidence
+            .values()
+            .any(|evidence| *evidence != Evidence::STORED);
+        let version = if states_evidence {
+            VERSION_EVIDENCE
+        } else if !self.strings.is_empty() {
             VERSION_STRINGS
         } else if !self.unnamed.is_empty() {
             VERSION_UNNAMED
@@ -496,6 +711,16 @@ impl Lut {
             "{VERSION_MARKER} {version}\n{NAMESPACE_MARKER} {}\n\n",
             self.namespace.namespace()
         );
+        let record = |text: &mut String, hash: Key, value: &str, kind: &str| {
+            text.push_str(&hash.canonical());
+            text.push('\t');
+            text.push_str(value);
+            text.push('\t');
+            text.push_str(kind);
+            text.push('\t');
+            text.push_str(&self.evidence(&hash).to_field());
+            text.push('\n');
+        };
         let mut entries = self.entries.iter().peekable();
         let mut strings = self.strings.iter().peekable();
         let mut unnamed = self.unnamed.iter().peekable();
@@ -515,22 +740,34 @@ impl Lut {
                 break;
             };
             if let Some(entry) = entry.filter(|entry| entry.hash.value() == value) {
-                text.push_str(&entry.hash.canonical());
-                text.push('\t');
-                text.push_str(&entry.name);
-                text.push('\n');
+                if version == VERSION_EVIDENCE {
+                    record(&mut text, entry.hash, &entry.name, NAME_KIND);
+                } else {
+                    text.push_str(&entry.hash.canonical());
+                    text.push('\t');
+                    text.push_str(&entry.name);
+                    text.push('\n');
+                }
                 entries.next();
             } else if let Some(string) = string.filter(|string| string.hash.value() == value) {
-                text.push_str(&string.hash.canonical());
-                text.push('\t');
-                text.push_str(&string.text);
-                text.push('\t');
-                text.push_str(STRING_KIND);
-                text.push('\n');
+                if version == VERSION_EVIDENCE {
+                    record(&mut text, string.hash, &string.text, STRING_KIND);
+                } else {
+                    text.push_str(&string.hash.canonical());
+                    text.push('\t');
+                    text.push_str(&string.text);
+                    text.push('\t');
+                    text.push_str(STRING_KIND);
+                    text.push('\n');
+                }
                 strings.next();
             } else if let Some(key) = key.filter(|key| key.value() == value) {
-                text.push_str(&key.canonical());
-                text.push('\n');
+                if version == VERSION_EVIDENCE {
+                    record(&mut text, **key, NO_TEXT, UNNAMED_KIND);
+                } else {
+                    text.push_str(&key.canonical());
+                    text.push('\n');
+                }
                 unnamed.next();
             } else {
                 break;

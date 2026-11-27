@@ -849,7 +849,7 @@ impl Store {
                     "INSERT OR IGNORE INTO hash
                        (run, namespace, value, entry, method, field, confidence, row_type,
                         width, kind)
-                     VALUES (?1, ?2, ?3, NULL, 'baseline', '', 'baseline', NULL, ?4, 'stored')",
+                     VALUES (?1, ?2, ?3, NULL, 'baseline', '', 'baseline', NULL, ?4, 'baseline')",
                 )
                 .map_err(|err| format!("cannot prepare a baseline insert: {err}"))?;
             for key in keys {
@@ -1830,8 +1830,14 @@ impl Store {
                     keys.extend(previous.unnamed().iter().copied());
                 }
             }
-            let table = lforge_rage9::rpf::names::Lut::with_matches(class, names, strings, keys)
-                .map_err(|err| err.to_string())?;
+            let table = lforge_rage9::rpf::names::Lut::with_evidence(
+                class,
+                names,
+                strings,
+                keys,
+                evidence_of(&self.conn, self.run.id, class)?,
+            )
+            .map_err(|err| err.to_string())?;
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
             let unnamed = table.unnamed().len() as u64;
@@ -1909,6 +1915,49 @@ pub struct ExportFile {
 /// A text that can be written to a line-oriented record without escaping.
 fn safe_text(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_control() || c == '\u{7f}')
+}
+
+/// The evidence recorded for each key of `class` in this run.
+///
+/// A key found both in an established field and as a candidate carries both
+/// tokens, so a reader can tell what the strongest source was without losing
+/// the weaker one.
+fn evidence_of(
+    conn: &Connection,
+    run: i64,
+    class: Class,
+) -> Result<BTreeMap<Key, lforge_rage9::rpf::names::Evidence>, String> {
+    use lforge_rage9::rpf::names::Evidence;
+    let mut statement = conn
+        .prepare(
+            "SELECT value, kind FROM hash WHERE run = ?1 AND namespace = ?2
+             ORDER BY value",
+        )
+        .map_err(|err| format!("cannot prepare the evidence query: {err}"))?;
+    let rows = statement
+        .query_map(params![run, class.namespace()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|err| format!("cannot read the evidence: {err}"))?;
+    let mut evidence: BTreeMap<Key, Evidence> = BTreeMap::new();
+    for row in rows {
+        let (value, kind) = row.map_err(|err| format!("cannot read an evidence row: {err}"))?;
+        let Some(key) = parse_key(&value, class) else {
+            continue;
+        };
+        let flag = match kind.as_str() {
+            "stored" => Evidence::STORED,
+            "candidate" => Evidence::CANDIDATE,
+            "literal" => Evidence::LITERAL,
+            "baseline" => Evidence::BASELINE,
+            _ => continue,
+        };
+        evidence
+            .entry(key)
+            .and_modify(|previous| *previous = previous.union(flag))
+            .or_insert(flag);
+    }
+    Ok(evidence)
 }
 
 fn parse_key(value: &str, class: Class) -> Option<Key> {

@@ -75,7 +75,11 @@ fn preserves_spaces_inside_names() {
 fn rejects_malformed_declarations_and_records() {
     for text in [
         "# namespace: hash64\n0x0000000000000001\tname.bin\n",
-        "# leonida-forge-lut: 4\n# namespace: hash64\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n0x0000000000000001\tname.bin\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n0x0000000000000001\tname.bin\tname\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n0x0000000000000001\tname.bin\tname\tbogus\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n0x0000000000000001\tname.bin\tkind\tstored\n",
+        "# leonida-forge-lut: 4\n# namespace: hash64\n0x0000000000000001\tname.bin\tunnamed\tstored\n",
         "# leonida-forge-lut: 1\n# namespace: other\n",
         "# leonida-forge-lut: 1\n0x0000000000000001\tname.bin\n",
         "# leonida-forge-lut: 1\n# namespace: hash64\n0x1\tname.bin\n",
@@ -249,4 +253,66 @@ fn comments_and_blank_lines_are_ignored() {
         "# leonida-forge-lut: 1\n# namespace: hash64\n# note\n\n0x{hash:016X}\tsynthetic/asset.bin\n"
     ));
     assert_eq!(parsed.entries().len(), 1);
+}
+
+#[test]
+fn evidence_states_how_each_key_was_established() {
+    let named = Key::Hash64(hash64(b"DiffuseTex"));
+    let string = Key::Hash64(hash64(b"weapon_pistol"));
+    let unnamed = Key::Hash64(0x1111_2222_3333_4444);
+    let mut evidence = BTreeMap::new();
+    evidence.insert(named, Evidence::STORED.union(Evidence::LITERAL));
+    evidence.insert(string, Evidence::CANDIDATE);
+    evidence.insert(unnamed, Evidence::BASELINE);
+    let table = Lut::with_evidence(
+        Class::Hash64,
+        [(named, "DiffuseTex".to_string())],
+        [(string, "weapon_pistol".to_string())],
+        [unnamed],
+        evidence,
+    )
+    .unwrap();
+    let text = table.to_text();
+    assert!(text.starts_with("# leonida-forge-lut: 4\n"), "{text}");
+    assert!(text.contains("\tname\tliteral,stored\n"), "{text}");
+    assert!(text.contains("\tstring\tcandidate\n"), "{text}");
+    assert!(text.contains("\t*\tunnamed\tbaseline\n"), "{text}");
+
+    let parsed = Lut::parse(text.as_bytes()).unwrap();
+    assert_eq!(
+        parsed.evidence(&named),
+        Evidence::STORED.union(Evidence::LITERAL)
+    );
+    assert_eq!(parsed.evidence(&string), Evidence::CANDIDATE);
+    assert_eq!(parsed.evidence(&unnamed), Evidence::BASELINE);
+    assert_eq!(parsed.entries().len(), 1);
+    assert_eq!(parsed.strings().len(), 1);
+    assert_eq!(parsed.unnamed().len(), 1);
+}
+
+#[test]
+fn a_version_three_file_states_no_evidence_and_stays_stored() {
+    let key = Key::Hash64(hash64(b"DiffuseTex"));
+    let table = Lut::with_matches(Class::Hash64, [(key, "DiffuseTex".to_string())], [], []);
+    let text = table.unwrap().to_text();
+    assert!(text.starts_with("# leonida-forge-lut: 1\n"), "{text}");
+    let parsed = Lut::parse(text.as_bytes()).unwrap();
+    assert_eq!(parsed.evidence(&key), Evidence::STORED);
+    assert!(parsed.stated_evidence().is_empty());
+}
+
+#[test]
+fn stored_evidence_alone_keeps_the_older_version() {
+    let key = Key::Hash64(hash64(b"DiffuseTex"));
+    let mut evidence = BTreeMap::new();
+    evidence.insert(key, Evidence::STORED);
+    let table = Lut::with_evidence(
+        Class::Hash64,
+        [(key, "DiffuseTex".to_string())],
+        [],
+        [],
+        evidence,
+    )
+    .unwrap();
+    assert!(table.to_text().starts_with("# leonida-forge-lut: 1\n"));
 }
