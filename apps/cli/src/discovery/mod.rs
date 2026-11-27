@@ -374,19 +374,26 @@ fn scan(
     store.add_active(started.elapsed().as_secs_f64())?;
     let stats = store.stats()?;
     let roots_complete = stats.roots == stats.roots_complete;
-    let complete = !cancelled
+    let visited_everything = !cancelled
         && stopped.is_none()
         && !discovered_truncated
         && roots_complete
         && stats.archives_pending == 0
         && stats.archives_failed == 0;
-    store.finish_run(if cancelled {
+    // A run that visited every entry but could not read some of them is not
+    // complete: the difference is the answer to "was this installation
+    // covered", so it must not hide behind one status.
+    let complete = visited_everything && stats.failures == 0;
+    let run_status = if cancelled {
         "cancelled"
     } else if complete {
         "complete"
+    } else if visited_everything {
+        "complete_with_failures"
     } else {
         "incomplete"
-    })?;
+    };
+    store.finish_run(run_status)?;
     let mut exported = Vec::new();
     if let Some(directory) = lut {
         exported = store.export(directory, overwrite, baseline_dir)?;
@@ -419,6 +426,12 @@ fn scan(
         Ok(())
     } else if let Some(reason) = stopped {
         Err(format!("the scan stopped: {reason}"))
+    } else if visited_everything {
+        Err(format!(
+            "the scan is complete with failures: {} unreadable entries, {} archives with \
+             failures; publish only a partial export",
+            stats.failures, stats.archives_with_failures
+        ))
     } else {
         Err(format!(
             "the scan is incomplete: {} inputs complete of {}, {} archives pending, {} failed, \
