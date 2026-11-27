@@ -282,3 +282,56 @@ fn export_states_the_evidence_of_each_key() {
         lforge_rage9::rpf::names::Evidence::CANDIDATE
     );
 }
+
+#[test]
+fn one_writer_per_state_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("state.sqlite");
+    let first = Store::open(&path, Some(Path::new("root")), true, true).unwrap();
+    let second = Store::open(&path, Some(Path::new("root")), false, true);
+    assert!(second.is_err(), "a second writer must be refused");
+    drop(first);
+    let third = Store::open(&path, Some(Path::new("root")), false, true);
+    assert!(third.is_ok(), "closing the writer releases the lock");
+}
+
+#[test]
+fn a_batch_is_invisible_until_it_is_flushed() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    store
+        .add_batch(entry, &[text("levels/props/a", "value")], &[])
+        .unwrap();
+    assert_eq!(store.stats().unwrap().strings, 0);
+    store.flush().unwrap();
+    assert_eq!(store.stats().unwrap().strings, 1);
+}
+
+#[test]
+fn a_flush_writes_each_text_once_and_keeps_its_key() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    let key = hash64("levels/props/a");
+    store
+        .add_batch(
+            entry,
+            &[text("levels/props/a.rpf", "value"), text("levels/props/a.rpf", "value")],
+            &[stored(key)],
+        )
+        .unwrap();
+    let flushed = store.flush().unwrap();
+    assert_eq!(flushed.new_candidates, 1);
+    // A 64-bit key is the stem, and a 32-bit key covers the exact text and its
+    // stem, so one candidate yields three keys.
+    assert_eq!(flushed.new_keys, 3);
+    assert_eq!(flushed.occurrences, 1);
+    assert_eq!(flushed.new_hashes, 1);
+    // A second flush of the same text adds no candidate and no key.
+    store
+        .add_batch(entry, &[text("levels/props/a.rpf", "value")], &[])
+        .unwrap();
+    let again = store.flush().unwrap();
+    assert_eq!(again.new_candidates, 0);
+    assert_eq!(again.new_keys, 0);
+    assert_eq!(store.stats().unwrap().strings, 1);
+}
