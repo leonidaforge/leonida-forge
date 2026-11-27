@@ -68,10 +68,18 @@ asset paths.
 | 200 MiB | fresh | 4.8 s | 5.9 s | 0.05 s | 0.03 s | 12.2 s | 16.4 MiB/s |
 | 200 MiB | populated | 4.6 s | 4.3 s | 2.5 s | 0.07 s | 11.8 s | 17.0 MiB/s |
 
-Before: 521 MiB in 4.8 hours, about 31 KiB/s, on the same class of payloads. The
-full installation measured 10.4 MiB/s sustained over 1.4 GiB of decoded payload;
-its rate is lower because archive opening and metadata authentication are outside
-the bench.
+Before: 521 MiB in 4.8 hours, about 31 KiB/s, on the same class of payloads.
+
+The full installation is a different picture. After 7.9 hours of wall time the
+run had decoded 48 GiB, opened 832 archives and read 223,056 entries, with
+4,230 s of processor time: an end-to-end rate of 1.7 MiB/s. The pipeline stages
+the bench measures are not the limit; the time goes to opening and
+authenticating each archive and to reading the installation, which the bench
+deliberately excludes. Two defects surfaced only at this scale and are not yet
+fixed: `active_seconds` counts a nested archive's time once per enclosing
+archive, so the run reports 11 hours of activity for 7.9 hours of wall time;
+and the write-ahead log had grown to 2.8 GB beside a 3.7 GB state file, which
+needs a checkpoint strategy before a state this size is routine.
 
 What changed:
 
@@ -131,10 +139,11 @@ The third run is in progress from a clean state with the canonical baseline:
   temporary `...\analysis3\temp`, LUT output `...\analysis3\lut`.
 - The baseline files are recorded in the run's report with their digests; 2483
   keys were loaded as `baseline` matching targets.
-- At the last reading, 1.7 GiB decoded: 15,302 entries, 474,408 distinct strings
-  of which 411,651 path-shaped, 11,973 matched, 32,927 key occurrences with
-  15,303 `hash64` and 15,141 `key32` distinct values, 23,946 keys resolved and
-  8,926 unresolved. Two nested archives were in flight and no archive had failed.
+- At the last reading, 48 GiB decoded over 7.9 hours of wall time: 223,056
+  entries of which 223,047 were scanned and 8 failed, 830 archives complete and
+  one complete with failures, 9,349,437 distinct strings of which 8,486,059 are
+  path-shaped, 171,043 matches over 150,230 keys, 22.0M key rows and 325,892
+  hash rows. Types seen so far include 67, 73, 2, 3, 108, 6, 111 and 11.
 - The run reports `complete` only when every input is complete, the walk was not
   truncated, no archive is pending or failed, and no entry failed. A run that
   visited everything but could not read some entries reports
