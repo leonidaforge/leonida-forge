@@ -335,7 +335,8 @@ fn an_unresolved_native_path_explains_the_mode() {
         "--exe",
         executable(temp.path()).to_str().unwrap(),
     ]);
-    assert_eq!(output.status.code(), Some(1));
+    // A path that names no entry is unresolved, not a failure of the archive.
+    assert_eq!(output.status.code(), Some(4));
     assert!(common::stderr(&output).contains("not an entry"));
 }
 

@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Duration;
 
 use lforge_core::access::{
-    self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, Mode, NameTables, Resolved,
+    self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, NameTables, Resolved,
 };
 use lforge_core::resource;
 use lforge_rage9::rpf::Progress;
@@ -199,26 +199,33 @@ impl Context {
     }
 
     /// Resolves a canonical path to the archive and entry it names.
-    pub fn resolve(&self, text: &str, name_files: &[PathBuf]) -> Result<Resolved, String> {
+    pub fn resolve(
+        &self,
+        text: &str,
+        name_files: &[PathBuf],
+    ) -> Result<Resolved, access::ResolveError> {
         let (root, components) = resource::split_canonical(text)
-            .ok_or_else(|| format!("'{text}' is not a canonical path"))?;
-        let file = self.locate(&root)?;
-        let tables = self.tables(&file, name_files)?;
+            .ok_or_else(|| unresolved(format!("'{text}' is not a canonical path")))?;
+        let file = self.locate(&root).map_err(unresolved)?;
+        let tables = self.tables(&file, name_files).map_err(unresolved)?;
         let progress = Progress::default();
         let options = self.options(&progress, false);
         self.with_progress(&progress, || {
             access::resolve_path(&file, &components, &tables, &options)
-                .map_err(|err| err.to_string())
         })
     }
 
     /// Selects the entries a canonical path names: one entry, a folder
     /// subtree, or the whole archive.
-    pub fn select(&self, text: &str, name_files: &[PathBuf]) -> Result<Selection, String> {
+    pub fn select(
+        &self,
+        text: &str,
+        name_files: &[PathBuf],
+    ) -> Result<Selection, access::ResolveError> {
         let (root, components) = resource::split_canonical(text)
-            .ok_or_else(|| format!("'{text}' is not a canonical path"))?;
-        let file = self.locate(&root)?;
-        let tables = self.tables(&file, name_files)?;
+            .ok_or_else(|| unresolved(format!("'{text}' is not a canonical path")))?;
+        let file = self.locate(&root).map_err(unresolved)?;
+        let tables = self.tables(&file, name_files).map_err(unresolved)?;
         let (last, ancestors) = match components.split_last() {
             Some((last, ancestors)) => (Some(last), ancestors),
             None => (None, &[][..]),
@@ -226,17 +233,19 @@ impl Context {
         let progress = Progress::default();
         let options = self.options(&progress, false);
         let mut resolved = self.with_progress(&progress, || {
-            access::resolve_path(&file, ancestors, &tables, &options).map_err(|err| err.to_string())
+            access::resolve_path(&file, ancestors, &tables, &options)
         })?;
         // The ancestors name archives, so the last one is entered as well:
         // the selection is made in the archive it holds, not in its parent.
         let mut archive = resolved.archive;
         if let Some(entry) = resolved.entry.take() {
-            let (child, _) = self.open_child(
-                &archive,
-                &entry,
-                lforge_core::access::NestedLimits::default(),
-            )?;
+            let (child, _) = self
+                .open_child(
+                    &archive,
+                    &entry,
+                    lforge_core::access::NestedLimits::default(),
+                )
+                .map_err(access::ResolveError::Nested)?;
             archive = child;
         }
         let entries = archive.entries(&tables);
@@ -264,16 +273,11 @@ impl Context {
             }
             0 => {}
             _ => {
-                return Err(format!(
-                    "'{component}' matches {} entries of {}: {}",
-                    exact.len(),
-                    archive.path.archive_display(),
-                    exact
-                        .iter()
-                        .map(ArchiveEntry::display)
-                        .collect::<Vec<String>>()
-                        .join(", ")
-                ));
+                return Err(access::ResolveError::Ambiguous {
+                    archive: archive.path.archive_display(),
+                    component: component.clone(),
+                    candidates: exact.iter().map(ArchiveEntry::display).collect(),
+                });
             }
         }
         // A folder prefix selects a subtree. Native names carry their own
@@ -290,16 +294,11 @@ impl Context {
             })
             .collect();
         if subtree.is_empty() {
-            let mut message = format!(
-                "'{component}' is not an entry or folder of {}",
-                archive.path.archive_display()
-            );
-            if archive.mode() == Mode::Recovery {
-                message.push_str(
-                    "; this archive is read through recovery, which cannot find every original entry",
-                );
-            }
-            return Err(message);
+            return Err(access::ResolveError::Missing {
+                archive: archive.path.archive_display(),
+                component: component.clone(),
+                mode: archive.mode(),
+            });
         }
         Ok(Selection {
             archive,
@@ -308,6 +307,12 @@ impl Context {
             single: false,
         })
     }
+}
+
+/// A failure that happens before any archive is opened, in the shape a caller
+/// that reports `ResolveError` understands.
+fn unresolved(reason: String) -> access::ResolveError {
+    access::ResolveError::Root(reason)
 }
 
 /// Reports scan progress until the workload drops its sender.

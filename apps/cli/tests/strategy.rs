@@ -368,13 +368,127 @@ fn an_entry_whose_declared_range_does_not_decode_keeps_the_native_failure() {
         ],
         temp.path(),
     );
-    assert!(!output.status.success());
+    // The content is recognised and not supported, which is its own exit code.
+    assert_eq!(output.status.code(), Some(5), "{}", stderr(&output));
     let reason = stderr(&output);
     assert!(reason.contains("compression mode 2"), "{reason}");
     assert!(
         !reason.contains("recovered"),
         "the failure must not mention a substitute: {reason}"
     );
+
+    let out = temp.path().join("out");
+    let extracted = lforge(
+        &[
+            "archive",
+            "extract",
+            &entry,
+            "--exe",
+            exe.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_eq!(extracted.status.code(), Some(5), "{}", stderr(&extracted));
+}
+
+#[test]
+fn the_exit_codes_distinguish_what_happened() {
+    let temp = tempfile::tempdir().unwrap();
+    let good = zlib(b"<?xml version=\"1.0\"?><good/>");
+    let mut unsupported = spec(b"plain stored bytes, not a stream");
+    unsupported.mode = 2;
+    let archive = write_archive(
+        temp.path(),
+        "mixed.rpf",
+        &assemble(&[spec(&good), unsupported], &[]),
+    );
+    let exe = executable(temp.path());
+    let archive_text = archive.to_str().unwrap();
+
+    // A search that matches nothing succeeded at what it was asked to do.
+    let empty = lforge(
+        &[
+            "archive",
+            "search",
+            archive_text,
+            "--exe",
+            exe.to_str().unwrap(),
+            "--name",
+            "no-such-entry",
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    let document: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    assert_eq!(document["matched"], 0);
+    assert_eq!(document["complete_enumeration"], true);
+
+    // A listing stopped by its own budget is not a failure either.
+    let bounded = lforge(
+        &[
+            "archive",
+            "ls",
+            archive_text,
+            "--exe",
+            exe.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert!(bounded.status.success(), "{}", stderr(&bounded));
+    let document: Value = serde_json::from_slice(&bounded.stdout).unwrap();
+    assert_eq!(document["truncated"], true);
+
+    // One entry written and one unsupported is partial: the run did part of
+    // what it was asked to do.
+    let listing = json(&lforge(
+        &[
+            "archive",
+            "ls",
+            archive_text,
+            "--exe",
+            exe.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    ));
+    let out = temp.path().join("out");
+    let extract = lforge(
+        &[
+            "archive",
+            "extract",
+            archive_text,
+            "--exe",
+            exe.to_str().unwrap(),
+            "--output",
+            out.to_str().unwrap(),
+            "--json",
+        ],
+        temp.path(),
+    );
+    assert_eq!(extract.status.code(), Some(3), "{}", stderr(&extract));
+    let report: Value = serde_json::from_slice(&extract.stdout).unwrap();
+    assert_eq!(report["written"], 1);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(listing["total"], 2);
+
+    // A path that names no entry is unresolved, not a failure of the archive.
+    let missing = lforge(
+        &[
+            "archive",
+            "inspect",
+            &format!("{archive_text}!no-such-entry.xml"),
+            "--exe",
+            exe.to_str().unwrap(),
+        ],
+        temp.path(),
+    );
+    assert_eq!(missing.status.code(), Some(4), "{}", stderr(&missing));
 }
 
 #[test]

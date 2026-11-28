@@ -336,7 +336,7 @@ fn info(context: &Context, names: &[PathBuf], text: &str, json: bool) -> Result<
         let archive = context.open_named(text, true)?;
         return archive_info(&archive, json);
     }
-    let resolved = context.resolve(text, names)?;
+    let resolved = context.resolve(text, names).map_err(unresolved_error)?;
     let Some(entry) = resolved.entry.as_ref() else {
         return archive_info(&resolved.archive, json);
     };
@@ -459,7 +459,7 @@ fn ls(
     limit: Option<usize>,
     json: bool,
 ) -> Result<(), CliError> {
-    let selection = context.select(text, names)?;
+    let selection = context.select(text, names).map_err(unresolved_error)?;
     let mut archive = selection.archive;
     let mut entries = selection.entries;
     let mut base = if let Some(prefix) = &selection.prefix {
@@ -829,6 +829,40 @@ fn search(
     Ok(())
 }
 
+/// The command error for a canonical path that named no single entry.
+///
+/// A path that does not resolve is not a failure of the archive, and a caller
+/// that scripts the tool needs to tell the two apart.
+fn unresolved_error(err: access::ResolveError) -> CliError {
+    match &err {
+        access::ResolveError::Missing { .. }
+        | access::ResolveError::Ambiguous { .. }
+        | access::ResolveError::NotAnArchive { .. } => CliError::unresolved(err.to_string()),
+        _ => CliError::failure(err.to_string()),
+    }
+}
+
+/// The error one entry's read produces.
+///
+/// A payload whose storage or transform this build recognises but does not
+/// decode is unsupported, not a failure; the two exit codes have to stay
+/// distinguishable for a caller that decides what to retry.
+fn entry_error(entry: &ArchiveEntry, reason: String) -> CliError {
+    if entry_is_unsupported(entry) {
+        CliError::unsupported(reason)
+    } else {
+        CliError::failure(reason)
+    }
+}
+
+/// Whether the entry's state says the content is recognised and not supported.
+fn entry_is_unsupported(entry: &ArchiveEntry) -> bool {
+    matches!(
+        entry.readability.state,
+        "unsupported_transform" | "unsupported_compression"
+    )
+}
+
 /// Temporary storage one inspection decodes into. Reused across the entries of
 /// a recursive run, so a run does not create one file per entry.
 struct Scratch {
@@ -1042,7 +1076,7 @@ fn inspect(
     limit: usize,
     json: bool,
 ) -> Result<(), CliError> {
-    let selection = context.select(text, names)?;
+    let selection = context.select(text, names).map_err(unresolved_error)?;
     let archive = selection.archive;
     let mut scratch = Scratch::new()?;
     let representation = if raw { "stored" } else { "decoded" };
@@ -1056,7 +1090,7 @@ fn inspect(
         let entry = &selection.entries[0];
         let path = archive.entry_path(entry);
         let inspected = inspect_entry(&archive, entry, raw, sample, blocks, verify, &mut scratch)
-            .map_err(CliError::failure)?;
+            .map_err(|reason| entry_error(entry, reason))?;
         if json {
             let mut document = inspected.json(representation);
             document["schema"] = json!(INSPECT_SCHEMA);
@@ -1174,7 +1208,8 @@ fn inspect(
 
 /// The exit status a recursive inspection reports: a run that inspected
 /// nothing but reported failures failed, and a run that inspected some entries
-/// and failed others is partial.
+/// and failed others is partial. A run whose every failure is a content this
+/// build recognises but does not decode is unsupported instead.
 fn finish_inspection(
     inspection: &Inspection,
     archive: &Archive,
@@ -1193,7 +1228,17 @@ fn finish_inspection(
         .iter()
         .find_map(|row| row.result.as_ref().err().cloned())
         .unwrap_or_else(|| "the entry could not be inspected".to_string());
+    let unsupported = inspection
+        .rows
+        .iter()
+        .filter(|row| row.result.is_err() && entry_is_unsupported(&row.entry))
+        .count();
     if inspected == 0 {
+        if unsupported == failed {
+            return Err(CliError::unsupported(format!(
+                "no entry could be inspected; {failed} hold a content this build does not decode: {reason}"
+            )));
+        }
         return Err(CliError::failure(format!(
             "no entry could be inspected ({failed} failed): {reason}"
         )));
@@ -1281,7 +1326,7 @@ fn extract(
     for text in paths {
         let selection = match context.select(text, names) {
             Ok(selection) => selection,
-            Err(reason) => return Err(CliError::unresolved(reason)),
+            Err(reason) => return Err(unresolved_error(reason)),
         };
         let entries = selection.entries;
         extract_entries(
@@ -1348,6 +1393,11 @@ fn extract(
         .clone()
         .unwrap_or_else(|| "the entry could not be written".to_string());
     if report.written == 0 {
+        if report.unsupported == report.failed {
+            return Err(CliError::unsupported(format!(
+                "no entry could be extracted; the {reason}"
+            )));
+        }
         return Err(CliError::failure(format!(
             "no entry could be extracted ({} failed): {reason}",
             report.failed
@@ -1363,6 +1413,8 @@ fn extract(
 struct ExtractReport {
     written: u64,
     failed: u64,
+    /// The failures whose content this build recognises but does not decode.
+    unsupported: u64,
     truncated: bool,
     /// The first failure, so the final error says why nothing was written.
     first_error: Option<String>,
@@ -1373,15 +1425,29 @@ struct ExtractReport {
 }
 
 impl ExtractReport {
-    fn fail(&mut self, path: &str, reason: String) {
+    fn fail(&mut self, entry: &ArchiveEntry, path: &str, reason: String) {
         self.failed += 1;
+        if entry_is_unsupported(entry) {
+            self.unsupported += 1;
+        }
         if self.first_error.is_none() {
             self.first_error = Some(reason.clone());
         }
         self.entries.push(json!({
             "path": path,
+            "provenance": entry.provenance.code(),
             "error": reason,
         }));
+    }
+
+    /// A failure that belongs to no single entry, such as a child archive that
+    /// could not be listed.
+    fn fail_at(&mut self, path: &str, reason: String) {
+        self.failed += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some(reason.clone());
+        }
+        self.entries.push(json!({ "path": path, "error": reason }));
     }
 
     fn note(&mut self, path: &str, reason: String) {
@@ -1430,7 +1496,7 @@ fn extract_entries(
                         let child_entries = match context.tables(child.origin(), names) {
                             Ok(tables) => child.entries(&tables),
                             Err(reason) => {
-                                report.fail(&child.path.archive_display(), reason);
+                                report.fail_at(&child.path.archive_display(), reason);
                                 continue;
                             }
                         };
@@ -1438,7 +1504,7 @@ fn extract_entries(
                             // An archive with no recovered entry still leaves
                             // the directory that stands for it.
                             if let Err(reason) = target.directory_for(&components, &fallback) {
-                                report.fail(&path.display(), reason);
+                                report.fail(&entry, &path.display(), reason);
                                 continue;
                             }
                             report.written += 1;
@@ -1503,12 +1569,12 @@ fn extract_entries(
                         report.entries.push(entry_doc);
                     }
                     Err(reason) => {
-                        report.fail(&path.display(), reason);
+                        report.fail(&entry, &path.display(), reason);
                     }
                 }
             }
             Err(reason) => {
-                report.fail(&path.display(), reason);
+                report.fail(&entry, &path.display(), reason);
             }
         }
     }
