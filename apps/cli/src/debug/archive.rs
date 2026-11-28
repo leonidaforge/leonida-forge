@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
 
 use clap::Subcommand;
 use lforge_rage9::Status;
@@ -491,13 +490,7 @@ pub(crate) fn index(path: &Path, no_cache: bool) -> Result<(Index, Origin), Stri
     let result = thread::scope(|scope| {
         if show_progress {
             let progress = &progress;
-            scope.spawn(move || {
-                while finished.recv_timeout(Duration::from_millis(200)).is_err() {
-                    if let Some(fraction) = progress.fraction() {
-                        eprint!("\rindexing {:5.1}%", fraction * 100.0);
-                    }
-                }
-            });
+            scope.spawn(move || crate::context::report_progress(&finished, progress));
         }
         let result = rpf::open(path, cache_dir.as_deref(), &progress, &cancel);
         drop(done);

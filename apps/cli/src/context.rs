@@ -156,13 +156,7 @@ impl Context {
         let (done, finished) = mpsc::channel::<()>();
         let result = thread::scope(|scope| {
             let progress = &*progress;
-            scope.spawn(move || {
-                while finished.recv_timeout(Duration::from_millis(200)).is_err() {
-                    if let Some(fraction) = progress.fraction() {
-                        eprint!("\rindexing {:5.1}%", fraction * 100.0);
-                    }
-                }
-            });
+            scope.spawn(move || report_progress(&finished, progress));
             let result = open();
             drop(done);
             result
@@ -313,5 +307,47 @@ impl Context {
             entries: subtree,
             single: false,
         })
+    }
+}
+
+/// Reports scan progress until the workload drops its sender.
+///
+/// A disconnected channel is the signal to stop, not a reason to retry: a loop
+/// that treats every `recv_timeout` error alike would spin at full speed after
+/// the work returned and never let its thread be joined.
+pub(crate) fn report_progress(finished: &mpsc::Receiver<()>, progress: &Progress) {
+    loop {
+        match finished.recv_timeout(Duration::from_millis(200)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if let Some(fraction) = progress.fraction() {
+            eprint!("\rindexing {:5.1}%", fraction * 100.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// The progress thread must end when the workload finishes. A loop that
+    /// retries on a disconnected channel burns a core and never returns, which
+    /// hangs the process on any terminal that shows progress.
+    #[test]
+    fn the_progress_reporter_stops_when_the_work_returns() {
+        let (done, finished) = mpsc::channel::<()>();
+        let progress = Progress::default();
+        let (report, ended) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            report_progress(&finished, &progress);
+            let _ = report.send(());
+        });
+        drop(done);
+        match ended.recv_timeout(Duration::from_secs(5)) {
+            Ok(()) => worker.join().expect("the reporter thread"),
+            Err(_) => panic!("the progress reporter did not stop when its sender was dropped"),
+        }
     }
 }
