@@ -3,6 +3,7 @@
 
 pub mod adat;
 pub mod catalog;
+pub mod clip;
 pub mod dictionary;
 pub mod drawable;
 pub mod drawable_dictionary;
