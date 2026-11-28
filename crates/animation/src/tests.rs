@@ -84,9 +84,9 @@ fn translation_track() -> Track {
     }
 }
 
-/// A clip whose root rotates from 0 to 90 degrees about Z over 0.2 s and whose
-/// child translates one metre along X over the same span.
-fn clip() -> Clip {
+/// A source animation whose root rotates from 0 to 90 degrees about Z over
+/// 0.2 s and whose child translates one metre along X over the same span.
+fn source() -> SourceAnimation {
     let rotations = [
         Quat::IDENTITY,
         Quat::from_rotation_z(std::f32::consts::FRAC_PI_4),
@@ -106,12 +106,23 @@ fn clip() -> Clip {
         3,
         0.2,
     );
-    Clip::from_native(&native).unwrap()
+    SourceAnimation::from_native(&native).unwrap()
+}
+
+/// A sampler over the whole timeline of `source`, which is what a slice that
+/// starts at zero and covers the full duration selected.
+fn sampler<'a>(source: &'a SourceAnimation, skeleton: &Skeleton) -> Sampler<'a> {
+    Sampler::new(
+        source,
+        ClipSlice::new(0.0, source.duration, 1.0).unwrap(),
+        skeleton,
+    )
+    .unwrap()
 }
 
 #[test]
-fn a_native_animation_becomes_a_clip() {
-    let clip = clip();
+fn a_native_animation_becomes_a_source_animation() {
+    let clip = source();
     assert_eq!(clip.provenance.key, 0xAAAA_0001);
     assert_eq!(clip.provenance.name.as_deref(), Some("pack:/test.anim"));
     assert_eq!(clip.provenance.encodings, vec![4, 7]);
@@ -124,7 +135,7 @@ fn a_native_animation_becomes_a_clip() {
 
 #[test]
 fn binding_resolves_identifiers_and_reports_unresolved_targets() {
-    let clip = clip();
+    let clip = source();
     let binding = bind(&clip, &skeleton());
     assert_eq!(binding.namespace, TargetNamespace::SkeletonIdentifier);
     assert_eq!(binding.bones, vec![Some(0), Some(1)]);
@@ -144,7 +155,7 @@ fn binding_resolves_identifiers_and_reports_unresolved_targets() {
 fn an_ambiguous_target_is_not_assigned_to_a_bone() {
     let mut skeleton = skeleton();
     skeleton.bones[1].identifier = Some(ROOT);
-    let clip = clip();
+    let clip = source();
     let binding = bind(&clip, &skeleton);
     assert_eq!(binding.bones[0], None);
     assert_eq!(binding.bones[1], None);
@@ -153,7 +164,7 @@ fn an_ambiguous_target_is_not_assigned_to_a_bone() {
 
 #[test]
 fn two_tracks_on_one_channel_report_a_duplicate_bone() {
-    let mut clip = clip();
+    let mut clip = source();
     let mut duplicate = clip.tracks[0].clone();
     duplicate.target = ROOT;
     clip.tracks.push(duplicate);
@@ -166,8 +177,8 @@ fn two_tracks_on_one_channel_report_a_duplicate_bone() {
 fn an_absolute_local_rotation_becomes_the_bind_delta() {
     let mut skeleton = skeleton();
     skeleton.bones[0].local_rotation = Quat::from_rotation_z(0.3);
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(&skeleton, 0.0, SamplePolicy::default())
         .unwrap();
@@ -193,8 +204,8 @@ fn a_missing_translation_keeps_the_bind_translation() {
         3,
         0.2,
     );
-    let clip = Clip::from_native(&native).unwrap();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = SourceAnimation::from_native(&native).unwrap();
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(&skeleton, 0.1, SamplePolicy::default())
         .unwrap();
@@ -206,8 +217,8 @@ fn a_missing_translation_keeps_the_bind_translation() {
 #[test]
 fn sampling_is_repeatable_in_any_order() {
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let policy = SamplePolicy {
         rule: SampleRule::Smooth,
         outside: TimeOutside::Reject,
@@ -228,8 +239,8 @@ fn sampling_is_repeatable_in_any_order() {
 #[test]
 fn stored_rule_returns_stored_samples() {
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let policy = SamplePolicy {
         rule: SampleRule::Stored,
         outside: TimeOutside::Reject,
@@ -270,8 +281,8 @@ fn smooth_sampling_takes_the_shortest_quaternion_path() {
         2,
         0.1,
     );
-    let clip = Clip::from_native(&native).unwrap();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = SourceAnimation::from_native(&native).unwrap();
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(
             &skeleton,
@@ -289,8 +300,8 @@ fn smooth_sampling_takes_the_shortest_quaternion_path() {
 #[test]
 fn outside_policies_are_explicit() {
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let reject = SamplePolicy {
         rule: SampleRule::Stored,
         outside: TimeOutside::Reject,
@@ -329,8 +340,8 @@ fn outside_policies_are_explicit() {
 #[test]
 fn a_parent_rotation_moves_its_child_through_the_pose() {
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(&skeleton, 0.2, SamplePolicy::default())
         .unwrap();
@@ -354,7 +365,7 @@ fn non_rotation_quaternions_are_rejected() {
         0.2,
     );
     assert!(matches!(
-        Clip::from_native(&native),
+        SourceAnimation::from_native(&native),
         Err(ClipError::NotARotation { .. })
     ));
 }
@@ -376,13 +387,141 @@ fn an_uninterpreted_channel_is_reported_not_applied() {
         3,
         0.2,
     );
-    let clip = Clip::from_native(&native).unwrap();
+    let clip = SourceAnimation::from_native(&native).unwrap();
     let skeleton = skeleton();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(&skeleton, 0.1, SamplePolicy::default())
         .unwrap();
     assert!(sample.pose.is_reference());
     assert_eq!(sample.unsupported_channels, vec![0x103C_A38A]);
     assert!(sample.affected_bones.is_empty());
+}
+
+/// Nine stored samples 0.1 s apart, each a further 10 degrees about Z, so the
+/// stored sample index of any time is its tenth of a second.
+fn long_source() -> SourceAnimation {
+    let rotations: Vec<_> = (0..9)
+        .map(|index| Quat::from_rotation_z(index as f32 * std::f32::consts::PI / 18.0).to_array())
+        .collect();
+    let native = native_animation(
+        vec![rotation_track()],
+        vec![TrackValues::Quaternion(rotations)],
+        9,
+        0.8,
+    );
+    SourceAnimation::from_native(&native).unwrap()
+}
+
+#[test]
+fn a_slice_evaluates_its_own_interval_only() {
+    let skeleton = skeleton();
+    let clip = long_source();
+    let whole = sampler(&clip, &skeleton);
+    assert_eq!(whole.duration(), 0.8);
+    assert_eq!(whole.sample_range(), 0..=8);
+
+    let slice = ClipSlice::new(0.3, 0.6, 1.0).unwrap();
+    let part = Sampler::new(&clip, slice, &skeleton).unwrap();
+    assert!((part.duration() - 0.3).abs() < 1e-6);
+    assert_eq!(part.sample_range(), 3..=6);
+
+    let policy = SamplePolicy {
+        rule: SampleRule::Stored,
+        outside: TimeOutside::Reject,
+    };
+    let start = part.sample(&skeleton, 0.0, policy).unwrap();
+    assert_eq!(start.source_sample, 3);
+    assert!((start.source_time - 0.3).abs() < 1e-6);
+    assert_eq!(start.clip_time, 0.0);
+
+    let end = part.sample(&skeleton, 0.3, policy).unwrap();
+    assert_eq!(end.source_sample, 6);
+    assert!((end.source_time - 0.6).abs() < 1e-6);
+
+    // Clip time 0 is the slice start, not the source start: the two poses must
+    // differ, because the source has already rotated by 30 degrees there.
+    let source_start = whole.sample(&skeleton, 0.0, policy).unwrap();
+    let ga = start.pose.globals(&skeleton).unwrap();
+    let gb = source_start.pose.globals(&skeleton).unwrap();
+    let angle = ga[0]
+        .model_rotation
+        .angle_between(gb[0].model_rotation)
+        .to_degrees();
+    assert!((angle - 30.0).abs() < 1e-3, "{angle}");
+}
+
+#[test]
+fn a_slice_rate_maps_clip_time_onto_source_time() {
+    let skeleton = skeleton();
+    let clip = long_source();
+    // Source seconds per clip second: twice as fast, so the 0.4 s interval
+    // plays back in 0.2 s.
+    let slice = ClipSlice::new(0.2, 0.6, 2.0).unwrap();
+    let part = Sampler::new(&clip, slice, &skeleton).unwrap();
+    assert!((part.duration() - 0.2).abs() < 1e-6);
+    assert!((part.slice().source_time(0.0) - 0.2).abs() < 1e-6);
+    assert!((part.slice().source_time(0.1) - 0.4).abs() < 1e-6);
+    assert!((part.slice().source_time(0.2) - 0.6).abs() < 1e-6);
+    assert!((part.slice().clip_time(0.5) - 0.15).abs() < 1e-6);
+    assert!((part.slice().clip_sample_interval(&clip).unwrap() - 0.05).abs() < 1e-6);
+
+    let policy = SamplePolicy {
+        rule: SampleRule::Smooth,
+        outside: TimeOutside::Reject,
+    };
+    let middle = part.sample(&skeleton, 0.1, policy).unwrap();
+    assert_eq!(middle.source_sample, 4);
+    let g = middle.pose.globals(&skeleton).unwrap();
+    assert!(
+        g[0].model_rotation
+            .abs_diff_eq(Quat::from_rotation_z(std::f32::consts::PI / 4.5), 1e-5),
+        "{:?}",
+        g[0].model_rotation
+    );
+    assert!((part.clip_time_of(4) - 0.1).abs() < 1e-5);
+}
+
+#[test]
+fn a_slice_must_stay_inside_its_source() {
+    let clip = long_source();
+    assert!(matches!(
+        ClipSlice::new(0.0, 0.4, 0.0),
+        Err(ClipError::Slice { .. })
+    ));
+    assert!(matches!(
+        ClipSlice::new(0.4, 0.4, 1.0),
+        Err(ClipError::Slice { .. })
+    ));
+    assert!(matches!(
+        ClipSlice::new(f32::NAN, 0.4, 1.0),
+        Err(ClipError::Slice { .. })
+    ));
+    assert_eq!(
+        ClipSlice::new(0.0, 0.4, 1.0).unwrap().sample_range(&clip),
+        Ok(0..=4)
+    );
+
+    // The slack absorbs float division, so a boundary that lands exactly on a
+    // sample index is never dropped either side.
+    let nudged = ClipSlice::new(0.300_001, 0.599_999, 1.0).unwrap();
+    assert_eq!(nudged.sample_range(&clip), Ok(3..=6));
+
+    let skeleton = skeleton();
+    let slice = ClipSlice::new(0.3, 0.6, 1.0).unwrap();
+    let part = Sampler::new(&clip, slice, &skeleton).unwrap();
+    assert_eq!(
+        part.sample(
+            &skeleton,
+            0.35,
+            SamplePolicy {
+                rule: SampleRule::Stored,
+                outside: TimeOutside::Reject,
+            }
+        ),
+        Err(SampleError::PastEnd {
+            time: 0.35,
+            duration: part.duration(),
+        })
+    );
 }

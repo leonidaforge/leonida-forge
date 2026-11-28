@@ -1,7 +1,7 @@
 //! Sampling, the shared skinning path and the GPU probe on one clip.
 
 use glam::{Quat, Vec3};
-use lforge_animation::{Clip, SamplePolicy, Sampler};
+use lforge_animation::{ClipSlice, SamplePolicy, Sampler, SourceAnimation};
 use lforge_rage9::clip::{Animation, Block, Track, ValueType};
 use lforge_scene::{
     Bone, DeformationPolicy, InfluenceStatus, MAX_INFLUENCES, Pose, Skeleton, SkinningMatrices,
@@ -39,7 +39,7 @@ fn skeleton() -> Skeleton {
 }
 
 /// A 90 degree quarter turn of the root over 0.2 s, plus a one metre lift.
-fn clip() -> Clip {
+fn source() -> SourceAnimation {
     let rotations: Vec<[f32; 4]> = (0..=2)
         .map(|step| {
             Quat::from_rotation_z(std::f32::consts::FRAC_PI_2 * step as f32 / 2.0).to_array()
@@ -88,7 +88,12 @@ fn clip() -> Clip {
         timing_consistent: true,
         issues: Vec::new(),
     };
-    Clip::from_native(&native).unwrap()
+    SourceAnimation::from_native(&native).unwrap()
+}
+
+fn sampler<'a>(source: &'a SourceAnimation, skeleton: &Skeleton) -> Sampler<'a> {
+    let slice = ClipSlice::new(0.0, source.duration, 1.0).unwrap();
+    Sampler::new(source, slice, skeleton).unwrap()
 }
 
 fn primitive() -> (lforge_scene::Primitive, VertexInfluences) {
@@ -154,8 +159,8 @@ fn primitive() -> (lforge_scene::Primitive, VertexInfluences) {
 #[test]
 fn a_sampled_pose_deforms_geometry_through_the_shared_skinning_path() {
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let policy = SamplePolicy::default();
     let (primitive, influences) = primitive();
 
@@ -210,8 +215,8 @@ fn a_sampled_pose_deforms_geometry_through_the_shared_skinning_path() {
 fn the_gpu_probe_matches_the_cpu_for_a_sampled_pose() {
     use lforge_renderer::{Renderer, SkinProbeVertex};
     let skeleton = skeleton();
-    let clip = clip();
-    let sampler = Sampler::new(&clip, &skeleton);
+    let clip = source();
+    let sampler = sampler(&clip, &skeleton);
     let sample = sampler
         .sample(&skeleton, 0.1, SamplePolicy::default())
         .unwrap();

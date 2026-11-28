@@ -2,23 +2,35 @@
 //!
 //! The crate holds no viewport, device or GPUI dependency. `lforge-rage9`
 //! decodes a native resource into [`lforge_rage9::clip::Animation`] values;
-//! [`Clip::from_native`] copies the decoded channels into a representation that
-//! no longer references native bytes; [`Sampler`] binds the clip to a decoded
-//! [`Skeleton`] and evaluates a [`Pose`] at a requested time.
+//! [`SourceAnimation::from_native`] copies the decoded channels into a
+//! representation that no longer references native bytes.
+//!
+//! Three things a caller can mean by "an animation" are kept apart:
+//!
+//! - A [`SourceAnimation`] is one decoded native animation record: a complete,
+//!   shared timeline with its own duration and sample rate.
+//! - A [`ClipSlice`] is the interval of that timeline one native clip binding
+//!   selects, plus the rate that maps clip-local time onto it.
+//! - A [`Sampler`] is a slice bound to a skeleton and evaluates clip-local
+//!   time into a [`Pose`].
 //!
 //! What the sampled rows establish, and what this crate therefore implements:
 //!
-//! - A bone rotation channel stores the bone's absolute local rotation. The
-//!   first sample of a track equals the skeleton's stored local rotation on
-//!   every resolved bone to within a thousandth of a degree.
+//! - A binding stores `start`, `end` and `rate`. Its clip duration is
+//!   `(end - start) / rate`, and `source_time = start + clip_time * rate`. On
+//!   every sampled binding both ends sit exactly on a source sample index, and
+//!   one source animation is shared by many clips that select different
+//!   intervals from it.
+//! - A bone rotation channel stores the bone's absolute local rotation. At the
+//!   first sample of a track the value equals the skeleton's stored local
+//!   rotation on most bones; the tracks that differ are posed bones of the
+//!   clip, so the reading is not "every clip starts in the bind pose".
 //! - A bone translation channel stores the absolute local translation in the
 //!   parent's space.
 //! - A bone without a track keeps its stored local transform. No default table
 //!   was found in the animation record, so the reference pose is the only
 //!   behaviour the data supports.
-//! - Samples are uniform in time at `duration / (frame_count - 1)`. The rows
-//!   name 30, 15 and 10 Hz slices of one source, and each slice's
-//!   `(frame_count - 1) / duration` equals the rate the binding applies.
+//! - Samples are uniform in time at `duration / (frame_count - 1)`.
 //! - A target key equals the skeleton bone identifier, which equals
 //!   [`lforge_rage9::rpf::names::joaat`] of the stored bone name.
 //!
@@ -37,8 +49,12 @@ use lforge_scene::{Pose, PoseError, Skeleton};
 /// The largest deviation from unit length a stored quaternion may carry before
 /// it is treated as malformed rather than as rounding.
 const QUATERNION_TOLERANCE: f32 = 0.05;
+/// Frame-index slack when a slice boundary is matched to a stored sample. The
+/// sampled bindings align exactly; the slack only absorbs the stored `f32`
+/// division.
+const SLICE_INDEX_TOLERANCE: f32 = 1e-3;
 
-/// Why a decoded channel could not be turned into a clip.
+/// Why a decoded source animation or a slice of one is unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipError {
     /// The animation carries no usable duration or frame count.
@@ -51,6 +67,10 @@ pub enum ClipError {
         sample: usize,
         length_bits: u32,
     },
+    /// A binding does not describe a positive, finite clip interval.
+    Slice { detail: String },
+    /// A slice selects no stored sample of its source animation.
+    EmptySlice { detail: String },
 }
 
 impl std::fmt::Display for ClipError {
@@ -69,6 +89,10 @@ impl std::fmt::Display for ClipError {
                 "track {track} sample {sample} stores a quaternion of length {}",
                 f32::from_bits(*length_bits)
             ),
+            ClipError::Slice { detail } => write!(f, "the clip slice is unusable: {detail}"),
+            ClipError::EmptySlice { detail } => {
+                write!(f, "the clip slice selects no sample: {detail}")
+            }
         }
     }
 }
@@ -114,9 +138,9 @@ impl Samples {
     }
 }
 
-/// One decoded channel.
+/// One decoded channel of a source animation.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ClipTrack {
+pub struct SourceTrack {
     /// The stored target key.
     pub target: u32,
     /// The stored channel key.
@@ -125,28 +149,36 @@ pub struct ClipTrack {
     pub samples: Samples,
 }
 
-/// Where a clip came from. Diagnostics only; sampling does not use it.
+/// Where a source animation came from. Diagnostics only; sampling does not use
+/// it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Provenance {
-    /// The animation key the dictionary stores.
+    /// The animation key inside the dictionary that owns it. The key is not
+    /// globally unique: several dictionaries can store different animations
+    /// under one key and name.
     pub key: u32,
+    /// The animation record offset in the owning resource.
+    pub at: u32,
     /// The animation name, when the record carries one.
     pub name: Option<String>,
     /// The block encodings the animation used.
     pub encodings: Vec<u8>,
 }
 
-/// Decoded animation channels, independent of native bytes.
+/// One complete decoded source animation, independent of native bytes.
+///
+/// This is the whole shared timeline, not one clip's interval in it. Use
+/// [`ClipSlice`] and [`Sampler`] to evaluate a clip.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Clip {
+pub struct SourceAnimation {
     pub provenance: Provenance,
-    /// Duration in seconds.
+    /// Duration of the whole source timeline in seconds.
     pub duration: f32,
     /// The stored sample count.
     pub frame_count: u32,
     /// Seconds between two stored samples.
     pub sample_interval: f32,
-    pub tracks: Vec<ClipTrack>,
+    pub tracks: Vec<SourceTrack>,
     /// Tracks whose value type was not interpreted.
     pub undecoded_tracks: usize,
     /// Whether the native blocks stitched to the declared sample count.
@@ -155,7 +187,7 @@ pub struct Clip {
     pub issues: Vec<String>,
 }
 
-impl Clip {
+impl SourceAnimation {
     /// Copies a decoded native animation into the reusable representation.
     pub fn from_native(animation: &clip::Animation) -> Result<Self, ClipError> {
         let interval = animation
@@ -238,7 +270,7 @@ impl Clip {
                     Samples::Undecoded { value_type }
                 }
             };
-            tracks.push(ClipTrack {
+            tracks.push(SourceTrack {
                 target: track.target,
                 channel_key: track.channel_key,
                 channel,
@@ -255,6 +287,7 @@ impl Clip {
         Ok(Self {
             provenance: Provenance {
                 key: animation.key,
+                at: animation.at,
                 name: animation.name.clone(),
                 encodings,
             },
@@ -271,6 +304,107 @@ impl Clip {
     /// The samples every track holds, which is the stitched frame count.
     pub fn sample_count(&self) -> usize {
         self.tracks.first().map_or(0, |track| track.samples.len())
+    }
+
+    /// Seconds between two stored samples, as a positive value.
+    pub fn interval(&self) -> Option<f32> {
+        (self.sample_interval.is_finite() && self.sample_interval > 0.0)
+            .then_some(self.sample_interval)
+    }
+}
+
+/// The interval of one source animation a native clip binding selects.
+///
+/// The sampled bindings store an interval whose ends sit exactly on source
+/// sample indices, and `rate` is the source seconds per clip second:
+///
+/// ```text
+/// source_time = source_start + clip_time * rate
+/// clip_duration = (source_end - source_start) / rate
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipSlice {
+    /// Source-local time the clip starts at, seconds.
+    pub source_start: f32,
+    /// Source-local time the clip ends at, seconds.
+    pub source_end: f32,
+    /// Source seconds per clip second.
+    pub rate: f32,
+}
+
+impl ClipSlice {
+    /// Reads a native binding's interval.
+    pub fn from_binding(binding: &clip::Binding) -> Result<Self, ClipError> {
+        Self::new(binding.start_time, binding.end_time, binding.rate)
+    }
+
+    pub fn new(source_start: f32, source_end: f32, rate: f32) -> Result<Self, ClipError> {
+        if !source_start.is_finite() || !source_end.is_finite() || !rate.is_finite() {
+            return Err(ClipError::Slice {
+                detail: format!("start {source_start}, end {source_end}, rate {rate}"),
+            });
+        }
+        if rate <= 0.0 {
+            return Err(ClipError::Slice {
+                detail: format!("rate {rate} is not positive"),
+            });
+        }
+        if source_end <= source_start {
+            return Err(ClipError::Slice {
+                detail: format!("start {source_start} is not before end {source_end}"),
+            });
+        }
+        Ok(Self {
+            source_start,
+            source_end,
+            rate,
+        })
+    }
+
+    /// The clip-local duration in seconds.
+    pub fn duration(&self) -> f32 {
+        (self.source_end - self.source_start) / self.rate
+    }
+
+    /// Source time for a clip-local time.
+    pub fn source_time(&self, clip_time: f32) -> f32 {
+        self.source_start + clip_time * self.rate
+    }
+
+    /// Clip-local time for a source time.
+    pub fn clip_time(&self, source_time: f32) -> f32 {
+        (source_time - self.source_start) / self.rate
+    }
+
+    /// Seconds between two stored samples measured in clip-local time.
+    pub fn clip_sample_interval(&self, source: &SourceAnimation) -> Option<f32> {
+        source.interval().map(|interval| interval / self.rate)
+    }
+
+    /// The stored sample indices this slice covers, inclusive.
+    pub fn sample_range(
+        &self,
+        source: &SourceAnimation,
+    ) -> Result<std::ops::RangeInclusive<usize>, ClipError> {
+        let interval = source.interval().ok_or_else(|| ClipError::EmptySlice {
+            detail: "the source animation has no usable sample interval".to_string(),
+        })?;
+        let last_sample = source.sample_count().saturating_sub(1) as f32;
+        let first = (self.source_start / interval - SLICE_INDEX_TOLERANCE).ceil();
+        let last = (self.source_end / interval + SLICE_INDEX_TOLERANCE).floor();
+        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+            return Err(ClipError::EmptySlice {
+                detail: format!("indices {first}..{last}"),
+            });
+        }
+        let first = (first as usize).min(last_sample as usize);
+        let last = (last as usize).min(last_sample as usize);
+        if first > last {
+            return Err(ClipError::EmptySlice {
+                detail: format!("the slice covers no sample of {last_sample}"),
+            });
+        }
+        Ok(first..=last)
     }
 }
 
@@ -327,7 +461,7 @@ impl Binding {
 /// A target is never matched by name similarity: the stored identifier either
 /// equals a bone identifier or the track stays unresolved. A target two bones
 /// carry stays unresolved and is reported as ambiguous.
-pub fn bind(clip: &Clip, skeleton: &Skeleton) -> Binding {
+pub fn bind(source: &SourceAnimation, skeleton: &Skeleton) -> Binding {
     let mut targets: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
     let mut provenance = BindingProvenance {
         name_hash_matches: 0,
@@ -351,12 +485,12 @@ pub fn bind(clip: &Clip, skeleton: &Skeleton) -> Binding {
             None => provenance.missing_identifiers += 1,
         }
     }
-    let mut bones = Vec::with_capacity(clip.tracks.len());
+    let mut bones = Vec::with_capacity(source.tracks.len());
     let mut ambiguous = Vec::new();
     let mut unresolved = Vec::new();
     let mut duplicate_bones = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for track in &clip.tracks {
+    for track in &source.tracks {
         let skeletal = matches!(
             track.channel,
             Channel::BoneRotation | Channel::BoneTranslation
@@ -435,8 +569,10 @@ pub enum SampleError {
     BeforeStart { time: f32 },
     /// The time is past the last sample and the policy rejects it.
     PastEnd { time: f32, duration: f32 },
-    /// The clip holds no samples.
+    /// The source animation holds no sample.
     Empty,
+    /// The slice is unusable for this source animation.
+    Slice(ClipError),
     /// A stored sample is missing for a bound track.
     MissingSample { track: usize },
     /// The pose rejected a value.
@@ -448,12 +584,13 @@ impl std::fmt::Display for SampleError {
         match self {
             SampleError::NonFiniteTime => f.write_str("the sample time is not finite"),
             SampleError::BeforeStart { time } => {
-                write!(f, "time {time} is before the first sample")
+                write!(f, "time {time} is before the clip start")
             }
             SampleError::PastEnd { time, duration } => {
                 write!(f, "time {time} is past the clip duration {duration}")
             }
-            SampleError::Empty => f.write_str("the clip holds no samples"),
+            SampleError::Empty => f.write_str("the source animation holds no sample"),
+            SampleError::Slice(error) => write!(f, "{error}"),
             SampleError::MissingSample { track } => {
                 write!(f, "track {track} holds no sample at this time")
             }
@@ -464,11 +601,15 @@ impl std::fmt::Display for SampleError {
 
 impl std::error::Error for SampleError {}
 
-/// One evaluated pose and what produced it.
+/// One evaluated pose and the times it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Sample {
-    /// The time that was evaluated, after the outside policy.
-    pub time: f32,
+    /// The clip-local time that was evaluated, after the outside policy.
+    pub clip_time: f32,
+    /// The source-animation time the clip time maps to.
+    pub source_time: f32,
+    /// The stored source sample index nearest \`source_time\`.
+    pub source_sample: usize,
     /// The pose over the bound skeleton. Bones the clip does not drive keep
     /// their stored local transform.
     pub pose: Pose,
@@ -480,86 +621,129 @@ pub struct Sample {
     pub unsupported_channels: Vec<u32>,
 }
 
-/// A clip bound to a skeleton, ready to be sampled repeatedly.
+/// A source-animation slice bound to a skeleton, evaluating clip-local time.
 #[derive(Debug, Clone)]
 pub struct Sampler<'a> {
-    clip: &'a Clip,
+    source: &'a SourceAnimation,
+    slice: ClipSlice,
     binding: Binding,
+    range: std::ops::RangeInclusive<usize>,
 }
 
 impl<'a> Sampler<'a> {
-    pub fn new(clip: &'a Clip, skeleton: &Skeleton) -> Self {
-        let binding = bind(clip, skeleton);
-        Self { clip, binding }
+    /// Binds \`slice\` of \`source\` to \`skeleton\`.
+    ///
+    /// A native clip with several bindings yields one sampler per binding.
+    /// Selecting or blending between binding slices is not implemented.
+    pub fn new(
+        source: &'a SourceAnimation,
+        slice: ClipSlice,
+        skeleton: &Skeleton,
+    ) -> Result<Self, SampleError> {
+        if source.sample_count() == 0 {
+            return Err(SampleError::Empty);
+        }
+        let range = slice.sample_range(source).map_err(SampleError::Slice)?;
+        let binding = bind(source, skeleton);
+        Ok(Self {
+            source,
+            slice,
+            binding,
+            range,
+        })
     }
 
-    pub fn clip(&self) -> &'a Clip {
-        self.clip
+    pub fn source(&self) -> &'a SourceAnimation {
+        self.source
+    }
+
+    pub fn slice(&self) -> ClipSlice {
+        self.slice
+    }
+
+    /// The clip-local duration in seconds.
+    pub fn duration(&self) -> f32 {
+        self.slice.duration()
     }
 
     pub fn binding(&self) -> &Binding {
         &self.binding
     }
 
-    pub fn duration(&self) -> f32 {
-        self.clip.duration
+    /// The stored source sample indices this sampler may evaluate.
+    pub fn sample_range(&self) -> std::ops::RangeInclusive<usize> {
+        self.range.clone()
     }
 
-    /// Evaluates the clip at `time`.
+    /// The clip-local time of a stored source sample.
+    pub fn clip_time_of(&self, source_sample: usize) -> f32 {
+        let time = source_sample as f32 * self.source.sample_interval;
+        self.slice.clip_time(time)
+    }
+
+    /// Evaluates the clip at a clip-local time.
     ///
     /// Every call starts from the reference pose, so sampling at A, then B,
     /// then A again returns the same pose for each A. Nothing is accumulated.
     pub fn sample(
         &self,
         skeleton: &Skeleton,
-        time: f32,
+        clip_time: f32,
         policy: SamplePolicy,
     ) -> Result<Sample, SampleError> {
-        if !time.is_finite() {
+        if !clip_time.is_finite() {
             return Err(SampleError::NonFiniteTime);
         }
-        if self.clip.frame_count == 0 || self.clip.sample_count() == 0 {
+        let duration = self.duration();
+        if duration <= 0.0 {
             return Err(SampleError::Empty);
         }
-        let duration = self.clip.duration;
-        let time = match policy.outside {
+        let clip_time = match policy.outside {
             TimeOutside::Reject => {
-                if time < 0.0 {
-                    return Err(SampleError::BeforeStart { time });
+                if clip_time < 0.0 {
+                    return Err(SampleError::BeforeStart { time: clip_time });
                 }
-                if time > duration {
-                    return Err(SampleError::PastEnd { time, duration });
+                if clip_time > duration {
+                    return Err(SampleError::PastEnd {
+                        time: clip_time,
+                        duration,
+                    });
                 }
-                time
+                clip_time
             }
-            TimeOutside::Clamp => time.clamp(0.0, duration),
-            TimeOutside::Loop => {
-                if duration <= 0.0 {
-                    return Err(SampleError::Empty);
-                }
-                time.rem_euclid(duration)
-            }
+            TimeOutside::Clamp => clip_time.clamp(0.0, duration),
+            TimeOutside::Loop => clip_time.rem_euclid(duration),
         };
-        let interval = self.clip.sample_interval;
-        let position = if interval > 0.0 { time / interval } else { 0.0 };
-        let last = self.clip.sample_count().saturating_sub(1);
-        let (first, second, blend) = match policy.rule {
+        let source_time = self.slice.source_time(clip_time);
+        let interval = self.source.interval().ok_or_else(|| {
+            SampleError::Slice(ClipError::EmptySlice {
+                detail: "no sample interval".to_string(),
+            })
+        })?;
+        let position = source_time / interval;
+        let first_sample = *self.range.start();
+        let last_sample = *self.range.end();
+        let (first, second, blend, nearest) = match policy.rule {
             SampleRule::Stored => {
-                let index = position.round().clamp(0.0, last as f32) as usize;
-                (index, index, 0.0)
+                let index = (position.round() as isize)
+                    .clamp(first_sample as isize, last_sample as isize)
+                    as usize;
+                (index, index, 0.0, index)
             }
             SampleRule::Smooth => {
-                let floor = position.floor().clamp(0.0, last as f32);
-                let index = floor as usize;
-                let blend = (position - floor).clamp(0.0, 1.0);
-                (index, (index + 1).min(last), blend)
+                let floor = (position.floor() as isize)
+                    .clamp(first_sample as isize, last_sample as isize)
+                    as usize;
+                let blend = (position - floor as f32).clamp(0.0, 1.0);
+                let next = (floor + 1).min(last_sample);
+                (floor, next, blend, floor)
             }
         };
 
         let mut pose = Pose::reference(skeleton);
         let mut affected = Vec::new();
         let mut unsupported = Vec::new();
-        for (index, track) in self.clip.tracks.iter().enumerate() {
+        for (index, track) in self.source.tracks.iter().enumerate() {
             let Some(bone) = self.binding.bones[index] else {
                 if matches!(track.channel, Channel::Other(_)) {
                     unsupported.push(track.channel_key);
@@ -596,7 +780,9 @@ impl<'a> Sampler<'a> {
         }
         affected.sort_unstable();
         Ok(Sample {
-            time,
+            clip_time,
+            source_time,
+            source_sample: nearest,
             pose,
             affected_bones: affected,
             unresolved_targets: self.binding.unresolved.clone(),

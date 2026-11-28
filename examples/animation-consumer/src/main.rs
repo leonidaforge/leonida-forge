@@ -2,23 +2,30 @@
 //!
 //! The example reads bytes, not archives, and carries no game path. It decodes
 //! one clip dictionary, enumerates its clips, decodes the animation a chosen
-//! clip binds, binds the animation's tracks to a decoded skeleton, samples
-//! poses and optionally renders them through the shared CPU and GPU skinning
-//! path.
+//! binding of a clip selects, binds its tracks to a decoded skeleton, samples
+//! poses in clip-local time and optionally renders them through the shared CPU
+//! and GPU skinning path.
+//!
+//! A clip may bind several animations, or several intervals of one animation.
+//! This example never picks one of several silently: it lists them and asks for
+//! `--binding`. Blending between the slices of one clip is not implemented.
 //!
 //! ```text
 //! animation-consumer --animation <file> [--list-clips] [--clip <name|hash>]
-//!                    [--model <file>] [--member <index>] [--list-tracks]
-//!                    [--time <t[,t...]>] [--rule stored|smooth]
+//!                    [--binding <index>] [--model <file>] [--member <index>]
+//!                    [--list-tracks] [--time <t[,t...]>] [--rule stored|smooth]
 //!                    [--outside reject|clamp|loop] [--render <directory>]
-//!                    [--compare] [--include-inferred]
+//!                    [--compare] [--dump-samples <csv>] [--diagnose]
+//!                    [--include-inferred]
 //! ```
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use glam::Vec3;
-use lforge_animation::{Clip, SamplePolicy, SampleRule, Sampler, TimeOutside};
+use lforge_animation::{
+    ClipSlice, SamplePolicy, SampleRule, Sampler, SourceAnimation, TimeOutside,
+};
 use lforge_model::NoTextures;
 use lforge_rage9::clip::{self, Dictionary};
 use lforge_renderer::{Background, GpuScene, OrbitCamera, Overlay, Renderer, SkinProbeVertex};
@@ -32,6 +39,7 @@ struct Options {
     member: Option<usize>,
     system_length: Option<usize>,
     clip: Option<String>,
+    binding: Option<usize>,
     list_clips: bool,
     list_tracks: bool,
     times: Vec<f32>,
@@ -39,6 +47,8 @@ struct Options {
     outside: TimeOutside,
     render: Option<PathBuf>,
     compare: bool,
+    dump_samples: Option<PathBuf>,
+    diagnose: bool,
     include_inferred: bool,
     timings: bool,
 }
@@ -52,14 +62,17 @@ fn usage() -> String {
         "--member <index>        decode one drawable-dictionary member of the model",
         "--system-length <bytes> the model's system-segment length, when the boundary is ambiguous",
         "--clip <name|hash>      clip to sample; default: the first clip with an animation",
+        "--binding <index>       binding of that clip to sample; required when it has several",
         "--list-clips            list every clip and its bindings",
         "--list-tracks           list the track targets and their resolution",
-        "--time <t[,t...]>       times to sample, seconds; default: first, two interior, last",
+        "--time <t[,t...]>       clip-local times to sample, seconds; default: first, two interior, last",
         "--rule <stored|smooth>  stored sample evaluation (default) or interpolated",
         "--outside <reject|clamp|loop>",
         "                        how a time outside the clip is handled; default: reject",
         "--render <directory>    write authored, sampled, overlay and skeleton-only images",
         "--compare               compare the GPU skinning probe with the CPU reference",
+        "--dump-samples <csv>    write every stored sample the slice covers, for an independent check",
+        "--diagnose              report root transforms and per-vertex displacement",
         "--timings               report the time each stage takes",
         "--include-inferred      also deform inferred single-bone associations",
     ]
@@ -98,6 +111,14 @@ fn parse(
             options.system_length = Some(parsed);
         }
         "--clip" => options.clip = Some(args.next().ok_or("--clip needs a name or hash")?),
+        "--binding" => {
+            let value = args.next().ok_or("--binding needs an index")?;
+            options.binding = Some(
+                value
+                    .parse()
+                    .map_err(|_| format!("not a binding index: {value}"))?,
+            );
+        }
         "--list-clips" => options.list_clips = true,
         "--list-tracks" => options.list_tracks = true,
         "--time" => {
@@ -131,6 +152,12 @@ fn parse(
             ));
         }
         "--compare" => options.compare = true,
+        "--dump-samples" => {
+            options.dump_samples = Some(PathBuf::from(
+                args.next().ok_or("--dump-samples needs a file")?,
+            ));
+        }
+        "--diagnose" => options.diagnose = true,
         "--include-inferred" => options.include_inferred = true,
         "--timings" => options.timings = true,
         "-h" | "--help" => return Err(usage()),
@@ -165,6 +192,7 @@ fn run() -> Result<(), String> {
         member: None,
         system_length: None,
         clip: None,
+        binding: None,
         list_clips: false,
         list_tracks: false,
         times: Vec::new(),
@@ -172,6 +200,8 @@ fn run() -> Result<(), String> {
         outside: TimeOutside::Reject,
         render: None,
         compare: false,
+        dump_samples: None,
+        diagnose: false,
         include_inferred: false,
         timings: false,
     };
@@ -209,26 +239,89 @@ fn run() -> Result<(), String> {
             clip_entry.form.name()
         ));
     }
-    let animation_ref = clip_entry
+    let sampleable: Vec<usize> = clip_entry
         .bindings
         .iter()
-        .find(|binding| binding.animation.is_some())
-        .and_then(|binding| {
+        .enumerate()
+        .filter(|(_, binding)| binding.animation.is_some())
+        .map(|(slot, _)| slot)
+        .collect();
+    if sampleable.is_empty() {
+        return Err(format!(
+            "clip {index} ({}) binds no animation this decoder can decode",
+            clip_entry.name.as_deref().unwrap_or("unnamed")
+        ));
+    }
+    let binding_index = match options.binding {
+        Some(requested) => {
+            if !sampleable.contains(&requested) {
+                return Err(format!(
+                    "clip {index} has no sampleable binding {requested}; the sampleable bindings are {sampleable:?}"
+                ));
+            }
+            requested
+        }
+        None if sampleable.len() == 1 => sampleable[0],
+        // Two slices of one clip can select different animations, or different
+        // intervals of one animation. Picking either silently would report a
+        // pose that belongs to a binding the caller did not choose.
+        None => {
+            println!(
+                "clip {index} ({}) binds {} animations; pass --binding <index>",
+                clip_entry.name.as_deref().unwrap_or("unnamed"),
+                sampleable.len()
+            );
+            list_bindings(clip_entry);
+            return Err("select one binding with --binding".into());
+        }
+    };
+    let native_binding = &clip_entry.bindings[binding_index];
+    let animation_ref = native_binding
+        .animation
+        .and_then(|at| {
             dictionary
                 .animations
                 .iter()
-                .find(|animation| animation.at == binding.animation.unwrap())
+                .find(|animation| animation.at == at)
         })
-        .ok_or("the clip's binding names no animation the dictionary holds")?;
+        .ok_or("the chosen binding names no animation the dictionary holds")?;
     let started = std::time::Instant::now();
     let animation = clip::read_animation(system, animation_ref.at, animation_ref.key)
         .map_err(|err| format!("animation: {err}"))?;
     let animation_time = started.elapsed();
     report_animation(&animation);
     let started = std::time::Instant::now();
-    let clip = Clip::from_native(&animation).map_err(|err| format!("clip: {err}"))?;
+    let clip = SourceAnimation::from_native(&animation).map_err(|err| format!("clip: {err}"))?;
     let clip_time = started.elapsed();
     report_clip(&clip);
+    let slice = ClipSlice::from_binding(native_binding).map_err(|err| format!("slice: {err}"))?;
+    println!(
+        "clip {index} ({}) binding {binding_index}: {} of {} sampleable, clip duration {:?} s",
+        clip_entry.name.as_deref().unwrap_or("unnamed"),
+        sampleable.len(),
+        clip_entry.bindings.len(),
+        clip_entry.duration
+    );
+    println!(
+        "slice: source {:.6}..{:.6} s at rate {:.6} -> {:.6} s of clip time",
+        slice.source_start,
+        slice.source_end,
+        slice.rate,
+        slice.duration()
+    );
+    if let Some(path) = &options.dump_samples {
+        dump_samples(path, &clip, slice).map_err(|err| format!("{}: {err}", path.display()))?;
+        let range = slice
+            .sample_range(&clip)
+            .map_err(|err| format!("slice: {err}"))?;
+        println!(
+            "samples: wrote all {} source sample(s) to {}, of which {}..={} are in the slice",
+            clip.sample_count(),
+            path.display(),
+            range.start(),
+            range.end()
+        );
+    }
 
     let policy = DeformationPolicy {
         include_inferred: options.include_inferred,
@@ -295,7 +388,16 @@ fn run() -> Result<(), String> {
         return Ok(());
     };
 
-    let sampler = Sampler::new(&clip, &skeleton);
+    let sampler = Sampler::new(&clip, slice, &skeleton).map_err(|err| format!("sampler: {err}"))?;
+    let range = sampler.sample_range();
+    println!(
+        "slice samples: source samples {}..={} of {} ({} s apart), clip sample interval {:.6} s",
+        range.start(),
+        range.end(),
+        clip.sample_count(),
+        clip.sample_interval,
+        slice.clip_sample_interval(&clip).unwrap_or(f32::NAN)
+    );
     if options.timings {
         println!(
             "timings: dictionary {dictionary_time:?}, animation decode {animation_time:?}, clip copy {clip_time:?}"
@@ -352,7 +454,7 @@ fn run() -> Result<(), String> {
         let rounds = 100usize;
         let mut sink = 0.0f32;
         for round in 0..rounds {
-            let time = clip.duration * (round as f32 / rounds as f32);
+            let time = sampler.duration() * (round as f32 / rounds as f32);
             let sample = sampler.sample(&skeleton, time, sample_policy).unwrap();
             let globals = sample.pose.globals(&skeleton).unwrap();
             let matrices = SkinningMatrices::build(&skeleton, &sample.pose).unwrap();
@@ -377,7 +479,7 @@ fn run() -> Result<(), String> {
         );
     }
     let times = if options.times.is_empty() {
-        let duration = clip.duration;
+        let duration = sampler.duration();
         vec![0.0, duration / 3.0, duration * 2.0 / 3.0, duration]
     } else {
         options.times.clone()
@@ -407,7 +509,9 @@ fn run() -> Result<(), String> {
             .map_err(|(_, _, err)| format!("posed bounds: {err:?}"))?
             .unwrap_or(authored);
         println!(
-            "sample t={time:.4} s: {} bone(s) driven, {} unresolved target(s), {} unsupported channel(s)",
+            "sample t={time:.4} s clip, {:.4} s source, sample {}: {} bone(s) driven, {} unresolved target(s), {} unsupported channel(s)",
+            sample.source_time,
+            sample.source_sample,
             sample.affected_bones.len(),
             sample.unresolved_targets.len(),
             sample.unsupported_channels.len()
@@ -460,6 +564,9 @@ fn run() -> Result<(), String> {
         );
         if options.compare {
             compare(&scene, &sample.pose, &matrices, &positions, policy)?;
+        }
+        if options.diagnose {
+            diagnose(&scene, &skeleton, &sample.pose, &matrices, policy);
         }
         if let Some(directory) = &options.render {
             let camera = OrbitCamera::framing(authored.union(bounds).sanitized(), 900.0 / 700.0);
@@ -536,6 +643,189 @@ fn run() -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+/// Lists every binding of a clip, sampleable or not.
+fn list_bindings(entry: &clip::Clip) {
+    for (slot, binding) in entry.bindings.iter().enumerate() {
+        println!(
+            "  binding {slot}: animation key {:#010x} at {:?}, start {:.6} s, end {:.6} s, rate {:.6}, clip duration {:.6} s",
+            binding.animation_key,
+            binding.animation.map(|at| format!("{at:#x}")),
+            binding.start_time,
+            binding.end_time,
+            binding.rate,
+            binding.duration()
+        );
+    }
+}
+
+/// Writes every stored sample the slice covers, with the times the sampler maps
+/// them to. An independent decoder can be checked against this file.
+/// Writes every stored sample of the source animation, with the clip-local time
+/// the chosen slice maps it to. An independent decoder can be checked against
+/// this file, including the samples either side of a block boundary.
+fn dump_samples(path: &Path, source: &SourceAnimation, slice: ClipSlice) -> std::io::Result<()> {
+    use lforge_animation::Samples;
+    use std::io::Write;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let inside = slice
+        .sample_range(source)
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+    writeln!(
+        file,
+        "source_sample,source_time,in_slice,clip_time,track,target,channel_key,kind,x,y,z,w"
+    )?;
+    for index in 0..source.sample_count() {
+        let source_time = index as f32 * source.sample_interval;
+        let in_slice = inside.contains(&index);
+        let clip_time = if in_slice {
+            slice.clip_time(source_time).to_string()
+        } else {
+            String::from("-")
+        };
+        for (track, entry) in source.tracks.iter().enumerate() {
+            match &entry.samples {
+                Samples::Rotations(values) => {
+                    let value = values[index];
+                    writeln!(
+                        file,
+                        "{index},{source_time},{},{clip_time},{track},{:#010x},{:#010x},rotation,{},{},{},{}",
+                        u8::from(in_slice),
+                        entry.target,
+                        entry.channel_key,
+                        value.x,
+                        value.y,
+                        value.z,
+                        value.w
+                    )?;
+                }
+                Samples::Translations(values) => {
+                    let value = values[index];
+                    writeln!(
+                        file,
+                        "{index},{source_time},{},{clip_time},{track},{:#010x},{:#010x},translation,{},{},{},0",
+                        u8::from(in_slice),
+                        entry.target,
+                        entry.channel_key,
+                        value.x,
+                        value.y,
+                        value.z
+                    )?;
+                }
+                Samples::Scalars(values) => {
+                    writeln!(
+                        file,
+                        "{index},{source_time},{},{clip_time},{track},{:#010x},{:#010x},scalar,{},0,0,0",
+                        u8::from(in_slice),
+                        entry.target,
+                        entry.channel_key,
+                        values[index]
+                    )?;
+                }
+                Samples::Undecoded { value_type } => {
+                    writeln!(
+                        file,
+                        "{index},{source_time},{},-,{track},{:#010x},{:#010x},undecoded-0x{value_type:08x},0,0,0,0",
+                        u8::from(in_slice),
+                        entry.target,
+                        entry.channel_key
+                    )?;
+                }
+            }
+        }
+    }
+    file.flush()
+}
+
+/// Reports what the pose does to the root and to geometry, so a displacement
+/// can be traced to one transform rather than described as a number.
+fn diagnose(
+    scene: &Scene,
+    skeleton: &Skeleton,
+    pose: &Pose,
+    matrices: &SkinningMatrices,
+    policy: DeformationPolicy,
+) {
+    let reference = Pose::reference(skeleton);
+    let (Ok(before_all), Ok(after_all)) = (reference.globals(skeleton), pose.globals(skeleton))
+    else {
+        return;
+    };
+    let root = skeleton.roots.first().copied().unwrap_or(0);
+    let Some((before, after)) = before_all.get(root).zip(after_all.get(root)) else {
+        return;
+    };
+    let angle = before
+        .model_rotation
+        .angle_between(after.model_rotation)
+        .to_degrees();
+    let bind_local = skeleton
+        .bones
+        .get(root)
+        .map(|bone| bone.local_rotation)
+        .unwrap_or(glam::Quat::IDENTITY);
+    let delta = pose.rotation(root).unwrap_or(glam::Quat::IDENTITY);
+    println!(
+        "  diagnose: root bone {root} ({}) stored local rotation {:?} ({:.4} deg from identity), applied delta {:?} ({:.4} deg)",
+        skeleton
+            .bones
+            .get(root)
+            .and_then(|bone| bone.name.as_deref())
+            .unwrap_or("unnamed"),
+        bind_local.to_array(),
+        bind_local.angle_between(glam::Quat::IDENTITY).to_degrees(),
+        delta.to_array(),
+        delta.angle_between(glam::Quat::IDENTITY).to_degrees()
+    );
+    println!(
+        "  diagnose: root bone {root} ({}) reference model position {:?}, posed {:?}, moved {:.6} m, model rotation changed {angle:.4} deg",
+        skeleton
+            .bones
+            .get(root)
+            .and_then(|bone| bone.name.as_deref())
+            .unwrap_or("unnamed"),
+        before.model_position.to_array(),
+        after.model_position.to_array(),
+        (after.model_position - before.model_position).length()
+    );
+    let root_origin = before.model_position;
+    let sine = (angle.to_radians() / 2.0).sin();
+    for entry in &scene.influences {
+        let primitive = &scene.meshes[entry.mesh].primitives[entry.primitive];
+        let Ok(deformed) = deform_primitive_with(primitive, &entry.influences, matrices, policy)
+        else {
+            continue;
+        };
+        let count = primitive.vertices.len().max(1) as f32;
+        let mut authored_centroid = Vec3::ZERO;
+        let mut deformed_centroid = Vec3::ZERO;
+        let mut radius = 0.0f32;
+        let mut worst = 0.0f32;
+        for (index, vertex) in primitive.vertices.iter().enumerate() {
+            let from = Vec3::from(vertex.position);
+            let to = Vec3::from(deformed.positions[index]);
+            authored_centroid += from;
+            deformed_centroid += to;
+            radius = radius.max((from - root_origin).length());
+            worst = worst.max((to - from).length());
+        }
+        authored_centroid /= count;
+        deformed_centroid /= count;
+        println!(
+            "  diagnose: mesh {} primitive {}: centroid {:?} -> {:?}, centroid moved {:.6} m, worst vertex {:.6} m, furthest authored vertex {radius:.6} m from the root",
+            entry.mesh,
+            entry.primitive,
+            authored_centroid.to_array(),
+            deformed_centroid.to_array(),
+            (deformed_centroid - authored_centroid).length(),
+            worst
+        );
+        println!(
+            "    a {angle:.4} deg rotation about the root origin carries a point {radius:.6} m away by {:.6} m",
+            2.0 * radius * sine
+        );
+    }
 }
 
 fn report_dictionary(dictionary: &Dictionary) {
@@ -659,7 +949,7 @@ fn report_animation(animation: &clip::Animation) {
     }
 }
 
-fn report_clip(clip: &Clip) {
+fn report_clip(clip: &SourceAnimation) {
     let mut rotations = 0usize;
     let mut translations = 0usize;
     let mut others = 0usize;
