@@ -75,6 +75,54 @@ fn every_archive_operation_documents_the_shared_executable() {
 }
 
 #[test]
+fn command_and_option_descriptions_read_in_one_voice() {
+    // Every description starts lower case, clap's own help flag and help
+    // subcommand included, so the interface reads as one list of labels.
+    let root = stdout(&lforge(&["--help"]));
+    for line in [
+        "\n  info     print application",
+        "\n  archive  open, navigate",
+        "\n  debug    diagnostic tools",
+        "\n  help     print this message",
+        "-h, --help     print help",
+        "-V, --version  print version",
+    ] {
+        assert!(
+            root.contains(line),
+            "the top-level help lacks {line:?}: {root}"
+        );
+    }
+
+    let archive = stdout(&lforge(&["archive", "--help"]));
+    for line in [
+        "\n  ls       list entries",
+        "\n  inspect  inspect the decoded",
+        "--exe <PATH>        a local GTA VI executable",
+        "--no-cache          neither read nor write",
+    ] {
+        assert!(
+            archive.contains(line),
+            "the archive help lacks {line:?}: {archive}"
+        );
+    }
+
+    let debug = stdout(&lforge(&["debug", "archive", "--help"]));
+    for line in [
+        "\n  scan      scan the data area",
+        "\n  metadata  show the table of contents",
+    ] {
+        assert!(
+            debug.contains(line),
+            "the debug help lacks {line:?}: {debug}"
+        );
+    }
+
+    // A proper name keeps its case, and so does an acronym.
+    assert!(archive.contains("GTA VI archives"), "{archive}");
+    assert!(debug.contains("RPF9 archive"), "{debug}");
+}
+
+#[test]
 fn the_diagnostic_group_keeps_the_needed_tools() {
     let output = lforge(&["debug", "--help"]);
     assert!(output.status.success());
