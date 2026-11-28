@@ -169,9 +169,28 @@ lforge archive extract "common.rpf!packs/a.rpf" --exe game.exe --output out
 The archive's row index and a recovered entry's offset stay diagnostic fields.
 Where no verified name exists, the label is the stored key; where a name and a
 key are both absent, a recovered entry gets a stable `recovered-0xOFFSET.ext`
-label. `archive ls --recursive` and `archive extract --recursive` enter archives
-stored in the selection, applying the access strategy independently to each one:
-one nested archive that falls back to recovery never forces another one to.
+label. `archive ls --recursive`, `archive inspect --recursive` and `archive
+extract --recursive` enter archives stored in the selection, applying the access
+strategy independently to each one: one nested archive that falls back to
+recovery never forces another one to. All three take the same `--depth` (default
+8); a recursive inspection also takes `--limit`, default 100 entries, because it
+decodes rather than lists; `--limit 0` inspects every selected entry.
+
+A canonical path names exactly one entry. A label two entries share gets a
+deterministic `~N` occurrence marker, including when the labels differ only in
+case, because resolution compares case insensitively; a name that itself holds
+`!` or `~` is escaped by doubling it. The root file name is escaped the same way,
+so a path this build printed always splits back into the same components. An
+ambiguous component is refused with the candidates rather than resolved to the
+first match.
+
+A native entry whose own storage cannot be decoded is re-read from the stored
+range its table of contents declares, and only when those bytes inflate to
+exactly the declared logical length. The entry keeps its native identity and its
+provenance, and the report says where the bytes came from: `payload.source` is
+`native` or `recovered`, with `payload.native_failure` naming why the native read
+did not produce them. When no exact match exists, the native failure stands and
+nothing is substituted.
 
 `archive extract` writes a single entry, a folder subtree or a whole archive into
 `--output`, decoded where the storage is supported. Names from archive metadata
@@ -179,7 +198,17 @@ are untrusted: a component never becomes absolute, never contains `..`, never
 leaves the destination through a symbolic link, and a collision gets a
 deterministic `~N` suffix. A failed decode leaves no partial file. `--raw` writes
 the stored representation and is reported as such. An output inside the
-directory that holds the supplied executable is refused.
+directory that holds the supplied executable is refused. An archive entered by
+`--recursive` becomes the directory of its entries rather than a file beside
+them, because a file and a directory cannot share a canonical name; an archive
+that cannot be entered is written as its own bytes and reported as a note.
+
+The recovery index is cached under `%APPDATA%\Leonida Forge\cache\rpf`, keyed by
+the archive's path, size and modification time, and reused only while those
+match. `--no-cache` neither reads nor writes it. Native access never scans, so a
+cached index only ever shortens a recovery run; the cache holds stream, region
+and resource tables, never archive bytes, and is never written into the game
+installation.
 
 Exit codes are shared by every command:
 
@@ -195,6 +224,7 @@ Exit codes are shared by every command:
 Diagnostics that expose implementation detail are under `debug`, and they say so:
 
 ```sh
+lforge debug archive scan     data.rpf --no-cache --entries --regions --json
 lforge debug archive metadata data.rpf --entries --executable game.exe
 lforge debug archive resource data.rpf 0x2010 --drawable --json
 lforge debug archive inspect  data.rpf --row 42 --json --executable game.exe
@@ -205,12 +235,21 @@ lforge debug archive verify   data.rpf --executable game.exe --encoding 4
 lforge debug archive census   data.rpf --executable game.exe --recursive
 ```
 
+`debug archive scan` is the recovery-scan report: how many streams and resources
+were recovered, how much of the data area they account for, and, with `--entries`
+or `--regions`, exactly which entries and which unrecovered bytes. The public
+`archive info` and `archive ls` deliberately report the archive without those
+internals.
+
 `debug archive inspect` keeps the `--enter` selector chain and the per-row
 selection, because a diagnostic may need to address a row before any name or
-canonical path exists. `--metadata-output` writes a decoded `0DRP`/RBF0 document,
-`--texture N --output FILE` reconstructs one RDS5 element's stored bytes, and
-`--raw` inspects the stored representation. The public `archive inspect` reports
-the same formats for an entry named by a canonical path.
+canonical path exists. It reads archive entries, not arbitrary files: a file
+given without `--row` or `--zip` is refused, so the generic binary inspection the
+old CLI offered is gone. `--metadata-output` writes a decoded `0DRP`/RBF0
+document, `--texture N --output FILE` reconstructs one RDS5 element's stored
+bytes, and `--raw` inspects the stored representation. The public
+`archive inspect` reports the same formats for an entry named by a canonical
+path.
 
 The `validated` readability state is structural: it is decided from the table of
 contents and the chunk table without inflating a stream. `debug archive inspect
@@ -280,11 +319,12 @@ is a command of this CLI.
 
 The exporter reads archives through the same `lforge-core` access API the CLI
 uses, so native table-of-contents access, recovery fallback and canonical paths
-mean the same thing in both. `lforge-exporter extract` writes the observations
-(schema `leonida-forge.catalog-extraction/1`, report
-`leonida-forge.catalog-extraction-report/1`), `lforge-exporter export` builds and
-validates the package, and `lforge-exporter vehicle bodies|previews` discovers
-vehicle bodies and renders the preview images through `lforge-renderer`.
+mean the same thing in both. `lforge-exporter export` extracts the observations
+and writes the package in one pass, reporting the observation counts per category
+and entity type in the extraction report
+(`leonida-forge.catalog-extraction-report/1`), and
+`lforge-exporter vehicle bodies|previews` discovers vehicle bodies and renders
+the preview images through `lforge-renderer`.
 
 The package validator uses schema `leonida-forge.package-validation/1`. It covers
 ZIP paths, entry count, sizes, compression ratio, declared SHA-256 digests,
@@ -295,7 +335,7 @@ CLI: a recovery fallback that is fine for an interactive listing does not make a
 publication dataset complete, and the exporter refuses a package that claims
 completeness from a partial source.
 
-## Development workflow## Development workflow
+## Development workflow
 
 Development is feature-driven, not research-iteration-driven.
 
