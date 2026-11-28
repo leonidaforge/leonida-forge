@@ -814,9 +814,6 @@ fn compare(
     Ok(())
 }
 
-/// The pose a matrix set was built from is not carried here; the caller's
-/// scene bounds frame the comparison, so this only names the input.
-
 #[allow(clippy::too_many_arguments)]
 fn render(
     scene: &Scene,
