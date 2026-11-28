@@ -1022,6 +1022,46 @@ impl From<lforge_rage9::Status> for Completeness {
     }
 }
 
+/// Where the bytes one read produced came from.
+///
+/// A native entry whose stored bytes cannot be decoded through its own storage
+/// is re-decoded from the stored range its table of contents declares. The
+/// identity of the entry does not change: its name, its row and its position
+/// still come from the authenticated table, while [`PayloadSource::Recovered`]
+/// records that the bytes came from the data area instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadSource {
+    /// Decoded through the native table of contents.
+    Native,
+    /// Re-decoded from the archive data after the native read failed.
+    /// `native_failure` is why the native read did not produce the bytes.
+    Recovered { native_failure: String },
+}
+
+impl PayloadSource {
+    pub fn code(&self) -> &'static str {
+        match self {
+            PayloadSource::Native => "native",
+            PayloadSource::Recovered { .. } => "recovered",
+        }
+    }
+
+    /// Why the native read failed, when it did.
+    pub fn native_failure(&self) -> Option<&str> {
+        match self {
+            PayloadSource::Native => None,
+            PayloadSource::Recovered { native_failure } => Some(native_failure),
+        }
+    }
+}
+
+/// What one entry read produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenContent {
+    pub bytes: u64,
+    pub payload: PayloadSource,
+}
+
 /// One entry of an archive, whichever mode found it.
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
@@ -1411,16 +1451,19 @@ impl Archive {
     /// Writes the decoded bytes of `entry` to `writer`, within `max_bytes`.
     ///
     /// A native entry is decoded through its storage and, where the executable
-    /// supplied a key state, through the payload transform. A recovered entry
-    /// is re-decoded from the archive data and must reproduce the size the
-    /// index recorded. Neither path claims authenticity.
+    /// supplied a key state, through the payload transform. When that read
+    /// fails, the entry's own stored range is decoded through the recovery
+    /// path; the entry keeps its native identity, and the returned
+    /// [`PayloadSource`] says where the bytes came from. A recovered entry is
+    /// re-decoded from the archive data and must reproduce the size the index
+    /// recorded. No path claims authenticity.
     pub fn write_entry(
         &self,
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
         max_bytes: u64,
         cancel: &AtomicBool,
-    ) -> Result<u64, String> {
+    ) -> Result<WrittenContent, String> {
         match (&entry.native, &entry.recovered) {
             (Some(native), _) => {
                 let opened = self
@@ -1448,7 +1491,21 @@ impl Archive {
                             ));
                         }
                     },
-                    Err(err) => return Err(err.to_string()),
+                    // The table of contents says where this entry lies. Decode
+                    // that exact range through the recovery path; when it does
+                    // not produce the declared length, the native failure stands.
+                    Err(err) => {
+                        let failure = err.to_string();
+                        return match self.entry_recovery(native, writer, max_bytes, cancel)? {
+                            Some(bytes) => Ok(WrittenContent {
+                                bytes,
+                                payload: PayloadSource::Recovered {
+                                    native_failure: failure,
+                                },
+                            }),
+                            None => Err(failure),
+                        };
+                    }
                 };
                 if payload.len() > max_bytes {
                     return Err(format!(
@@ -1456,7 +1513,10 @@ impl Archive {
                         payload.len()
                     ));
                 }
-                copy_payload(&mut payload, writer, cancel)
+                copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent {
+                    bytes,
+                    payload: PayloadSource::Native,
+                })
             }
             (None, Some(recovered)) => {
                 let index = self
@@ -1478,10 +1538,52 @@ impl Archive {
                         "the recovered entry decoded to {written} bytes, not the {before} the index recorded"
                     ));
                 }
-                Ok(written)
+                Ok(WrittenContent {
+                    bytes: written,
+                    payload: PayloadSource::Recovered {
+                        native_failure: String::new(),
+                    },
+                })
             }
             (None, None) => Err("the entry has no readable contents".to_string()),
         }
+    }
+
+    /// Decodes a native entry from the stored range its table of contents
+    /// declares, when the native read path could not.
+    ///
+    /// The correspondence is exact, not approximate: the streams must start
+    /// where the declaration puts them and must inflate to exactly the logical
+    /// length it declares. An entry read through an alternate source is not
+    /// attempted, because that source's offsets do not address this archive.
+    /// `Ok(None)` means no stream matching the declaration was found.
+    fn entry_recovery(
+        &self,
+        native: &NativeEntry,
+        writer: &mut dyn Write,
+        max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<Option<u64>, String> {
+        if !matches!(native.read_source, Ok(None)) {
+            return Ok(None);
+        }
+        let Ok(Some(location)) = native.location else {
+            return Ok(None);
+        };
+        if location.logical_len > max_bytes {
+            return Ok(None);
+        }
+        rpf::read_streams_from(
+            self.source.clone(),
+            self.source.len(),
+            location.payload_offset,
+            location.stored_len,
+            location.logical_len,
+            max_bytes,
+            writer,
+            cancel,
+        )
+        .map_err(|err| err.to_string())
     }
 
     /// Writes the entry's bytes as stored, when the storage keeps them

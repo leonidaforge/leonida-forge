@@ -744,6 +744,82 @@ pub fn read_page<S: Read + Seek>(
     }
 }
 
+/// Inflates the streams that hold one entry, from the stored range a table of
+/// contents declares, without scanning the archive.
+///
+/// `offset` and `stored_len` are the entry's stored range and `logical_len`
+/// the size its table declares. The first stream starts at `offset` or, when
+/// the entry stores a prefix ahead of it, at `offset + 16`. Consecutive
+/// streams follow at 16-byte boundaries. The bytes count as the entry only if
+/// they inflate to exactly `logical_len` and stay inside the stored range;
+/// otherwise `Ok(None)` says that no stream matching the declaration starts
+/// there. Nothing outside the range is read, so this is cheap enough to run
+/// for one entry.
+#[allow(clippy::too_many_arguments)]
+pub fn read_streams_from<S: Read + Seek>(
+    mut source: S,
+    archive_len: u64,
+    offset: u64,
+    stored_len: u64,
+    logical_len: u64,
+    limit: u64,
+    out: &mut dyn Write,
+    cancel: &AtomicBool,
+) -> Result<Option<u64>, Error> {
+    if logical_len > limit {
+        return Err(Error::TooLarge {
+            len: logical_len,
+            limit,
+        });
+    }
+    let Some(end) = offset.checked_add(stored_len) else {
+        return Ok(None);
+    };
+    if logical_len == 0 || end > archive_len {
+        return Ok(None);
+    }
+    let mut window = scan::Window::new(&mut source, archive_len);
+    let mut scratch = vec![0; scan::SCRATCH_LEN];
+    let head = window.at(offset, 4)?.to_vec();
+    let mut pos = if scan::is_zlib_header(&head) {
+        offset
+    } else {
+        offset.saturating_add(16)
+    };
+    let mut produced = 0u64;
+    while produced < logical_len {
+        if pos >= end {
+            return Ok(None);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let found = scan::inflate(
+            &mut window,
+            pos,
+            logical_len - produced,
+            &mut scratch,
+            &mut |bytes| out.write_all(bytes).map_err(Error::Io),
+        )?;
+        let Some((stored, inflated)) = found else {
+            return Ok(None);
+        };
+        // A stream that consumes nothing would walk the same offset forever.
+        if stored == 0 || inflated == 0 {
+            return Ok(None);
+        }
+        produced += inflated;
+        let Some(next) = pos.checked_add(stored).and_then(align_up) else {
+            return Ok(None);
+        };
+        if produced < logical_len && next > end {
+            return Ok(None);
+        }
+        pos = next;
+    }
+    Ok(Some(produced))
+}
+
 /// Inflates one entry into `out` and checks it against the index. Returns the
 /// number of bytes written. A resource is written as its system pages
 /// followed by its graphics pages, the layout its pointers refer to; a raw
