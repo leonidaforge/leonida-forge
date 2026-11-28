@@ -288,7 +288,7 @@ refresh them.
 ```sh
 lforge debug archive census data.rpf --exe game.exe --recursive
 lforge debug archive census "GAME_DIRECTORY" --exe game.exe --recursive --output census.jsonl
-lforge debug archive census data.rpf --exe game.exe --recursive --entries --json
+lforge debug archive census data.rpf --exe game.exe --recursive --entries
 ```
 
 Each entry is classified from its metadata and at most 64 decoded bytes, plus a full parse of a document up to 4 MiB when the head looks like XML. The classification keeps three properties apart: the entry's numeric type, the payload's format, and what the application can do with the bytes. A type never decides a format, and an extension is applied only when the classification establishes it: the archive's own name, `rpf` for an RPF9 payload, `xml` for a validated document. Everything else is unresolved with a reason.
