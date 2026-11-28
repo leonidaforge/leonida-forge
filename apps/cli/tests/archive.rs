@@ -65,7 +65,7 @@ fn info_reports_header_and_recovery_summary() {
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
     let info = json(&lforge(
-        &["debug", "archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "scan", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["format"], "RPF9");
@@ -74,7 +74,7 @@ fn info_reports_header_and_recovery_summary() {
     assert_eq!(info["table_of_contents"], "encrypted, not read");
     assert_eq!(info["index_source"], "scan");
     assert_eq!(info["streams"], 3);
-    assert_eq!(info["entries"], 2);
+    assert_eq!(info["entry_count"], 2);
     assert_eq!(info["unrecovered_regions"], 1);
     assert!(info["header"].as_str().unwrap().starts_with("39 46 50 52"));
     let kinds = info["by_kind"].as_array().unwrap();
@@ -84,7 +84,7 @@ fn info_reports_header_and_recovery_summary() {
     assert!(!temp.path().join("Leonida Forge").exists());
 
     let text = lforge(
-        &["debug", "archive", "info", path, "--no-cache"],
+        &["debug", "archive", "scan", path, "--no-cache"],
         temp.path(),
     );
     let stdout = String::from_utf8(text.stdout).unwrap();
@@ -98,7 +98,16 @@ fn list_distinguishes_entries_and_unrecovered_regions() {
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
     let listing = json(&lforge(
-        &["debug", "archive", "list", path, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "scan",
+            "--entries",
+            "--regions",
+            path,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
     let entries = listing["entries"].as_array().unwrap();
@@ -116,13 +125,21 @@ fn list_distinguishes_entries_and_unrecovered_regions() {
             assert!(entry[key].is_u64(), "{key}");
         }
     }
-    let regions = listing["unrecovered_regions"].as_array().unwrap();
+    let regions = listing["regions"].as_array().unwrap();
     assert_eq!(regions.len(), 1);
     assert_eq!(regions[0]["size"], 32);
-    assert!(listing["note"].as_str().unwrap().contains("encrypted"));
+    assert_eq!(listing["table_of_contents"], "encrypted, not read");
 
     let text = lforge(
-        &["debug", "archive", "list", path, "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "scan",
+            "--entries",
+            "--regions",
+            path,
+            "--no-cache",
+        ],
         temp.path(),
     );
     let stdout = String::from_utf8(text.stdout).unwrap();
@@ -137,14 +154,21 @@ fn an_archive_without_streams_is_not_reported_as_empty() {
     write_rpf(&path, &[vec![0x99; 100]]);
     let path = path.to_str().unwrap();
     let listing = json(&lforge(
-        &["debug", "archive", "list", path, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "scan",
+            "--entries",
+            "--regions",
+            path,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
     assert!(listing["entries"].as_array().unwrap().is_empty());
-    let note = listing["note"].as_str().unwrap();
-    assert!(note.contains("does not mean the archive is empty"));
     let text = lforge(
-        &["debug", "archive", "info", path, "--no-cache"],
+        &["debug", "archive", "scan", path, "--no-cache"],
         temp.path(),
     );
     assert!(
@@ -160,18 +184,18 @@ fn a_second_run_uses_the_cache_in_app_data() {
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
     let first = json(&lforge(
-        &["debug", "archive", "info", path, "--json"],
+        &["debug", "archive", "scan", path, "--json"],
         temp.path(),
     ));
     assert_eq!(first["index_source"], "scan");
     let cache = temp.path().join("Leonida Forge").join("cache").join("rpf");
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
     let second = json(&lforge(
-        &["debug", "archive", "info", path, "--json"],
+        &["debug", "archive", "scan", path, "--json"],
         temp.path(),
     ));
     assert_eq!(second["index_source"], "cache");
-    assert_eq!(second["entries"], first["entries"]);
+    assert_eq!(second["entry_count"], first["entry_count"]);
 }
 
 #[test]
@@ -195,7 +219,9 @@ fn rejects_files_that_are_not_rpf9_archives() {
             &[
                 "debug",
                 "archive",
-                "list",
+                "scan",
+                "--entries",
+                "--regions",
                 path.to_str().unwrap(),
                 "--no-cache",
             ],
@@ -237,7 +263,7 @@ fn reports_reconstructed_resources() {
     let path = path.to_str().unwrap();
 
     let info = json(&lforge(
-        &["debug", "archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "scan", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["resources"]["count"], 1);
@@ -245,7 +271,16 @@ fn reports_reconstructed_resources() {
     assert_eq!(info["resources"]["graphics_size"], 0x2_0000);
 
     let listing = json(&lforge(
-        &["debug", "archive", "list", path, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "scan",
+            "--entries",
+            "--regions",
+            path,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
     let entries = listing["entries"].as_array().unwrap();
@@ -714,10 +749,19 @@ fn a_psin_stream_is_named_psin_not_pso() {
     let path = path.to_str().unwrap();
 
     let listing = json(&lforge(
-        &["debug", "archive", "list", path, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "scan",
+            "--entries",
+            "--regions",
+            path,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
-    assert_eq!(listing["schema"], "leonida-forge.archive-list/1");
+    assert_eq!(listing["schema"], "leonida-forge.archive-scan/1");
     let entries = listing["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["kind"], "psin");
@@ -727,10 +771,10 @@ fn a_psin_stream_is_named_psin_not_pso() {
     assert!(!text.contains("\"pso\""), "{text}");
 
     let info = json(&lforge(
-        &["debug", "archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "scan", path, "--json", "--no-cache"],
         temp.path(),
     ));
-    assert_eq!(info["schema"], "leonida-forge.archive-info/1");
+    assert_eq!(info["schema"], "leonida-forge.archive-scan/1");
     assert_eq!(info["by_kind"][0]["kind"], "psin");
 }
 
@@ -773,7 +817,7 @@ fn a_raw_continuation_resource_after_another_one_does_not_panic() {
     let path = path.to_str().unwrap();
 
     let info = json(&lforge(
-        &["debug", "archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "scan", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["resources"]["count"], 2);

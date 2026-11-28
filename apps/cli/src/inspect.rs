@@ -160,7 +160,15 @@ fn archive_report(
 
     match (selection.zip, row) {
         (None, None) => {
-            // No final selection: inspect the last archive file itself.
+            // No final selection: inspect the entered archive file itself.
+            // The root file is only read as an archive, so this command is not
+            // a general file inspector.
+            if enters.is_empty() {
+                return Err(
+                    "no entry selected; give --row for an RPF9 row or --zip for a ZIP entry"
+                        .to_string(),
+                );
+            }
             let mut source_file = Source::open(&resolved.path)
                 .map_err(|err| format!("cannot open the nested archive: {err}"))?;
             let len = source_file.len();

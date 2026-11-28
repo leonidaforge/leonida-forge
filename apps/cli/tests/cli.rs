@@ -86,11 +86,19 @@ fn the_diagnostic_group_keeps_the_needed_tools() {
     assert!(output.status.success());
     let help = stdout(&output);
     for command in [
-        "metadata", "resource", "probe", "registry", "verify", "census",
+        "scan", "metadata", "resource", "probe", "registry", "verify", "census", "inspect",
     ] {
         assert!(
             help.contains(&format!("\n  {command} ")),
             "the diagnostic group does not list {command}: {help}"
+        );
+    }
+    // The recovery scan summary and the recovered-entry listing are one
+    // command now, and the public commands cover what the separate ones did.
+    for command in ["info", "list"] {
+        assert!(
+            !help.contains(&format!("\n  {command} ")),
+            "the diagnostic group still lists {command}: {help}"
         );
     }
 }
@@ -112,6 +120,8 @@ fn the_removed_commands_are_not_available() {
         &["archive", "verify", "x"],
         &["archive", "census", "x"],
         &["archive", "resource", "x", "1"],
+        &["debug", "archive", "info", "x"],
+        &["debug", "archive", "list", "x"],
     ] {
         let output = lforge(args);
         assert_eq!(

@@ -30,34 +30,27 @@ const RECOVERY_NOTE: &str = "The table of contents is encrypted and is not read.
 
 const NOTHING_RECOVERED: &str = "No zlib streams were found, so no entries can be listed. This does not mean the archive is empty.";
 
-/// The schema of an `archive info` document. Version 1 is the first version
-/// with an explicit identifier; its `kind` values use the corrected names,
-/// including `psin` where earlier builds said `pso`.
-const INFO_SCHEMA: &str = "leonida-forge.archive-info/1";
-/// The schema of an `archive list` document, with the same kind naming.
-const LIST_SCHEMA: &str = "leonida-forge.archive-list/1";
+/// The schema of an `archive scan` document. It reports what a recovery scan
+/// of the data area found, which the public commands deliberately summarise.
+const SCAN_SCHEMA: &str = "leonida-forge.archive-scan/1";
 
 /// Resource streams are only listed after they inflated completely.
 const TRANSPORT_NOTE: &str = "every stream inflated completely with a valid checksum";
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Print the recovery scan summary of one archive
-    Info {
+    /// Scan the data area and report what was recovered from it
+    Scan {
         file: PathBuf,
         /// Neither read nor write the index cache
         #[arg(long)]
         no_cache: bool,
-        /// Print as JSON
+        /// List every recovered entry, not only the counts
         #[arg(long)]
-        json: bool,
-    },
-    /// List recovered entries and unrecovered regions
-    List {
-        file: PathBuf,
-        /// Neither read nor write the index cache
+        entries: bool,
+        /// List the bytes that no stream or resource page accounts for
         #[arg(long)]
-        no_cache: bool,
+        regions: bool,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -130,17 +123,17 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Inspect the decoded contents of one native row or ZIP entry in a
-    /// recognised format, without extracting it to a file
+    /// Inspect the decoded contents of one native row or ZIP entry, and report
+    /// parser internals the public report summarises
     Inspect {
         file: PathBuf,
         /// Descend into an archive stored in the previous one: `row:N` for a
         /// native RPF9 row, `zip:N` for a ZIP entry. Repeatable
         #[arg(long = "enter", value_name = "SELECTOR")]
         enters: Vec<crate::nested::Selector>,
-        /// The row index of the entry in the last archive. Without `--enter`
-        /// and `--zip`, row 0 is read; with `--enter`, a missing selection
-        /// inspects the entered archive itself
+        /// The row index of the entry in the last archive. A file given
+        /// without `--row` or `--zip` is rejected: this command reads archive
+        /// entries, not arbitrary files
         #[arg(long, conflicts_with = "zip")]
         row: Option<u32>,
         /// The ZIP entry index in the last archive
@@ -301,16 +294,13 @@ pub enum Command {
 
 pub fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Info {
+        Command::Scan {
             file,
             no_cache,
+            entries,
+            regions,
             json,
-        } => info(&file, no_cache, json),
-        Command::List {
-            file,
-            no_cache,
-            json,
-        } => list(&file, no_cache, json),
+        } => scan(&file, no_cache, entries, regions, json),
         Command::Resource {
             file,
             id,
@@ -559,7 +549,20 @@ fn resource_summary(index: &Index) -> ResourceSummary {
     summary
 }
 
-fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
+/// Reports what a recovery scan of the data area found: how many streams and
+/// resources were recovered, how much of the data area they account for, and
+/// optionally every recovered entry and every unrecovered region.
+///
+/// The public commands report the same archive without the scan internals: an
+/// entry's kind, status and stream count, and the bytes no stream accounts
+/// for, are recovery diagnostics rather than archive navigation.
+fn scan(
+    path: &Path,
+    no_cache: bool,
+    entries: bool,
+    regions: bool,
+    json: bool,
+) -> Result<(), String> {
     let (index, origin) = index(path, no_cache)?;
     let header = &index.header;
     let percent = |part: u64| {
@@ -577,8 +580,8 @@ fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
     };
 
     if json {
-        let info = json!({
-            "schema": INFO_SCHEMA,
+        let mut value = json!({
+            "schema": SCAN_SCHEMA,
             "path": std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy(),
             "format": "RPF9",
             "size": index.archive_len,
@@ -588,7 +591,7 @@ fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
             "table_of_contents": "encrypted, not read",
             "index_source": origin,
             "streams": index.streams.len(),
-            "entries": index.entries.len(),
+            "entry_count": index.entries.len(),
             "recovered_bytes": index.recovered_len(),
             "unrecovered_regions": index.regions.len(),
             "unrecovered_bytes": index.unrecovered_len(),
@@ -609,9 +612,15 @@ fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
                 "size": bytes,
             })).collect::<Vec<Value>>(),
         });
+        if entries {
+            value["entries"] = json!(entry_list_json(&index));
+        }
+        if regions {
+            value["regions"] = json!(region_list_json(&index));
+        }
         println!(
             "{}",
-            serde_json::to_string_pretty(&info).expect("JSON value")
+            serde_json::to_string_pretty(&value).expect("JSON value")
         );
         return Ok(());
     }
@@ -672,22 +681,23 @@ fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
             println!("{kind:<10} {status:<11} {count:>8} {bytes:>14}");
         }
     }
+    if entries {
+        let out = io::stdout().lock();
+        let mut out = BufWriter::new(out);
+        write_entry_list(&index, &mut out)
+            .and_then(|()| out.flush())
+            .or_else(ignore_broken_pipe)
+            .map_err(|err| format!("cannot write output: {err}"))?;
+    }
+    if regions {
+        let out = io::stdout().lock();
+        let mut out = BufWriter::new(out);
+        write_region_list(&index, &mut out)
+            .and_then(|()| out.flush())
+            .or_else(ignore_broken_pipe)
+            .map_err(|err| format!("cannot write output: {err}"))?;
+    }
     Ok(())
-}
-
-fn list(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
-    let (index, _) = index(path, no_cache)?;
-    let out = io::stdout().lock();
-    let mut out = BufWriter::new(out);
-    let result = if json {
-        list_json(&index, &mut out)
-    } else {
-        list_text(&index, &mut out)
-    };
-    result
-        .and_then(|()| out.flush())
-        .or_else(ignore_broken_pipe)
-        .map_err(|err| format!("cannot write output: {err}"))
 }
 
 /// Bytes reconstructed for a drawable walk or a dictionary read.
@@ -983,8 +993,10 @@ fn resource_json(index: &Index, resource: &Resource) -> Value {
     })
 }
 
-fn list_json(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    let entries: Vec<Value> = index
+/// Every recovered entry, with the resource record of the ones that hold a
+/// resource.
+fn entry_list_json(index: &Index) -> Vec<Value> {
+    index
         .entries
         .iter()
         .map(|entry| {
@@ -1004,8 +1016,13 @@ fn list_json(index: &Index, out: &mut impl Write) -> io::Result<()> {
             }
             value
         })
-        .collect();
-    let regions: Vec<Value> = index
+        .collect()
+}
+
+/// The bytes inside the data area that no stream or raw resource page accounts
+/// for.
+fn region_list_json(index: &Index) -> Vec<Value> {
+    index
         .regions
         .iter()
         .map(|region| {
@@ -1015,28 +1032,10 @@ fn list_json(index: &Index, out: &mut impl Write) -> io::Result<()> {
                 "size": region.len,
             })
         })
-        .collect();
-    let listing = json!({
-        "schema": LIST_SCHEMA,
-        "note": if index.entries.is_empty() {
-            format!("{RECOVERY_NOTE} {NOTHING_RECOVERED}")
-        } else {
-            RECOVERY_NOTE.to_string()
-        },
-        "table_of_contents": "encrypted, not read",
-        "names": "none recovered; ids are archive offsets",
-        "entries": entries,
-        "unrecovered_regions": regions,
-    });
-    serde_json::to_writer_pretty(&mut *out, &listing)?;
-    writeln!(out)
+        .collect()
 }
 
-fn list_text(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "{RECOVERY_NOTE}")?;
-    if index.entries.is_empty() {
-        writeln!(out, "{NOTHING_RECOVERED}")?;
-    }
+fn write_entry_list(index: &Index, out: &mut impl Write) -> io::Result<()> {
     writeln!(out)?;
     writeln!(
         out,
@@ -1055,17 +1054,14 @@ fn list_text(index: &Index, out: &mut impl Write) -> io::Result<()> {
             entry.stream_count()
         )?;
     }
+    Ok(())
+}
+
+fn write_region_list(index: &Index, out: &mut impl Write) -> io::Result<()> {
+    writeln!(out)?;
+    writeln!(out, "{:<12} {:>12}", "id", "unrecovered")?;
     for region in &index.regions {
-        writeln!(
-            out,
-            "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-            id(region.offset),
-            "-",
-            "unrecovered",
-            region.len,
-            "-",
-            "-"
-        )?;
+        writeln!(out, "{:<12} {:>12}", id(region.offset), region.len)?;
     }
     Ok(())
 }
