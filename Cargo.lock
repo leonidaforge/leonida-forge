@@ -120,6 +120,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "animation-consumer"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "image",
+ "lforge-animation",
+ "lforge-model",
+ "lforge-rage9",
+ "lforge-renderer",
+ "lforge-scene",
+]
+
+[[package]]
 name = "anstream"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,15 @@
+[package]
+name = "animation-consumer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+glam.workspace = true
+image.workspace = true
+lforge-animation.workspace = true
+lforge-model.workspace = true
+lforge-rage9.workspace = true
+lforge-renderer.workspace = true
+lforge-scene.workspace = true

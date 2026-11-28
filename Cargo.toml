@@ -12,6 +12,7 @@ members = [
     "crates/scene",
     "crates/text",
     "crates/texture",
+    "examples/animation-consumer",
     "examples/skinning-consumer",
 ]
 
