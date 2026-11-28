@@ -168,6 +168,16 @@ from the root by 3.6 m. No offset is applied anywhere, and the prediction is
 below the measured value by 0.009 m, which the per-bone matrices of the other
 65 driven bones account for.
 
+The same skeleton sampled with a second animation separates the two candidate
+readings of a channel. Animation `0x0D936757` stores the proxy's own half turn as
+its root rotation, and sampling it moves 0 of 25 vertices. A relative (additive)
+reading would add that half turn to the reference pose and move the quad; the
+absolute-local reading adds nothing, which is what the geometry does. The walk
+clip stores a near-identity root rotation, and the delta then turns the body by
+179.9983 degrees, which the same skinning path reports as the 35.35 m move. The
+two animations therefore agree with the absolute-local reading and exclude the
+relative one.
+
 ## `.zpm` motion clips
 
 A `.zpm` dictionary stores `.motion` clips whose record keeps a key where a

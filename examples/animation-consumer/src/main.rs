@@ -404,12 +404,15 @@ fn run() -> Result<(), String> {
         );
     }
     let binding = sampler.binding();
+    let unresolved_keys: std::collections::BTreeSet<u32> =
+        binding.unresolved.iter().copied().collect();
     println!(
-        "binding: namespace {:?}, {} of {} track(s) resolved, {} unresolved, {} ambiguous, {} duplicate",
+        "binding: namespace {:?}, {} of {} track(s) resolved, {} unresolved track(s) over {} distinct key(s), {} ambiguous, {} duplicate",
         binding.namespace,
         binding.resolved(),
         clip.tracks.len(),
         binding.unresolved.len(),
+        unresolved_keys.len(),
         binding.ambiguous.len(),
         binding.duplicate_bones.len()
     );
@@ -419,8 +422,13 @@ fn run() -> Result<(), String> {
         binding.provenance.name_hash_mismatches,
         binding.provenance.missing_identifiers
     );
-    for target in &binding.unresolved {
-        println!("  unresolved target {target:#010x}");
+    for target in &unresolved_keys {
+        let tracks = binding
+            .unresolved
+            .iter()
+            .filter(|entry| *entry == target)
+            .count();
+        println!("  unresolved target {target:#010x} on {tracks} track(s)");
     }
     for target in &binding.ambiguous {
         println!("  ambiguous target {target:#010x}");
