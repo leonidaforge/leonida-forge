@@ -28,9 +28,13 @@ fn archive(dir: &std::path::Path) -> std::path::PathBuf {
     path
 }
 
-/// A minimal executable, so the native table of contents is read.
+/// A minimal executable, so the native table of contents is read. It sits in a
+/// directory of its own, because extraction refuses to write inside the
+/// installation and the rest of the fixture writes beside it.
 fn executable(dir: &std::path::Path) -> std::path::PathBuf {
-    write_archive(dir, "game.exe", &minimal_pe())
+    let installation = dir.join("installation");
+    fs::create_dir_all(&installation).unwrap();
+    write_archive(&installation, "game.exe", &minimal_pe())
 }
 
 fn json(output: &std::process::Output) -> Value {
