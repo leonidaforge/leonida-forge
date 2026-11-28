@@ -24,7 +24,7 @@ commands with an `--output` argument write a file, and only to the path given.
 ./lforge archive info game.rpf
 ./lforge archive ls game.rpf
 ./lforge archive --exe game.exe ls game.rpf --json
-./lforge debug archive metadata game.rpf --executable game.exe --entries --json
+./lforge debug archive metadata game.rpf --exe game.exe --entries --json
 ```
 
 The CLI validates publication packages for the website importer:
@@ -43,7 +43,7 @@ without encryption. Leonida Forge then reads native entries with stored bytes,
 raw DEFLATE, chunked payloads and companion-file payloads.
 
 Encrypted table-of-contents metadata needs a compatible local executable,
-passed with `--executable`. The executable and the archive are read only; the
+passed with `--exe`. The executable and the archive are read only; the
 executable is not copied, and no key state is stored. The metadata signature is
 checked before native entries are listed or exported.
 

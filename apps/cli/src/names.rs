@@ -46,7 +46,7 @@ pub enum Command {
         /// Directory searched recursively for .rpf files
         directory: PathBuf,
         /// Executable that authenticates processed metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: PathBuf,
         #[arg(long, default_value_t = 64)]
         max_archives: usize,
@@ -62,7 +62,7 @@ pub enum Command {
     /// local JSONL evidence
     Harvest {
         directory: PathBuf,
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: PathBuf,
         #[arg(
             long,

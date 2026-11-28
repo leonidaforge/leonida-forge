@@ -225,14 +225,14 @@ Diagnostics that expose implementation detail are under `debug`, and they say so
 
 ```sh
 lforge debug archive scan     data.rpf --no-cache --entries --regions --json
-lforge debug archive metadata data.rpf --entries --executable game.exe
+lforge debug archive metadata data.rpf --entries --exe game.exe
 lforge debug archive resource data.rpf 0x2010 --drawable --json
-lforge debug archive inspect  data.rpf --row 42 --json --executable game.exe
-lforge debug archive inspect  outer.rpf --executable game.exe --enter row:12 --row 4 --json
-lforge debug archive probe    data.rpf --executable game.exe --json
+lforge debug archive inspect  data.rpf --row 42 --json --exe game.exe
+lforge debug archive inspect  outer.rpf --exe game.exe --enter row:12 --row 4 --json
+lforge debug archive probe    data.rpf --exe game.exe --json
 lforge debug archive registry --json
-lforge debug archive verify   data.rpf --executable game.exe --encoding 4
-lforge debug archive census   data.rpf --executable game.exe --recursive
+lforge debug archive verify   data.rpf --exe game.exe --encoding 4
+lforge debug archive census   data.rpf --exe game.exe --recursive
 ```
 
 `debug archive scan` is the recovery-scan report: how many streams and resources
@@ -270,8 +270,8 @@ paths are verified by hashing them with the type's class.
 The name-hash research tools live under `debug names`:
 
 ```sh
-lforge debug names index   "GAME_DIRECTORY" --executable game.exe --json
-lforge debug names harvest "GAME_DIRECTORY" --executable game.exe --sources payloads,executable --output results.jsonl --json
+lforge debug names index   "GAME_DIRECTORY" --exe game.exe --json
+lforge debug names harvest "GAME_DIRECTORY" --exe game.exe --sources payloads,executable --output results.jsonl --json
 lforge debug names export  results.jsonl --format lut --output resolved.lut --json
 lforge debug names audit   --research path/to/research/names --json
 ```
@@ -286,9 +286,9 @@ refresh them.
 `debug archive census` counts what every reachable entry is, instead of listing it:
 
 ```sh
-lforge debug archive census data.rpf --executable game.exe --recursive
-lforge debug archive census "GAME_DIRECTORY" --executable game.exe --recursive --output census.jsonl
-lforge debug archive census data.rpf --executable game.exe --recursive --entries --json
+lforge debug archive census data.rpf --exe game.exe --recursive
+lforge debug archive census "GAME_DIRECTORY" --exe game.exe --recursive --output census.jsonl
+lforge debug archive census data.rpf --exe game.exe --recursive --entries --json
 ```
 
 Each entry is classified from its metadata and at most 64 decoded bytes, plus a full parse of a document up to 4 MiB when the head looks like XML. The classification keeps three properties apart: the entry's numeric type, the payload's format, and what the application can do with the bytes. A type never decides a format, and an extension is applied only when the classification establishes it: the archive's own name, `rpf` for an RPF9 payload, `xml` for a validated document. Everything else is unresolved with a reason.
@@ -302,8 +302,8 @@ The document uses schema `leonida-forge.rpf9-census/1`. JSONL writes a header re
 `debug archive verify` decodes every row of one chunk encoding to its end and hashes the result:
 
 ```sh
-lforge debug archive verify levels.rpf --executable game.exe --encoding 4 --recursive --output encoding-4.jsonl
-lforge debug archive verify levels.rpf --executable game.exe --enter row:1029 --encoding 4 --output nested.jsonl
+lforge debug archive verify levels.rpf --exe game.exe --encoding 4 --recursive --output encoding-4.jsonl
+lforge debug archive verify levels.rpf --exe game.exe --enter row:1029 --encoding 4 --output nested.jsonl
 ```
 
 Each record names the archive chain, row, type, extension, stored and logical sizes, layout, read source, chunk count, chunk methods and the stored prefix. The verification block reports whether the chunk table parsed, whether every chunk decoded, whether the logical size matched, the SHA-256 of the complete decoded payload, the payload classification and, on failure, a category and the decoder's message. Its `integrity` field names what was checked: `zlib-adler32` for zlib-only chunks, `zlib-adler32-and-copy` when both kinds occur, `sizes-and-copy` for copy-only chunks, or `sizes` for no chunks. The command streams, so memory stays bounded and no payload is retained. It exits non-zero when any candidate fails, and the summary counts the outcomes by type, error, prefix length and method set.

@@ -105,7 +105,7 @@ pub enum Command {
         extensions: Vec<metadata::Extension>,
         /// The executable to recognize the metadata key provider in. Required
         /// only for encrypted metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: Option<PathBuf>,
         /// Print as JSON
         #[arg(long)]
@@ -116,7 +116,7 @@ pub enum Command {
     Probe {
         file: PathBuf,
         /// The executable to recognize the key provider in
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: PathBuf,
         /// Print as JSON
         #[arg(long)]
@@ -143,7 +143,7 @@ pub enum Command {
         raw: bool,
         /// The executable to recognize the metadata key provider in. Required
         /// only for encrypted metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: Option<PathBuf>,
         /// Records and entries included in the report
         #[arg(long, default_value_t = crate::inspect::DEFAULT_SAMPLE)]
@@ -184,7 +184,7 @@ pub enum Command {
         path: PathBuf,
         /// The executable to recognize the metadata key provider in. Required
         /// only for encrypted metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: Option<PathBuf>,
         /// Enter archives stored inside an archive
         #[arg(long)]
@@ -251,7 +251,7 @@ pub enum Command {
         enters: Vec<crate::nested::Selector>,
         /// The executable to recognize the metadata key provider in. Required
         /// only for encrypted metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: Option<PathBuf>,
         /// The chunk encoding to decode in full
         #[arg(long, default_value_t = 4)]

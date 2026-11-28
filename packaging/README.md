@@ -29,7 +29,7 @@ lforge info
 lforge archive info game.rpf
 lforge archive ls game.rpf
 lforge archive --exe game.exe ls game.rpf --json
-lforge debug archive metadata game.rpf --executable game.exe --entries --json
+lforge debug archive metadata game.rpf --exe game.exe --entries --json
 ```
 
 ## RPF9 support
@@ -51,7 +51,7 @@ native entries are listed or exported. When the archive needs no executable, or
 when authentication fails, the explorer offers recovery by scanning instead.
 Payload bytes are not covered by the metadata signature.
 
-The CLI takes the same executable with `--executable`.
+The CLI takes the same executable with `--exe`.
 
 Recovered entries are named by archive offset. Their original names and folder
 structure are unknown, and the scan does not produce a complete archive

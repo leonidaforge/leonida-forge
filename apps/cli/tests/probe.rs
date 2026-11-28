@@ -54,7 +54,7 @@ fn probe_json_is_stable_without_a_static_pass() {
         "archive",
         "probe",
         path(&archive),
-        "--executable",
+        "--exe",
         path(&executable),
         "--json",
     ]);
@@ -99,7 +99,7 @@ fn probe_reports_an_unsupported_executable() {
         "archive",
         "probe",
         path(&archive),
-        "--executable",
+        "--exe",
         path(&executable),
         "--json",
     ]);
