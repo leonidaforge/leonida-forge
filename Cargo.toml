@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/cli",
     "apps/desktop",
+    "crates/animation",
     "crates/binary",
     "crates/core",
     "crates/model",
@@ -23,6 +24,7 @@ repository = "https://github.com/leonidaforge/leonida-forge"
 publish = false
 
 [workspace.dependencies]
+lforge-animation = { path = "crates/animation" }
 lforge-binary = { path = "crates/binary" }
 lforge-core = { path = "crates/core" }
 lforge-model = { path = "crates/model" }
