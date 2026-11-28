@@ -223,6 +223,36 @@ fn untyped_paths_hash_the_whole_rest() {
 }
 
 #[test]
+fn the_no_type_fallback_is_explicit_and_opt_in() {
+    let mut types = Types::default();
+    assert_eq!(
+        resolve(&types, b"dev:/synthetic/Packs/a.meta"),
+        Err(Unresolved::UnknownExtension(b"meta".to_vec()))
+    );
+    assert!(!types.has_extension(b"meta"));
+    types.set_no_type_fallback(true);
+    assert!(types.no_type_fallback());
+    let address = resolve(&types, b"dev:/synthetic/Packs/a.meta").unwrap();
+    assert_eq!(address.key, Key::Key32(joaat(b"a.meta")));
+    assert_eq!(address.type_id, NO_TYPE);
+    assert_eq!(address.stem, b"a.meta");
+    // The extension test stays case-sensitive; only the hash folds case.
+    assert_eq!(
+        resolve(&types, b"dev:/synthetic/Packs/a.META").unwrap().key,
+        Key::Key32(joaat(b"a.META"))
+    );
+    // A declared mapping takes precedence over the fallback.
+    types.insert_extension(b"meta", NO_TYPE);
+    assert!(types.has_extension(b"meta"));
+    assert_eq!(
+        resolve(&types, b"dev:/synthetic/Packs/a.meta")
+            .unwrap()
+            .stem,
+        b"a.meta"
+    );
+}
+
+#[test]
 fn established_types_keep_their_class_and_confirmed_extension() {
     let types = Types::default();
     assert_eq!(types.class(RPF_TYPE), Some(Class::Hash64));

@@ -358,6 +358,19 @@ pub fn run(command: Command) -> Result<(), String> {
 
 fn types_from(extensions: &[metadata::Extension]) -> Types {
     let mut types = Types::default();
+    // The engine maps an extension to a type by a case-sensitive comparison
+    // against the path variant of its first table only, ids 0 to 18, and
+    // answers `0xFF` when nothing matches (RPF9-F59, RPF9-F144). Seed that
+    // fixed table from the compiled registry, then resolve everything else to
+    // the no-match answer. Whether a resource-format handler claims one of
+    // those spellings is not established, so a fallback match stays an
+    // inference from the no-match answer and the scan reports it separately.
+    for type_id in 0..=18u8 {
+        if let Some(native) = lforge_core::registry::native_extension(type_id) {
+            types.insert_extension(native.extension.as_bytes(), type_id);
+        }
+    }
+    types.set_no_type_fallback(true);
     for extension in extensions {
         extension.apply(&mut types);
     }
@@ -389,14 +402,30 @@ fn print_explain_text(value: &Value) -> Result<(), String> {
 fn print_scan_text(value: &Value) -> Result<(), String> {
     let number = |key: &str| value[key].as_u64().unwrap_or(0);
     println!("rows:                {}", number("rows"));
+    println!(
+        "payloads:            {} read ({} through the payload transform), {} skipped, {} not XML",
+        number("payloads_read"),
+        number("payloads_transformed"),
+        number("payloads_skipped"),
+        number("payloads_not_xml")
+    );
     println!("documents parsed:    {}", number("documents_parsed"));
     println!("references:          {}", number("references"));
     println!("distinct references: {}", number("distinct_references"));
     println!("matched:             {}", number("matched"));
     println!("unmatched:           {}", number("unmatched"));
     println!("unsupported:         {}", number("unsupported"));
-    println!("collisions:          {}", number("collisions"));
+    println!("conflicting:         {}", number("conflicting"));
+    println!(
+        "no-type fallback:    {} matched variants",
+        number("no_type_variants")
+    );
+    println!("hash collisions:     {}", number("hash_collisions"));
+    println!("ambiguous:           {}", number("ambiguous_references"));
     println!("matched rows:        {}", number("matched_rows"));
+    println!("  corroborated:      {}", number("corroborated_rows"));
+    println!("  single column:     {}", number("single_column_rows"));
+    println!("  conflicting rows:  {}", number("conflicting_rows"));
     println!("newly resolved rows: {}", number("newly_resolved_rows"));
     println!("newly resolved keys: {}", number("newly_resolved_keys"));
     Ok(())

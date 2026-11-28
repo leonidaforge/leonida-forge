@@ -264,11 +264,14 @@ impl Class {
 pub struct Types {
     extensions: Vec<(Vec<u8>, u8)>,
     classes: [Option<Class>; 256],
+    no_type_fallback: bool,
 }
 
 impl Default for Types {
     /// `rpf` to type 0, of the 64-bit class, and the observed types whose
     /// class is established as the 32-bit class. Other types keep no class.
+    /// An extension with no entry is refused; see
+    /// [`Types::set_no_type_fallback`].
     fn default() -> Self {
         let mut classes = [None; 256];
         classes[usize::from(RPF_TYPE)] = Some(Class::Hash64);
@@ -278,6 +281,7 @@ impl Default for Types {
         Self {
             extensions: vec![(b"rpf".to_vec(), RPF_TYPE)],
             classes,
+            no_type_fallback: false,
         }
     }
 }
@@ -296,6 +300,29 @@ impl Types {
     /// Type [`NO_TYPE`] always uses the 32-bit class, as in the resolver.
     pub fn insert_class(&mut self, type_id: u8, class: Class) {
         self.classes[usize::from(type_id)] = Some(class);
+    }
+
+    /// Resolves an extension with no entry to [`NO_TYPE`] instead of
+    /// refusing it, which is the engine's answer when its own comparison
+    /// finds no match (RPF9-F55, RPF9-F144).
+    ///
+    /// The caller MUST have supplied every extension the engine's fixed
+    /// comparison knows. A registered extension that is missing from this
+    /// table would otherwise be hashed as untyped. Whether a resource-format
+    /// handler claims an extension outside that fixed table is not
+    /// established (RPF9-F59), so a fallback match is an inference from the
+    /// no-match answer, not an observation of the handler path.
+    pub fn set_no_type_fallback(&mut self, enabled: bool) {
+        self.no_type_fallback = enabled;
+    }
+
+    pub fn no_type_fallback(&self) -> bool {
+        self.no_type_fallback
+    }
+
+    /// Whether `extension` has a declared mapping.
+    pub fn has_extension(&self, extension: &[u8]) -> bool {
+        self.extension_type(extension).is_some()
     }
 
     pub fn extension_type(&self, extension: &[u8]) -> Option<u8> {
@@ -340,6 +367,7 @@ impl Types {
                 match self.extension_type(extension) {
                     Some(NO_TYPE) => self.address(rest, NO_TYPE),
                     Some(type_id) => self.address(&rest[..dot], type_id),
+                    None if self.no_type_fallback => self.address(rest, NO_TYPE),
                     None => Err(Unresolved::UnknownExtension(extension.to_vec())),
                 }
             }

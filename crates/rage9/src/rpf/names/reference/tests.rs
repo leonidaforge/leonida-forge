@@ -69,6 +69,28 @@ fn extracts_attribute_values() {
 fn rejects_documents_that_do_not_parse() {
     assert!(extract_references(b"<root><unclosed></root>", 10).is_err());
     assert!(extract_references(b"\xFF\xFE\x00", 10).is_err());
+    // A DTD is not expanded, so the document is refused rather than parsed
+    // partially.
+    assert!(extract_references(b"<!DOCTYPE r [<!ENTITY a 'b'>]><r>&a;</r>", 10).is_err());
+}
+
+#[test]
+fn reports_a_repeated_value_once_per_field_and_keeps_distinct_fields() {
+    let document = concat!(
+        "<root>",
+        "<Item><p>a/b.rpf</p><p>a/b.rpf</p></Item>",
+        "<Item><p>a/b.rpf</p></Item>",
+        "<Item path=\"a/b.rpf\"/>",
+        "</root>"
+    );
+    let references = extract_references(document.as_bytes(), 100).expect("parses");
+    // One record for the element chain and one for the attribute: a repeat at
+    // the same chain adds nothing, a different field is kept.
+    assert_eq!(references.len(), 2);
+    assert_eq!(references[0].element, "root/Item/p");
+    assert_eq!(references[0].attribute, None);
+    assert_eq!(references[1].element, "root/Item");
+    assert_eq!(references[1].attribute.as_deref(), Some("path"));
 }
 
 #[test]
@@ -227,4 +249,76 @@ fn hash_helper_matches_the_published_vectors() {
     assert_eq!(hashes("alpha/beta").0, 0x7543_8640);
     assert_eq!(split_extension("a/b.rpf"), Some(("a/b", "rpf")));
     assert_eq!(split_extension("no-extension"), None);
+}
+
+fn types_with_fallback() -> Types {
+    let mut types = Types::default();
+    types.set_no_type_fallback(true);
+    types
+}
+
+#[test]
+fn an_unknown_extension_falls_back_to_the_no_type_key() {
+    let types = types_with_fallback();
+    let found = outcomes(&types, "include/a.meta", &HashIndex::default());
+    assert_eq!(
+        found[0].key.address(),
+        Some((Key::Key32(joaat(b"include/a.meta")), 255))
+    );
+    assert!(uses_no_type_fallback(&types, "include/a.meta"));
+
+    // The same input without the fallback stays refused rather than guessed.
+    let strict = Types::default();
+    let refused = outcomes(&strict, "include/a.meta", &HashIndex::default());
+    assert_eq!(
+        refused[0].key,
+        ReferenceKey::UnsupportedExtension(b"meta".to_vec())
+    );
+    assert!(!uses_no_type_fallback(&strict, "include/a.meta"));
+}
+
+#[test]
+fn the_fallback_is_case_sensitive_like_the_extension_test() {
+    let types = types_with_fallback();
+    // `.XML` selects no declared type, so the whole text is hashed.
+    let found = outcomes(&types, "config/A.XML", &HashIndex::default());
+    assert_eq!(
+        found[0].key.address(),
+        Some((Key::Key32(joaat(b"config/A.XML")), 255))
+    );
+    assert!(uses_no_type_fallback(&types, "config/A.XML"));
+}
+
+#[test]
+fn a_registered_extension_wins_over_the_fallback() {
+    let types = types_with_fallback();
+    let mut index = HashIndex::default();
+    index.insert_row(0, 7, Some(0), Some(hash64(b"alpha/beta")), None);
+    let found = outcomes(&types, "alpha/beta.rpf", &index);
+    assert_eq!(
+        found[0].key.address(),
+        Some((Key::Hash64(hash64(b"alpha/beta")), 0))
+    );
+    assert_eq!(found[0].rows.len(), 1);
+    assert!(!uses_no_type_fallback(&types, "alpha/beta.rpf"));
+}
+
+#[test]
+fn a_registered_extension_of_unknown_class_is_not_guessed() {
+    let mut types = types_with_fallback();
+    types.insert_extension(b"zdr", 2);
+    let found = outcomes(&types, "props/crate.zdr", &HashIndex::default());
+    assert_eq!(found[0].key, ReferenceKey::UnknownClass(2));
+    assert!(!uses_no_type_fallback(&types, "props/crate.zdr"));
+}
+
+#[test]
+fn an_extensionless_path_falls_back_to_the_whole_text() {
+    let types = types_with_fallback();
+    let found = outcomes(&types, "include/notes", &HashIndex::default());
+    assert_eq!(
+        found[0].key.address(),
+        Some((Key::Key32(joaat(b"include/notes")), 255))
+    );
+    assert!(uses_no_type_fallback(&types, "include/notes"));
 }

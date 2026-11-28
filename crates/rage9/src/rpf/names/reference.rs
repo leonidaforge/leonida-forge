@@ -1,17 +1,24 @@
 //! File references found in structured game data, and the entry keys they
 //! address.
 //!
-//! A reference is read from a parsed XML document, never from a byte scan. The
-//! extractor keeps every element text and attribute value that has the shape of
-//! a file path, together with the element chain it came from and the platform
-//! attributes of its nearest ancestor, so a match can be traced back to the
-//! field the game wrote.
+//! A reference is read from a parsed document, never from a byte scan. The
+//! extractor keeps every value that has the shape of a file path, together
+//! with the element chain it came from and the platform attributes of its
+//! nearest ancestor, so a match can be traced back to the field the game
+//! wrote.
+//!
+//! The shared part of this module is provider-neutral: [`Reference`] describes
+//! a value and where it was written, [`variants`], [`key_of`] and [`outcomes`]
+//! apply the resolver. Only [`is_xml`] and [`extract_references`] belong to one
+//! document format. A second provider produces [`Reference`] values the same
+//! way and reuses the rest unchanged.
 //!
 //! A reference is tested the way the engine addresses a row: the documented
 //! resolver is applied to the text, with an empty mount prefix, and the
 //! resulting key and type ID select rows. Which names are plausible is decided
 //! by their extension mapping; this module never guesses a type and never
-//! assumes an unregistered extension is the engine's no-type case.
+//! assumes an unregistered extension is the engine's no-type case unless the
+//! caller enabled that fallback on [`Types`].
 
 use std::collections::HashSet;
 
@@ -23,6 +30,12 @@ use super::{Candidate, Key, MountPrefix, Types, Unresolved, hash64, joaat};
 pub const MAX_REFERENCE_LEN: usize = 512;
 
 /// One textual reference and where it was written.
+///
+/// Values are returned in document order and truncated at the caller's limit.
+/// An identical value at the same element chain and attribute is reported once
+/// per document: it says nothing new about where the reference is written.
+/// Values that differ in text, element chain or attribute are separate records,
+/// so two archives or two fields that spell the same path stay distinct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reference {
     /// The value as written.
@@ -39,6 +52,9 @@ pub struct Reference {
 
 /// Whether `bytes` starts like an XML document: an optional UTF-8 BOM, then
 /// optional whitespace, then `<`.
+///
+/// Only UTF-8 is recognized. A UTF-16 document does not match and is reported
+/// by the caller as not XML; no transcoding is attempted.
 pub fn is_xml(bytes: &[u8]) -> bool {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let mut index = 0;
@@ -53,6 +69,10 @@ pub fn is_xml(bytes: &[u8]) -> bool {
 }
 
 /// Extracts the references of one XML document, in document order.
+///
+/// A document with a DTD is refused: `roxmltree` does not expand one by
+/// default, and a refused document is reported as an error by the caller
+/// rather than parsed partially.
 pub fn extract_references(bytes: &[u8], max: usize) -> Result<Vec<Reference>, String> {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let text = std::str::from_utf8(bytes).map_err(|err| format!("not UTF-8 text: {err}"))?;
@@ -115,7 +135,8 @@ pub fn extract_references(bytes: &[u8], max: usize) -> Result<Vec<Reference>, St
 /// starts with a letter, and a stem that contains a letter.
 ///
 /// Single-letter endings are excluded on purpose: values such as `sky.g` are
-/// component names in the documents this reads, not files.
+/// component names in the documents this reads, not files. A value with a
+/// space is not one path and is dropped rather than split.
 ///
 /// This is a shape test, not a validity test. A value that passes still has to
 /// resolve through the engine's resolver to address a row.
@@ -364,6 +385,19 @@ pub fn hashes(text: &str) -> (u32, u64) {
 pub fn split_extension(text: &str) -> Option<(&str, &str)> {
     let (stem, extension) = text.rsplit_once('.')?;
     (!stem.is_empty()).then_some((stem, extension))
+}
+
+/// Whether `reference` reaches its type only through the no-type fallback:
+/// the resolver has no declared mapping for its extension, or the text has
+/// no extension at all. Always false unless the caller enabled the fallback.
+pub fn uses_no_type_fallback(types: &Types, reference: &str) -> bool {
+    if !types.no_type_fallback() {
+        return false;
+    }
+    match split_extension(reference) {
+        Some((_, extension)) => !types.has_extension(extension.as_bytes()),
+        None => true,
+    }
 }
 
 /// One variant's outcome against an index.
