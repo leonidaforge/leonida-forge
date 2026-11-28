@@ -318,11 +318,15 @@ pub fn name_evidence(row: Option<&RowNames>) -> (Option<String>, Vec<String>) {
 /// the same archive shares, in slice order. Entries are ordered by archive
 /// position, so the numbering is deterministic and a new name mapping can only
 /// move an entry to a label of its own.
+///
+/// Labels that differ only in case share a group: a canonical path is resolved
+/// case-insensitively, so without a marker neither of them would name exactly
+/// one entry.
 pub fn assign_occurrences(entries: &mut [EntryId]) {
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (position, entry) in entries.iter().enumerate() {
         groups
-            .entry(entry.display_base())
+            .entry(entry.display_base().to_lowercase())
             .or_default()
             .push(position);
     }
@@ -402,8 +406,11 @@ impl ResourcePath {
     }
 
     /// The stable identity.
+    ///
+    /// The root is escaped like a name, so an identity whose file name holds
+    /// the separator still splits back into the same components.
     pub fn identity(&self) -> String {
-        let mut value = self.root.clone();
+        let mut value = escape(&self.root);
         for ancestor in &self.ancestors {
             value.push(SEPARATOR);
             value.push_str(&ancestor.identity());
@@ -641,6 +648,47 @@ mod tests {
             entry.identity(),
             format!("hash64:{}", Key::Hash64(hash64(b"a!b~2")).canonical())
         );
+    }
+
+    #[test]
+    fn a_root_file_name_cannot_spell_the_separator_either() {
+        // `!` is legal in a Windows file name, so the root of an identity needs
+        // the same escaping as a component, or the path splits in the wrong
+        // place.
+        let entry = EntryId::new(Some(Key::Hash64(hash64(b"leaf"))), Some(0), None);
+        let path = ResourcePath::root("C:/GTA VI/we!rd.rpf").with_entry(entry);
+        let identity = path.identity();
+        assert_eq!(
+            identity,
+            format!(
+                "C:/GTA VI/we!!rd.rpf!hash64:{}",
+                Key::Hash64(hash64(b"leaf")).canonical()
+            )
+        );
+        let (root, components) = split_canonical(&identity).unwrap();
+        assert_eq!(root, "C:/GTA VI/we!rd.rpf");
+        assert_eq!(components.len(), 1);
+    }
+
+    #[test]
+    fn labels_that_differ_only_in_case_are_numbered_apart() {
+        // Resolution is case insensitive, so two labels that fold together need
+        // occurrence markers even though their bytes differ.
+        let mut entries = vec![
+            EntryId::new(
+                Some(Key::Hash64(hash64(b"one"))),
+                Some(0),
+                Some("X.xml".to_string()),
+            ),
+            EntryId::new(
+                Some(Key::Hash64(hash64(b"two"))),
+                Some(0),
+                Some("x.xml".to_string()),
+            ),
+        ];
+        assign_occurrences(&mut entries);
+        assert_eq!(entries[0].display(), "X.xml~1");
+        assert_eq!(entries[1].display(), "x.xml~2");
     }
 
     #[test]
