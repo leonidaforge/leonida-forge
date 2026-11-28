@@ -256,7 +256,7 @@ struct AnimationSpec {
     frames: u16,
     duration: f32,
     tracks: Vec<Track>,
-    block: BlockSpec,
+    blocks: Vec<BlockSpec>,
 }
 
 /// Builds a dictionary with one clip and one animation.
@@ -274,8 +274,8 @@ fn fixture(clip: ClipSpec, animation: AnimationSpec) -> Vec<u8> {
     let clip_at = state.alloc(HEADER_LEN, 8);
     let animation_record = state.alloc(0x70, 8);
     let track_array = state.alloc(animation.tracks.len() * TRACK_LEN, 8);
-    let block_array = state.alloc(8, 8);
-    let block_at = state.alloc(0x400, 8);
+    let block_array = state.alloc(8 * animation.blocks.len().max(1), 8);
+    let block_at = state.alloc(0x400 * animation.blocks.len().max(1), 8);
     let animation_buckets = state.alloc(8, 8);
     let animation_node = state.alloc(NODE_LEN, 8);
     let animation_dictionary = state.alloc(0x60, 8);
@@ -340,8 +340,8 @@ fn fixture(clip: ClipSpec, animation: AnimationSpec) -> Vec<u8> {
     state.u32(animation_record + 0x2C, 0x5EED_0001);
     state.pointer(animation_record + 0x30, animation_name_at);
     state.pointer(animation_record + 0x50, block_array);
-    state.u16(animation_record + 0x58, 1);
-    state.u16(animation_record + 0x5A, 1);
+    state.u16(animation_record + 0x58, animation.blocks.len() as u16);
+    state.u16(animation_record + 0x5A, animation.blocks.len() as u16);
     state.pointer(animation_record + 0x60, track_array);
     state.u16(animation_record + 0x68, animation.tracks.len() as u16);
     state.u16(animation_record + 0x6A, animation.tracks.len() as u16);
@@ -357,9 +357,12 @@ fn fixture(clip: ClipSpec, animation: AnimationSpec) -> Vec<u8> {
         };
         state.u32(record + 8, stored);
     }
-    state.pointer(block_array, block_at);
     let track_count = animation.tracks.len();
-    write_block(&mut state, block_at, &animation.block, track_count);
+    for (index, block) in animation.blocks.iter().enumerate() {
+        let at = block_at + index * 0x400;
+        state.pointer(block_array + index * 8, at);
+        write_block(&mut state, at, block, track_count);
+    }
     state.finish()
 }
 
@@ -397,7 +400,7 @@ fn simple_fixture(block: BlockSpec, frames: u16, duration: f32) -> Vec<u8> {
             frames,
             duration,
             tracks: vec![rotation_track(0x6686_685C), translation_track(0x3314_F242)],
-            block,
+            blocks: vec![block],
         },
     )
 }
@@ -813,10 +816,10 @@ fn an_uninterpreted_value_type_is_preserved() {
                 channel: Channel::Other(0xDEAD_BEEF),
                 value: ValueType::Other(9),
             }],
-            block: BlockSpec {
+            blocks: vec![BlockSpec {
                 frames: 1,
                 ..BlockSpec::default()
-            },
+            }],
         },
     );
     let dictionary = read_dictionary(&system).unwrap();
@@ -826,6 +829,77 @@ fn an_uninterpreted_value_type_is_preserved() {
         animation.samples[0],
         TrackValues::Undecoded { value_type: 9 }
     );
+}
+
+#[test]
+fn two_blocks_stitch_after_dropping_the_repeated_first_sample() {
+    // Both blocks write slot 0, so the sample order shows the stitch: 0, 1, 2
+    // from block 0, then 1 and 2 from block 1. Its first sample, 3, repeats the
+    // frame block 0 already ended on and must not appear.
+    let system = two_block_fixture(5);
+    let dictionary = read_dictionary(&system).unwrap();
+    let animation = read_animation(&system, dictionary.animations[0].at, 0).unwrap();
+    assert_eq!(animation.blocks.len(), 2);
+    assert_eq!(animation.frame_count, 5);
+    assert!(animation.timing_consistent, "{:?}", animation.issues);
+    let TrackValues::Quaternion(values) = &animation.samples[0] else {
+        panic!("expected a quaternion track");
+    };
+    assert_eq!(values.len(), 5);
+    let x: Vec<f32> = values.iter().map(|value| value[0]).collect();
+    for (index, expected) in [0.0f32, 0.25, 0.5, 0.25, 0.5].iter().enumerate() {
+        assert!((x[index] - expected).abs() < 1e-6, "{x:?}");
+    }
+}
+
+#[test]
+fn a_block_frame_sum_that_disagrees_with_the_header_is_reported() {
+    // The same two blocks stitch to five samples, so a header that claims six
+    // frames is inconsistent.
+    let system = two_block_fixture(6);
+    let dictionary = read_dictionary(&system).unwrap();
+    let animation = read_animation(&system, dictionary.animations[0].at, 0).unwrap();
+    assert!(!animation.timing_consistent);
+    assert!(
+        matches!(
+            animation.issues.as_slice(),
+            [Issue::Malformed { field, .. }] if *field == "animation timing"
+        ),
+        "{:?}",
+        animation.issues
+    );
+}
+
+fn two_block_fixture(frames: u16) -> Vec<u8> {
+    fixture(
+        ClipSpec {
+            name: "pack:/test_clip.clip",
+            duration: 0.4,
+            animation_key: 0xAAAA_0001,
+            start: 0.0,
+            end: 0.4,
+            rate: 1.0,
+        },
+        AnimationSpec {
+            key: 0xAAAA_0001,
+            name: "pack:/test.anim",
+            frames,
+            duration: 0.4,
+            tracks: vec![rotation_track(0x6686_685C)],
+            blocks: vec![
+                BlockSpec {
+                    frames: 3,
+                    class4: vec![(0, 2, 0.25, 0.0, vec![0, 1, 2])],
+                    ..BlockSpec::default()
+                },
+                BlockSpec {
+                    frames: 3,
+                    class4: vec![(0, 2, 0.25, 0.0, vec![3, 1, 2])],
+                    ..BlockSpec::default()
+                },
+            ],
+        },
+    )
 }
 
 /// Reads a decoded clip dictionary named by `LF_TEST_ANIMATION` and checks the
