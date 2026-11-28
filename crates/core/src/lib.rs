@@ -1,6 +1,7 @@
 //! Application information, file identification and format inspection shared
 //! by the desktop application and the CLI.
 
+pub mod access;
 pub mod archive;
 pub mod classify;
 pub mod dictionary;

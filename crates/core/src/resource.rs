@@ -53,6 +53,9 @@ pub enum Locator {
     Row(u32),
     /// A ZIP central-directory index.
     Zip(usize),
+    /// The archive offset of the first stream of a recovered entry. Stable
+    /// across independent scans of unchanged bytes.
+    Recovered(u64),
 }
 
 impl Locator {
@@ -61,6 +64,7 @@ impl Locator {
         match self {
             Locator::Row(row) => format!("row:{row}"),
             Locator::Zip(index) => format!("zip:{index}"),
+            Locator::Recovered(offset) => format!("recovered:0x{offset:010X}"),
         }
     }
 
@@ -69,6 +73,7 @@ impl Locator {
         match self {
             Locator::Row(row) => format!("row {row}"),
             Locator::Zip(index) => format!("zip entry {index}"),
+            Locator::Recovered(offset) => format!("recovered entry at 0x{offset:010X}"),
         }
     }
 }
@@ -137,6 +142,21 @@ impl EntryId {
             _ => None,
         };
         Self::new(key, type_id, name)
+    }
+
+    /// An entry recovered by scanning the data area. It has no stored key and
+    /// no original name, so its label is an explicit recovery identifier
+    /// derived from the archive offset, and its identity is that offset.
+    pub fn recovered(offset: u64, extension: &str) -> Self {
+        Self {
+            key: None,
+            type_id: None,
+            name: Some(format!("recovered-0x{offset:010X}.{extension}")),
+            ambiguous: Vec::new(),
+            locator: Some(Locator::Recovered(offset)),
+            duplicate: 1,
+            duplicates: 1,
+        }
     }
 
     /// A native RPF9 row with its resolution.
@@ -395,6 +415,16 @@ impl ResourcePath {
         value
     }
 
+    /// Every component after the root file, in order: the entered archives
+    /// and then, when present, the entry.
+    pub fn components(&self) -> Vec<String> {
+        let mut parts: Vec<String> = self.ancestors.iter().map(EntryId::display).collect();
+        if let Some(entry) = &self.entry {
+            parts.push(entry.display());
+        }
+        parts
+    }
+
     /// Every limitation of this path, without repeats.
     pub fn limitations(&self) -> Vec<&'static str> {
         let mut limits: Vec<&'static str> = Vec::new();
@@ -406,6 +436,61 @@ impl ResourcePath {
             }
         }
         limits
+    }
+}
+
+/// Splits a canonical path into its root and its components, undoing the
+/// separator and occurrence escaping. `None` when the text is empty or names
+/// no root.
+///
+/// A canonical path's root and its components, each with its occurrence
+/// number when one follows it.
+pub type CanonicalParts = (String, Vec<(String, Option<usize>)>);
+
+/// A component that ends in `~N` also yields its occurrence number, so a
+/// duplicated label can be resolved to exactly one entry. The escaping doubles
+/// `!` and `~`, so a doubled character is always literal and a single one is
+/// never ambiguous.
+pub fn split_canonical(text: &str) -> Option<CanonicalParts> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            SEPARATOR if chars.peek() == Some(&SEPARATOR) => {
+                chars.next();
+                current.push(SEPARATOR);
+            }
+            SEPARATOR => parts.push(std::mem::take(&mut current)),
+            '~' if chars.peek() == Some(&'~') => {
+                chars.next();
+                current.push('~');
+            }
+            other => current.push(other),
+        }
+    }
+    parts.push(current);
+    let mut parts = parts.into_iter();
+    let root = parts.next()?;
+    if root.is_empty() {
+        return None;
+    }
+    let components = parts.map(|part| split_occurrence(&part)).collect();
+    Some((root, components))
+}
+
+/// Splits a trailing `~N` occurrence marker from an unescaped component.
+fn split_occurrence(component: &str) -> (String, Option<usize>) {
+    let Some(at) = component.rfind('~') else {
+        return (component.to_string(), None);
+    };
+    let digits = &component[at + 1..];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return (component.to_string(), None);
+    }
+    match digits.parse::<usize>() {
+        Ok(number) if number > 0 => (component[..at].to_string(), Some(number)),
+        _ => (component.to_string(), None),
     }
 }
 
@@ -556,6 +641,62 @@ mod tests {
             entry.identity(),
             format!("hash64:{}", Key::Hash64(hash64(b"a!b~2")).canonical())
         );
+    }
+
+    #[test]
+    fn a_recovered_entry_is_addressed_by_its_archive_offset() {
+        let entry = EntryId::recovered(0xB000, "xml");
+        assert_eq!(entry.display(), "recovered-0x000000B000.xml");
+        assert_eq!(entry.identity(), "recovered:0x000000B000");
+    }
+
+    #[test]
+    fn a_canonical_path_splits_back_into_its_components() {
+        let (root, components) = split_canonical("data.rpf!packs/a.rpf!leaf.ztd").unwrap();
+        assert_eq!(root, "data.rpf");
+        assert_eq!(
+            components,
+            vec![
+                ("packs/a.rpf".to_string(), None),
+                ("leaf.ztd".to_string(), None),
+            ]
+        );
+        let (root, components) = split_canonical("C:/GTA VI/common.rpf").unwrap();
+        assert_eq!(root, "C:/GTA VI/common.rpf");
+        assert!(components.is_empty());
+    }
+
+    #[test]
+    fn an_escaped_name_and_an_occurrence_marker_are_distinguished() {
+        let entry = EntryId::new(
+            Some(Key::Hash64(hash64(b"a!b~2"))),
+            None,
+            Some("a!b~2".to_string()),
+        );
+        let display = ResourcePath::root("data.rpf").with_entry(entry).display();
+        let (root, components) = split_canonical(&display).unwrap();
+        assert_eq!(root, "data.rpf");
+        // The doubled characters unescape to the literal name; the trailing
+        // `~2` is part of the name, not an occurrence marker of an escaped
+        // form, so the joined form is what a caller compares.
+        assert_eq!(components[0].0, "a!b");
+        assert_eq!(components[0].1, Some(2));
+    }
+
+    #[test]
+    fn a_duplicated_label_parses_its_occurrence_marker() {
+        let key = Key::Hash64(hash64(b"shared"));
+        let mut entries = vec![
+            EntryId::new(Some(key), None, Some("shared".to_string())),
+            EntryId::new(Some(key), None, Some("shared".to_string())),
+        ];
+        assign_occurrences(&mut entries);
+        let display = ResourcePath::root("data.rpf")
+            .with_entry(entries[1].clone())
+            .display();
+        let (_, components) = split_canonical(&display).unwrap();
+        assert_eq!(components[0].0, "shared");
+        assert_eq!(components[0].1, Some(2));
     }
 
     #[test]
