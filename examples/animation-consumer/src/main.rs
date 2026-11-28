@@ -459,7 +459,7 @@ fn run() -> Result<(), String> {
             "  deformation: {total_moved} of {primitive_count} primitive(s) vertex total moved, worst {worst:.6} m"
         );
         if options.compare {
-            compare(&scene, &matrices, &positions, policy)?;
+            compare(&scene, &sample.pose, &matrices, &positions, policy)?;
         }
         if let Some(directory) = &options.render {
             let camera = OrbitCamera::framing(authored.union(bounds).sanitized(), 900.0 / 700.0);
@@ -678,6 +678,7 @@ fn report_clip(clip: &Clip) {
 
 fn compare(
     scene: &Scene,
+    pose: &Pose,
     matrices: &SkinningMatrices,
     positions: &[Vec3],
     policy: DeformationPolicy,
@@ -714,8 +715,8 @@ fn compare(
             }
         })
         .collect();
-    let renderer = Renderer::new().map_err(|err| format!("renderer: {err}"))?;
-    let adapter = renderer.adapter_info();
+    let mut renderer = Renderer::new().map_err(|err| format!("renderer: {err}"))?;
+    let adapter = renderer.adapter_info().clone();
     let samples = renderer
         .probe_skinning(matrices.matrices(), &probes)
         .map_err(|err| format!("probe: {err}"))?;
@@ -751,8 +752,70 @@ fn compare(
     if worst_position > 1e-4 || worst_normal > 1e-4 || worst_tangent > 1e-4 {
         return Err("the GPU and the CPU disagree beyond 1e-4".into());
     }
+
+    // Raster comparison: the CPU-deformed vertices drawn through the static
+    // path against the authored vertices drawn skinned, with one camera.
+    let mut authored_scene = scene.clone();
+    for entry in &scene.influences {
+        if !policy.admits(&entry.influences) {
+            continue;
+        }
+        let primitive = &scene.meshes[entry.mesh].primitives[entry.primitive];
+        let deformed = deform_primitive_with(primitive, &entry.influences, matrices, policy)
+            .map_err(|err| format!("deformation: {err:?}"))?;
+        let target = &mut authored_scene.meshes[entry.mesh].primitives[entry.primitive];
+        for (index, vertex) in target.vertices.iter_mut().enumerate() {
+            vertex.position = deformed.positions[index];
+            vertex.normal = deformed.normals[index];
+            if let Some(tangents) = &deformed.tangents {
+                vertex.tangent = Some(tangents[index]);
+            }
+        }
+    }
+    let (width, height) = (900u32, 700u32);
+    let camera = OrbitCamera::framing(
+        scene
+            .posed_bounds_under(pose, policy)
+            .map_err(|(_, _, err)| format!("posed bounds: {err:?}"))?
+            .unwrap_or(scene.bounds)
+            .sanitized(),
+        width as f32 / height as f32,
+    );
+    let mut cpu_scene = renderer
+        .upload_scene(&authored_scene)
+        .map_err(|err| format!("upload: {err}"))?;
+    cpu_scene.set_policy(policy);
+    let cpu_frame = renderer
+        .render(&cpu_scene, &camera, width, height, Background::DARK)
+        .map_err(|err| format!("render: {err}"))?;
+    let mut gpu_scene = renderer
+        .upload_scene(scene)
+        .map_err(|err| format!("upload: {err}"))?;
+    renderer
+        .update_pose(&mut gpu_scene, matrices.matrices(), positions)
+        .map_err(|err| format!("pose upload: {err}"))?;
+    gpu_scene.set_policy(policy);
+    gpu_scene.set_pose_active(true);
+    let gpu_frame = renderer
+        .render(&gpu_scene, &camera, width, height, Background::DARK)
+        .map_err(|err| format!("render: {err}"))?;
+    let mut differing = 0usize;
+    let mut worst_channel = 0u8;
+    for (a, b) in cpu_frame.rgba8().iter().zip(gpu_frame.rgba8()) {
+        if a != b {
+            differing += 1;
+            worst_channel = worst_channel.max(a.abs_diff(*b));
+        }
+    }
+    println!(
+        "raster cpu-deformed vs gpu-skinned: {differing} of {} channel(s) differ, worst channel delta {worst_channel}",
+        cpu_frame.rgba8().len()
+    );
     Ok(())
 }
+
+/// The pose a matrix set was built from is not carried here; the caller's
+/// scene bounds frame the comparison, so this only names the input.
 
 #[allow(clippy::too_many_arguments)]
 fn render(
