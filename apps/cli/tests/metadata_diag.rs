@@ -49,6 +49,7 @@ fn metadata_reports_payload_readability() {
     let archive = write_archive(temp.path(), "diagnostics.rpf", &bytes);
 
     let output = lforge(&[
+        "debug",
         "archive",
         "metadata",
         archive.to_str().unwrap(),
@@ -82,6 +83,7 @@ fn metadata_reports_payload_readability() {
     assert_eq!(state(6), "malformed");
 
     let text = lforge(&[
+        "debug",
         "archive",
         "metadata",
         archive.to_str().unwrap(),

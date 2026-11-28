@@ -48,6 +48,7 @@ pub struct Options {
     /// The RDS5 descriptor whose byte-level chain is reported.
     pub texture: Option<u32>,
     /// Where the reconstructed bytes of `texture` are written.
+    #[allow(dead_code)]
     pub output: Option<PathBuf>,
     /// Replace the output file if it already exists.
     pub overwrite: bool,
@@ -96,68 +97,6 @@ fn path_string(path: &Path) -> String {
         .into_owned()
 }
 
-fn file_name(path: &Path) -> Option<String> {
-    path.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
-/// Inspects a file on disk.
-pub fn file(path: &Path, options: &Options) -> Result<(), String> {
-    let mut source =
-        Source::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    let len = source.len();
-    let provenance = json!({
-        "depth": 0,
-        "root": {
-            "kind": "file",
-            "name": file_name(path),
-            "format": Value::Null,
-            "format_id": Value::Null,
-        },
-        "chain": [],
-        "selection": { "kind": "none" },
-        "representation": {
-            "kind": "file",
-            "decoded": true,
-            "note": "the bytes of a file on disk; nothing was decoded",
-        },
-    });
-    let context = Context {
-        source: json!({ "file": path_string(path) }),
-        provenance,
-    };
-    emit(&mut source, len, context, options)?;
-    // An explicit byte-level export of one descriptor, when asked for.
-    if let (Some(descriptor), Some(output)) = (options.texture, options.output.as_deref()) {
-        crate::output::ensure_not_input(output, &[path])?;
-        let mut source =
-            Source::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-        let len = source.len();
-        let cancel = AtomicBool::new(false);
-        let written = crate::output::write_file(output, options.overwrite, |writer| {
-            recognition::rds5_texture(&mut source, len, descriptor, &cancel, |bytes| {
-                writer.write_all(bytes)
-            })
-            .map(|report| report.decoded_len)
-            .map_err(|err| format!("descriptor {descriptor} cannot be reconstructed: {err}"))
-        })?;
-        if options.json {
-            eprintln!(
-                "reconstructed descriptor {descriptor}: {written} bytes to {}",
-                output.display()
-            );
-        } else {
-            println!(
-                "reconstructed descriptor {descriptor}: {written} bytes to {}",
-                output.display()
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Inspects a native row or ZIP entry of an archive, after descending through
-/// `enters`, and writes the decoded metadata document when asked for.
 pub fn archive(
     file: &Path,
     executable: Option<&Path>,
@@ -342,8 +281,11 @@ fn inspect_row(
     }
 
     match entry.payload(&opened.source, alternates.sources()) {
-        Ok(payload) => {
+        Ok(mut payload) => {
             let len = payload.len();
+            if let Some(descriptor) = options.texture {
+                write_texture(&mut payload, len, descriptor, &resolved.path, options)?;
+            }
             let note = "decoded through the existing RPF9 row decoder";
             let provenance =
                 resolved.provenance_json(selection, representation("logical", true, note, None));
@@ -597,6 +539,43 @@ fn emit_payload(
     options: &Options,
 ) -> Result<(), String> {
     emit(&mut payload, len, context, options)
+}
+
+/// Reconstructs one RDS5 texture descriptor's bytes into `--output`. The
+/// payload is read twice: once to reconstruct the texture, once to inspect
+/// it, so the payload is rewound in between.
+fn write_texture(
+    payload: &mut Payload,
+    len: u64,
+    descriptor: u32,
+    archive: &Path,
+    options: &Options,
+) -> Result<(), String> {
+    let output = options
+        .output
+        .as_deref()
+        .ok_or_else(|| "--texture needs --output for the reconstructed bytes".to_string())?;
+    crate::output::ensure_not_input(output, &[archive])?;
+    let cancel = AtomicBool::new(false);
+    let written = crate::output::write_file(output, options.overwrite, |writer| {
+        let report =
+            lforge_core::inspect::rds5_texture(payload, len, descriptor, &cancel, |bytes| {
+                writer.write_all(bytes)
+            })?;
+        if !report.complete {
+            eprintln!("note: the texture chain is incomplete");
+        }
+        Ok(report.decoded_len as u64)
+    })?;
+    payload
+        .seek(std::io::SeekFrom::Start(0))
+        .map_err(|err| format!("the payload cannot be rewound: {err}"))?;
+    // Progress goes to stderr, so a JSON document on stdout stays parseable.
+    eprintln!(
+        "wrote {written} bytes of reconstructed texture to {}",
+        output.display()
+    );
+    Ok(())
 }
 
 /// Writes the decoded metadata document of one native row.

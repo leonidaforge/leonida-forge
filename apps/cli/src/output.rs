@@ -77,18 +77,6 @@ fn already_exists(output: &Path) -> String {
 /// differ but resolve to the same file. Symlinks and junctions are resolved
 /// by canonicalizing the parent of an output that does not exist yet.
 pub fn ensure_not_input(output: &Path, inputs: &[&Path]) -> Result<(), String> {
-    let resolved = |path: &Path| -> Option<std::path::PathBuf> {
-        if let Ok(canonical) = path.canonicalize() {
-            return Some(canonical);
-        }
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        let name = path.file_name()?;
-        let parent = match parent {
-            Some(parent) => parent.canonicalize().ok()?,
-            None => std::env::current_dir().ok()?,
-        };
-        Some(parent.join(name))
-    };
     let Some(target) = resolved(output) else {
         return Ok(());
     };
@@ -101,4 +89,201 @@ pub fn ensure_not_input(output: &Path, inputs: &[&Path]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The canonical form of `path`, resolving the existing part and keeping the
+/// missing tail. `None` when no part of it can be resolved.
+fn resolved(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = path.canonicalize() {
+        return Some(canonical);
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    let name = path.file_name()?;
+    let parent = match parent {
+        Some(parent) => parent.canonicalize().ok()?,
+        None => std::env::current_dir().ok()?,
+    };
+    Some(parent.join(name))
+}
+
+/// A destination tree an extraction writes into.
+///
+/// Every entry name comes from archive metadata, so it is treated as an
+/// untrusted relative path: a component never becomes an absolute path, never
+/// contains `..`, and never leaves `root` through a symbolic link or junction.
+/// Two entries that would write the same file get a deterministic `~N`
+/// suffix, in the order the entries were extracted.
+pub struct Target {
+    root: PathBuf,
+    canonical_root: PathBuf,
+    used: std::collections::HashMap<PathBuf, usize>,
+}
+
+impl Target {
+    /// Creates `root` and resolves it, so containment can be checked against
+    /// the real directory.
+    pub fn new(root: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(root)
+            .map_err(|err| format!("cannot create {}: {err}", root.display()))?;
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", root.display()))?;
+        Ok(Self {
+            root: root.to_path_buf(),
+            canonical_root,
+            used: std::collections::HashMap::new(),
+        })
+    }
+
+    /// The file to write for one entry, whose `components` are its canonical
+    /// path components after the root archive. Parent directories are created.
+    pub fn path_for(&mut self, components: &[String], fallback: &str) -> Result<PathBuf, String> {
+        let mut parts: Vec<String> = Vec::new();
+        for component in components {
+            for piece in component.split(['/', '\\']) {
+                if piece.is_empty() || piece == "." {
+                    continue;
+                }
+                parts.push(sanitize(piece));
+            }
+        }
+        if parts.is_empty() {
+            parts.push(sanitize(fallback));
+        }
+        let (file, parents) = parts.split_last().expect("at least one component");
+        let mut path = self.root.clone();
+        for parent in parents {
+            path.push(parent);
+        }
+        self.create_contained(&path)?;
+        let mut candidate = path.join(file);
+        candidate = self.unique(candidate);
+        if let Some(parent) = candidate.parent() {
+            self.create_contained(parent)?;
+        }
+        Ok(candidate)
+    }
+
+    /// Creates `directory` and refuses it if it resolves outside the root.
+    fn create_contained(&self, directory: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(directory)
+            .map_err(|err| format!("cannot create {}: {err}", directory.display()))?;
+        let canonical = directory
+            .canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", directory.display()))?;
+        if !canonical.starts_with(&self.canonical_root) {
+            return Err(format!(
+                "{} resolves outside {}; refusing to write through it",
+                directory.display(),
+                self.root.display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Adds a deterministic occurrence suffix when two entries write the same
+    /// file name.
+    fn unique(&mut self, path: PathBuf) -> PathBuf {
+        let count = self
+            .used
+            .entry(path.clone())
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+        if *count == 1 {
+            return path;
+        }
+        let occurrence = *count;
+        let stem = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let extension = path
+            .extension()
+            .map(|extension| format!(".{}", extension.to_string_lossy()))
+            .unwrap_or_default();
+        let candidate = path.with_file_name(format!("{stem}~{occurrence}{extension}"));
+        self.used.entry(candidate.clone()).or_insert(1);
+        candidate
+    }
+}
+
+/// Replaces everything an archive name must not contribute to a filesystem
+/// path. The result is never empty, never `.` or `..`, and never a Windows
+/// device name.
+fn sanitize(component: &str) -> String {
+    let trimmed = component.trim();
+    let mut cleaned = String::with_capacity(trimmed.len());
+    for character in trimmed.chars() {
+        let invalid = character.is_control()
+            || matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            );
+        cleaned.push(if invalid { '_' } else { character });
+    }
+    let cleaned = cleaned.trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return "_".to_string();
+    }
+    // A Windows device name is reserved with or without an extension.
+    let stem = cleaned
+        .split_once('.')
+        .map_or(cleaned.as_str(), |(stem, _)| stem)
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    let cleaned = if reserved {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    };
+    // Windows path components are limited to 255 code units; keep a margin.
+    const MAX: usize = 120;
+    if cleaned.chars().count() <= MAX {
+        cleaned
+    } else {
+        cleaned.chars().take(MAX).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_name_cannot_escape_the_target() {
+        assert_eq!(sanitize(".."), "_");
+        assert_eq!(sanitize("../etc/passwd"), ".._etc_passwd");
+        assert_eq!(sanitize("a\\b"), "a_b");
+        assert_eq!(sanitize("C:evil"), "C_evil");
+        assert_eq!(sanitize(""), "_");
+        assert_eq!(sanitize("CON"), "_CON");
+        assert_eq!(sanitize("lpt1.txt"), "_lpt1.txt");
+        assert_eq!(sanitize("name. "), "name");
+    }
+
+    #[test]
+    fn colliding_names_get_a_deterministic_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = Target::new(dir.path()).unwrap();
+        let first = target
+            .path_for(&["a".to_string(), "x.bin".to_string()], "x")
+            .unwrap();
+        let second = target
+            .path_for(&["a".to_string(), "x.bin".to_string()], "x")
+            .unwrap();
+        assert_eq!(first, dir.path().join("a").join("x.bin"));
+        assert_eq!(second, dir.path().join("a").join("x~2.bin"));
+        assert!(first.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn an_empty_selection_still_gets_a_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut target = Target::new(dir.path()).unwrap();
+        let path = target.path_for(&[], "entry").unwrap();
+        assert_eq!(path, dir.path().join("entry"));
+    }
 }

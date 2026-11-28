@@ -1,6 +1,8 @@
 //! CLI stability tests for `archive probe`. Synthetic PE and archive bytes
 //! only; no game file is used.
 
+mod common;
+
 use std::process::{Command, Output};
 
 fn lforge(args: &[&str]) -> Output {
@@ -10,52 +12,12 @@ fn lforge(args: &[&str]) -> Output {
         .expect("failed to run lforge")
 }
 
-fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
-    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+fn minimal_pe() -> Vec<u8> {
+    common::minimal_pe()
 }
 
 fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn align(value: usize, to: usize) -> usize {
-    value.div_ceil(to) * to
-}
-
-/// A minimal PE32+ image with one read-only section.
-fn minimal_pe() -> Vec<u8> {
-    let optional_start = 0x58usize;
-    let optional_size = 0xF0usize;
-    let table_start = optional_start + optional_size;
-    let raw = align(table_start + 40, 0x200);
-    let mut bytes = vec![0u8; raw + 0x200];
-    bytes[0..2].copy_from_slice(b"MZ");
-    put_u32(&mut bytes, 0x3C, 0x40);
-    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
-    put_u16(&mut bytes, 0x44, 0x8664);
-    put_u16(&mut bytes, 0x46, 1);
-    put_u16(&mut bytes, 0x54, optional_size as u16);
-    put_u16(&mut bytes, 0x56, 0x0022);
-    put_u16(&mut bytes, optional_start, 0x20B);
-    put_u64(&mut bytes, optional_start + 24, 0x1_4000_0000);
-    put_u32(&mut bytes, optional_start + 32, 0x1000);
-    put_u32(&mut bytes, optional_start + 36, 0x200);
-    put_u32(&mut bytes, optional_start + 56, 0x2000);
-    put_u16(&mut bytes, optional_start + 68, 3);
-    put_u32(&mut bytes, optional_start + 108, 0);
-
-    let section = table_start;
-    bytes[section..section + 8].copy_from_slice(b".rdata\0\0");
-    put_u32(&mut bytes, section + 8, 0x200);
-    put_u32(&mut bytes, section + 12, 0x1000);
-    put_u32(&mut bytes, section + 16, 0x200);
-    put_u32(&mut bytes, section + 20, 0x200);
-    put_u32(&mut bytes, section + 36, 0x4000_0040);
-    bytes
 }
 
 /// A header that selects no static pass.
@@ -88,6 +50,7 @@ fn probe_json_is_stable_without_a_static_pass() {
     let archive = write(&not_applicable_archive());
     let executable = write(&minimal_pe());
     let output = lforge(&[
+        "debug",
         "archive",
         "probe",
         path(&archive),
@@ -132,6 +95,7 @@ fn probe_reports_an_unsupported_executable() {
     let archive = write(&not_applicable_archive());
     let executable = write(b"not a PE image");
     let output = lforge(&[
+        "debug",
         "archive",
         "probe",
         path(&archive),

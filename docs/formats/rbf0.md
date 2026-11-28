@@ -114,7 +114,7 @@ commands.
 
 ```text
 lforge archive inspect <archive> --enter row:N --row R --metadata-output doc.json
-lforge archive inspect <archive> --enter row:N --row R --metadata-output doc.xml --metadata-xml
+lforge debug archive inspect <archive> --enter row:N --row R --metadata-output doc.xml --metadata-xml
 ```
 
 `--enter` reaches a nested archive, `--row` selects the row, and the canonical
@@ -122,7 +122,7 @@ resource path in `source.resource` is unchanged by the format. The export names
 its format and status in `source`, and the document carries the format's own
 schema id, so an RBF0 export is never mistaken for a PSIN one.
 
-`lforge archive inspect` without `--metadata-output` reports the same summary it
+`lforge debug archive inspect` without `--metadata-output` reports the same summary it
 always has: header form, name count, element count, depth, value tokens per
 class, string statistics and name digests. It does not print names or text.
 
@@ -258,7 +258,7 @@ collides.
 
 So RBF0 text is a real but small source of `PSIN` name candidates: it
 contributes the shared field vocabulary, not the schema names. The harvest that
-already reads RBF0 as verified text (`lforge names`) is unchanged and still the
+already reads RBF0 as verified text (`lforge debug names`) is unchanged and still the
 right place for a broader attempt.
 
 ## Exporter-relevant findings

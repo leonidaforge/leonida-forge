@@ -518,3 +518,55 @@ pub fn zip_entries(files: &[(&str, &[u8])]) -> Vec<u8> {
         .collect();
     zip_with_entries(&entries)
 }
+
+/// A minimal PE32+ image with one read-only section.
+///
+/// It is a valid executable view but carries no metadata key provider. Native
+/// table access on an archive whose metadata is not processed does not use the
+/// provider, so this file exercises the `--exe` path without a game file.
+pub fn minimal_pe() -> Vec<u8> {
+    let optional_start = 0x58usize;
+    let optional_size = 0xF0usize;
+    let table_start = optional_start + optional_size;
+    let raw = align(table_start + 40, 0x200);
+    let mut bytes = vec![0u8; raw + 0x200];
+    bytes[0..2].copy_from_slice(b"MZ");
+    put_u32(&mut bytes, 0x3C, 0x40);
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    put_u16(&mut bytes, 0x44, 0x8664);
+    put_u16(&mut bytes, 0x46, 1);
+    put_u16(&mut bytes, 0x54, optional_size as u16);
+    put_u16(&mut bytes, 0x56, 0x0022);
+    put_u16(&mut bytes, optional_start, 0x20B);
+    put_u64(&mut bytes, optional_start + 24, 0x1_4000_0000);
+    put_u32(&mut bytes, optional_start + 32, 0x1000);
+    put_u32(&mut bytes, optional_start + 36, 0x200);
+    put_u32(&mut bytes, optional_start + 56, 0x2000);
+    put_u16(&mut bytes, optional_start + 68, 3);
+    put_u32(&mut bytes, optional_start + 108, 0);
+
+    let section = table_start;
+    bytes[section..section + 8].copy_from_slice(b".rdata\0\0");
+    put_u32(&mut bytes, section + 8, 0x200);
+    put_u32(&mut bytes, section + 12, 0x1000);
+    put_u32(&mut bytes, section + 16, 0x200);
+    put_u32(&mut bytes, section + 20, 0x200);
+    put_u32(&mut bytes, section + 36, 0x4000_0040);
+    bytes
+}
+
+fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
+    bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn align(value: usize, to: usize) -> usize {
+    value.div_ceil(to) * to
+}

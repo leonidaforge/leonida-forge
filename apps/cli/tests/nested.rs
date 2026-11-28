@@ -53,7 +53,7 @@ fn json(output: &Output) -> Value {
 }
 
 fn inspect(archive: &Path, extra: &[&str]) -> Value {
-    let mut args = vec!["archive", "inspect", archive.to_str().unwrap()];
+    let mut args = vec!["debug", "archive", "inspect", archive.to_str().unwrap()];
     args.extend_from_slice(extra);
     args.push("--json");
     json(&lforge(&args))
@@ -195,6 +195,7 @@ fn an_inner_rpf9_with_processed_metadata_requires_authentication() {
     // The inner archive needs its metadata authenticated before the second
     // row selector can be resolved.
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -207,7 +208,7 @@ fn an_inner_rpf9_with_processed_metadata_requires_authentication() {
     ]);
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("requires --executable"),
+        stderr(&output).contains("requires --exe"),
         "{}",
         stderr(&output)
     );
@@ -223,6 +224,7 @@ fn a_malformed_inner_archive_is_reported() {
     let path = write(temp.path(), "outer.rpf", &outer);
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -245,6 +247,7 @@ fn a_payload_that_is_not_an_archive_cannot_be_entered() {
     let outer = rpf9(&[rbf0(10)]);
     let path = write(temp.path(), "outer.rpf", &outer);
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -268,6 +271,7 @@ fn a_selector_must_match_the_current_container() {
     let zip = write(temp.path(), "outer.zip", &zip(&[("leaf", &rbf0(12))]));
 
     let rpf_zip = lforge(&[
+        "debug",
         "archive",
         "inspect",
         rpf.to_str().unwrap(),
@@ -284,6 +288,7 @@ fn a_selector_must_match_the_current_container() {
     );
 
     let zip_row = lforge(&[
+        "debug",
         "archive",
         "inspect",
         zip.to_str().unwrap(),
@@ -299,7 +304,14 @@ fn a_selector_must_match_the_current_container() {
         stderr(&zip_row)
     );
 
-    let bad_row = lforge(&["archive", "inspect", rpf.to_str().unwrap(), "--row", "9"]);
+    let bad_row = lforge(&[
+        "debug",
+        "archive",
+        "inspect",
+        rpf.to_str().unwrap(),
+        "--row",
+        "9",
+    ]);
     assert!(!bad_row.status.success());
     assert!(
         stderr(&bad_row).contains("out of range"),
@@ -307,7 +319,14 @@ fn a_selector_must_match_the_current_container() {
         stderr(&bad_row)
     );
 
-    let bad_zip = lforge(&["archive", "inspect", zip.to_str().unwrap(), "--zip", "9"]);
+    let bad_zip = lforge(&[
+        "debug",
+        "archive",
+        "inspect",
+        zip.to_str().unwrap(),
+        "--zip",
+        "9",
+    ]);
     assert!(!bad_zip.status.success());
     assert!(
         stderr(&bad_zip).contains("out of range"),
@@ -315,7 +334,14 @@ fn a_selector_must_match_the_current_container() {
         stderr(&bad_zip)
     );
 
-    let bad_final = lforge(&["archive", "inspect", zip.to_str().unwrap(), "--row", "0"]);
+    let bad_final = lforge(&[
+        "debug",
+        "archive",
+        "inspect",
+        zip.to_str().unwrap(),
+        "--row",
+        "0",
+    ]);
     assert!(!bad_final.status.success());
     assert!(
         stderr(&bad_final).contains("--row selects an RPF9 row"),
@@ -380,6 +406,7 @@ fn a_payload_transform_is_reported_as_an_unsupported_decode() {
     let path = write(temp.path(), "outer.rpf", &assemble(&[row], &[]));
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -406,48 +433,149 @@ fn a_payload_transform_is_reported_as_an_unsupported_decode() {
 }
 
 #[test]
+fn ls_of_an_archive_entry_lists_its_contents() {
+    let temp = tempfile::tempdir().unwrap();
+    let inner = inner_archive(&[rbf0(20), rbf0(21)]);
+    let outer = rpf9(&[inner]);
+    let path = write(temp.path(), "outer.rpf", &outer);
+    let exe = executable(temp.path());
+    let listing = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]));
+    let child = listing["entries"][0]["path"]
+        .as_str()
+        .expect("the nested archive")
+        .to_string();
+    let nested = json(&lforge(&[
+        "archive",
+        "ls",
+        &child,
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(nested["archive"], child.as_str());
+    assert_eq!(nested["total"], 2);
+    assert_eq!(nested["access"]["mode"], "native");
+    let entry = nested["entries"][0]["path"].as_str().unwrap();
+    assert!(entry.starts_with(&format!("{child}!")), "{entry}");
+}
+
+/// An archive whose rows carry no archive type, so a recursive walk stops at
+/// its contents instead of trying to enter each one.
+fn inner_archive(rows: &[Vec<u8>]) -> Vec<u8> {
+    let specs: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let mut value = spec(row);
+            value.type_id = 255;
+            value
+        })
+        .collect();
+    assemble(&specs, &[])
+}
+
+/// A minimal executable beside the fixtures, so the native table is read.
+fn executable(dir: &Path) -> std::path::PathBuf {
+    let exe_dir = dir.join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    write_archive(&exe_dir, "game.exe", &common::minimal_pe())
+}
+
+fn only_file(dir: &Path) -> std::path::PathBuf {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                stack.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "one file, found {files:?}");
+    files.pop().unwrap()
+}
+
+#[test]
 fn extract_descends_into_a_nested_archive() {
     let temp = tempfile::tempdir().unwrap();
     let payload = rbf0(15);
-    let inner = rpf9(std::slice::from_ref(&payload));
+    let inner = inner_archive(std::slice::from_ref(&payload));
     let outer = rpf9(&[inner]);
     let path = write(temp.path(), "outer.rpf", &outer);
-    let out = temp.path().join("leaf.bin");
+    let exe = executable(temp.path());
 
+    // The child's canonical path is read out of a recursive listing and then
+    // passed straight back in.
+    let listing = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--recursive",
+        "--json",
+    ]));
+    let child = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["depth"] == 1)
+        .expect("a nested entry")
+        .clone();
+    let canonical = child["path"].as_str().unwrap();
+    assert!(canonical.matches('!').count() >= 2, "{canonical}");
+
+    let out = temp.path().join("out");
     let output = lforge(&[
         "archive",
         "extract",
-        path.to_str().unwrap(),
-        "--enter",
-        "row:0",
-        "--row",
-        "0",
+        canonical,
+        "--exe",
+        exe.to_str().unwrap(),
         "--output",
         out.to_str().unwrap(),
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(std::fs::read(&out).unwrap(), payload);
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), payload);
 }
 
 #[test]
 fn ls_descends_into_a_nested_archive() {
     let temp = tempfile::tempdir().unwrap();
-    let inner = rpf9(&[rbf0(16), rbf0(17)]);
+    let inner = inner_archive(&[rbf0(16), rbf0(17)]);
     let outer = rpf9(&[inner]);
     let path = write(temp.path(), "outer.rpf", &outer);
+    let exe = executable(temp.path());
 
     let document = json(&lforge(&[
         "archive",
         "ls",
         path.to_str().unwrap(),
-        "--enter",
-        "row:0",
+        "--exe",
+        exe.to_str().unwrap(),
+        "--recursive",
         "--json",
     ]));
-    assert_eq!(document["schema"], "leonida-forge.native-list/1");
-    assert_eq!(document["total"], 2);
-    assert_eq!(document["rows"][0]["row"], 0);
-    assert_eq!(document["rows"][1]["row"], 1);
+    assert_eq!(document["schema"], "leonida-forge.archive-list/2");
+    assert_eq!(document["access"]["mode"], "native");
+    assert_eq!(document["nested_archives"], 1);
+    assert_eq!(document["total"], 3);
+    let entries = document["entries"].as_array().unwrap();
+    assert_eq!(entries[0]["depth"], 0);
+    assert_eq!(entries[1]["depth"], 1);
+    assert_eq!(entries[2]["depth"], 1);
+    assert_eq!(entries[1]["provenance"], "native");
 }
 
 #[test]
@@ -476,6 +604,7 @@ fn duplicate_zip_names_stay_selectable_as_nested_archives() {
     assert_eq!(document["provenance"]["chain"][0]["selector"], "zip:1");
 
     let refused = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -518,7 +647,14 @@ fn a_malformed_central_directory_is_reported() {
     zip[at] = 0;
     let path = write(temp.path(), "broken.zip", &zip);
 
-    let output = lforge(&["archive", "inspect", path.to_str().unwrap(), "--zip", "0"]);
+    let output = lforge(&[
+        "debug",
+        "archive",
+        "inspect",
+        path.to_str().unwrap(),
+        "--zip",
+        "0",
+    ]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("ZIP"), "{}", stderr(&output));
 }

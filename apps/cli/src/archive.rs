@@ -1,247 +1,117 @@
-use std::collections::BTreeMap;
-use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
+//! `lforge archive`: the public archive command group.
+//!
+//! Every subcommand shares one access strategy, owned by the group's optional
+//! `--exe` argument. With a usable executable the native table of contents is
+//! resolved and authenticated first; without one, or when that resolution
+//! fails, entries are recovered from the data area. The commands differ only
+//! in what they do with the entries they find.
+//!
+//! Canonical paths are the entry identities everywhere: in listings, in search
+//! results, in diagnostics, and as the address every other command accepts.
 
-use clap::{ArgGroup, Subcommand};
-use lforge_rage9::Status;
-use lforge_rage9::resource::{Segment, Storage};
-use lforge_rage9::rpf::{self, Index, Origin, Progress, Resource};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use clap::{Args, Subcommand};
+use lforge_core::access::{
+    self, Archive, ArchiveEntry, Authentication, Mode, NestedLimits, Provenance,
+};
+use lforge_core::resource::{self, ResourcePath};
 use serde_json::{Value, json};
 
-use crate::{extract, metadata, recover, rows};
+use crate::CliError;
+use crate::context::Context;
+use crate::output::{self, Target};
 
-/// How the contents of an RPF9 archive are obtained, for users who expect a
-/// file listing.
-const RECOVERY_NOTE: &str = "The table of contents is encrypted and is not read. Entries are zlib \
-     streams recovered from the data area; they have no original names or paths.";
+/// The schema of an `archive info` document.
+const INFO_SCHEMA: &str = "leonida-forge.archive-info/2";
+/// The schema of an `archive ls` document.
+const LIST_SCHEMA: &str = "leonida-forge.archive-list/2";
+/// The schema of an `archive search` document.
+const SEARCH_SCHEMA: &str = "leonida-forge.archive-search/2";
+/// The schema of an `archive inspect` document.
+const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/2";
+/// The schema of an `archive extract` report.
+const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/2";
 
-const NOTHING_RECOVERED: &str = "No zlib streams were found, so no entries can be listed. This does not mean the archive is empty.";
+/// The largest payload one extraction writes.
+const MAX_OUTPUT: u64 = output::MAX_OUTPUT;
+/// The largest payload one inspection decodes.
+const MAX_INSPECT: u64 = 512 * 1024 * 1024;
+/// The most nested archives one traversal opens.
+const MAX_NESTED_ARCHIVES: usize = 4096;
 
-/// The schema of an `archive info` document. Version 1 is the first version
-/// with an explicit identifier; its `kind` values use the corrected names,
-/// including `psin` where earlier builds said `pso`.
-const INFO_SCHEMA: &str = "leonida-forge.archive-info/1";
-/// The schema of an `archive list` document, with the same kind naming.
-const LIST_SCHEMA: &str = "leonida-forge.archive-list/1";
+/// Why recovery cannot be treated as a complete inventory.
+const RECOVERY_LIMITATION: &str = "recovery reads the archive's data area, so it cannot find every \
+     original entry; it does not establish authenticity";
 
-/// Resource streams are only listed after they inflated completely.
-const TRANSPORT_NOTE: &str = "every stream inflated completely with a valid checksum";
+/// The options the whole archive group shares.
+///
+/// The executable belongs to the group, not to an individual subcommand, so
+/// every archive operation is configured the same way.
+#[derive(Args)]
+pub struct GroupOptions {
+    /// A local GTA VI executable. When supplied, the native table of contents
+    /// is resolved and authenticated before any recovery is attempted.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub exe: Option<PathBuf>,
+    /// The directory in which a bare archive file name in a canonical path is
+    /// found
+    #[arg(long, global = true, value_name = "DIR")]
+    pub root: Option<PathBuf>,
+    /// Neither read nor write the recovery index cache
+    #[arg(long, global = true)]
+    pub no_cache: bool,
+    /// A name table or LUT used to resolve entry names. Repeatable
+    #[arg(long = "name-file", global = true, value_name = "FILE")]
+    pub name_files: Vec<PathBuf>,
+}
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Print archive metadata and a summary of the recovered entries
+    /// Show an archive's format, size and access mode, or one entry's metadata
     Info {
-        file: PathBuf,
-        /// Neither read nor write the index cache
-        #[arg(long)]
-        no_cache: bool,
+        /// An archive file, or a canonical entry path
+        path: String,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// List recovered entries and unrecovered regions
-    List {
-        file: PathBuf,
-        /// Neither read nor write the index cache
-        #[arg(long)]
-        no_cache: bool,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the pages and checks of one reconstructed resource
-    Resource {
-        file: PathBuf,
-        /// The resource id, or the id of one of its pages
-        #[arg(value_parser = lforge_binary::parse_offset)]
-        id: u64,
-        /// Neither read nor write the index cache
-        #[arg(long)]
-        no_cache: bool,
-        /// Walk the drawable structure of the reconstructed segments
-        #[arg(long)]
-        drawable: bool,
-        /// Read the reconstructed segments as a texture dictionary
-        #[arg(long)]
-        dictionary: bool,
-        /// With `--dictionary`, show one record in full
-        #[arg(long, requires = "dictionary")]
-        record: Option<u32>,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the table of contents and its entries. Processed metadata is
-    /// authenticated with a compatible executable before its entries are used
-    Metadata {
-        file: PathBuf,
-        /// List the entries
-        #[arg(long)]
-        entries: bool,
-        /// List at most this many entries
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        /// A local name table: candidate paths, `hash64:HASH<TAB>name` and
-        /// `key32:HASH<TAB>name` mappings, or a `.lut` file. Repeatable.
-        /// Defaults to `<archive>.names.txt` next to the archive when it exists.
-        /// The built-in LUTs are always applied, and a `rpf9-hash64.lut` or
-        /// `rpf9-key32.lut` beside the executable is read as well
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// The archive's own path, whose directory is the mount prefix
-        #[arg(long, conflicts_with = "mount_prefix", requires = "candidates")]
-        archive_path: Option<String>,
-        /// The prefix the archive is mounted at, ending in a slash or backslash
-        #[arg(long, requires = "candidates")]
-        mount_prefix: Option<String>,
-        /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32].
-        /// Only rpf=0:hash64 is built in
-        #[arg(long = "extension", value_parser = metadata::parse_extension, requires = "candidates")]
-        extensions: Vec<metadata::Extension>,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Probe the static cipher and A table with a local executable. The
-    /// archive is read only, and no signature is verified
-    Probe {
-        file: PathBuf,
-        /// The executable to recognize the key provider in
-        #[arg(long)]
-        executable: PathBuf,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Export one native table-of-contents entry, decoded where supported
-    Extract {
-        file: PathBuf,
-        /// Descend into an archive stored in the previous one: `row:N` for a
-        /// native RPF9 row, `zip:N` for a ZIP entry. Repeatable
-        #[arg(long = "enter", value_name = "SELECTOR")]
-        enters: Vec<crate::nested::Selector>,
-        /// The row index of the entry, as `archive metadata --entries` lists
-        /// it, in the archive reached by the last `--enter`
-        #[arg(long)]
-        row: u32,
-        /// Where to write the entry's contents
-        #[arg(long)]
-        output: PathBuf,
-        /// Replace the output file if it already exists
-        #[arg(long)]
-        overwrite: bool,
-        /// The largest decoded output written for this operation
-        #[arg(long, default_value_t = crate::output::MAX_OUTPUT)]
-        max_output_bytes: u64,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-    },
-    /// Inspect the decoded contents of one native row or ZIP entry in a
-    /// recognised format, without extracting it to a file
-    Inspect {
-        file: PathBuf,
-        /// Descend into an archive stored in the previous one: `row:N` for a
-        /// native RPF9 row, `zip:N` for a ZIP entry. Repeatable
-        #[arg(long = "enter", value_name = "SELECTOR")]
-        enters: Vec<crate::nested::Selector>,
-        /// The row index of the entry in the last archive. Without `--enter`
-        /// and `--zip`, row 0 is read; with `--enter`, a missing selection
-        /// inspects the entered archive itself
-        #[arg(long, conflicts_with = "zip")]
-        row: Option<u32>,
-        /// The ZIP entry index in the last archive
-        #[arg(long, value_name = "INDEX", conflicts_with = "row")]
-        zip: Option<usize>,
-        /// Inspect the bytes as stored instead of the decoded payload
-        #[arg(long)]
-        raw: bool,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// Records and entries included in the report
-        #[arg(long, default_value_t = crate::inspect::DEFAULT_SAMPLE)]
-        sample: usize,
-        /// Read every block's storage class instead of the first sample
-        #[arg(long)]
-        blocks: bool,
-        /// Decode every decodable block and report what fails
-        #[arg(long)]
-        verify: bool,
-        /// A local name table used to name metadata structure and field
-        /// hashes. Repeatable. Defaults to `<archive>.names.txt` when it
-        /// exists, and the built-in tables always apply
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// Write the decoded metadata document of the selected row here
-        #[arg(long = "metadata-output")]
-        metadata_output: Option<PathBuf>,
-        /// Write the metadata document as XML instead of JSON
-        #[arg(long = "metadata-xml", requires = "metadata_output")]
-        metadata_xml: bool,
-        /// Replace the metadata document if it already exists
-        #[arg(long, requires = "metadata_output")]
-        overwrite: bool,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// List the authenticated native rows of one archive as stable records,
-    /// with resolved names, type, extension and readability
+    /// List entries, a folder inside an archive, or nested archives
     Ls {
-        file: PathBuf,
-        /// Descend into an archive stored in the previous one before listing
-        /// its rows: `row:N` for a native RPF9 row, `zip:N` for a ZIP entry
-        #[arg(long = "enter", value_name = "SELECTOR")]
-        enters: Vec<crate::nested::Selector>,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
+        /// An archive file, or a canonical folder path inside one
+        path: String,
+        /// Enter archives stored in the selection and list their entries too
         #[arg(long)]
-        executable: Option<PathBuf>,
-        /// A local name table, or a `.lut` file. Defaults to
-        /// `<archive>.names.txt` when it exists. The built-in LUTs always apply
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// The first row to list
+        recursive: bool,
+        /// The deepest archive level a recursive listing enters
+        #[arg(long, default_value_t = 8)]
+        depth: usize,
+        /// The first entry to show
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// The most rows to list
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
+        /// The most entries to show
+        #[arg(long)]
+        limit: Option<usize>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Search authenticated native rows by name, key, type, extension,
-    /// readability or archive, in one archive or a directory of archives
+    /// Search entries by name, path, hash, type, extension or readability
     Search {
-        /// An .rpf file or a directory searched recursively for .rpf files
-        path: PathBuf,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// A local name table, or a `.lut` file. Defaults to
-        /// `<archive>.names.txt` when it exists. The built-in LUTs always apply
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// A case-insensitive substring of a resolved name
+        /// An .rpf file, or a directory searched recursively for .rpf files
+        #[arg(value_name = "PATH")]
+        target: PathBuf,
+        /// A case-insensitive substring of an entry name
         #[arg(long)]
         name: Option<String>,
+        /// A case-insensitive substring of a canonical path
+        #[arg(long)]
+        path: Option<String>,
         /// A stored hash64 (16 hexadecimal digits) or key32 (8 digits)
-        #[arg(long, value_parser = rows::parse_hash)]
+        #[arg(long, value_parser = crate::rows::parse_hash)]
         hash: Option<lforge_rage9::rpf::names::Key>,
-        /// A type ID
+        /// An RPF9 type id
         #[arg(long = "type", value_name = "TYPE")]
         type_id: Option<u8>,
         /// A confirmed extension, without the dot
@@ -250,1448 +120,1010 @@ pub enum Command {
         /// Whether the payload is readable: true or false
         #[arg(long, value_name = "BOOL", value_parser = clap::value_parser!(bool))]
         readable: Option<bool>,
-        /// Whether the row carries the payload transform: true or false
-        #[arg(long, value_name = "BOOL", value_parser = clap::value_parser!(bool))]
-        transformed: Option<bool>,
-        /// A case-insensitive substring of an archive's path under the search
-        /// root, or of the chain a nested archive was reached through
+        /// A case-insensitive substring of an archive's canonical path
         #[arg(long)]
         archive: Option<String>,
+        /// Enter archives stored inside an archive and search their entries too
+        #[arg(long)]
+        recursive: bool,
+        /// The deepest archive level a recursive search enters
+        #[arg(long, default_value_t = 8)]
+        depth: usize,
+        /// The first match to show
         #[arg(long, default_value_t = 0)]
         offset: usize,
+        /// The most matches to show
         #[arg(long, default_value_t = 100)]
         limit: usize,
-        #[arg(long, default_value_t = 32)]
-        max_depth: usize,
-        /// Archives opened, roots included
-        #[arg(long, default_value_t = 4096)]
-        max_archives: usize,
-        /// Enter archives stored inside an archive, and search their rows too
-        #[arg(long)]
-        recursive: bool,
-        /// The largest archive stored inside one row that may be entered
-        #[arg(long, default_value_t = 2 * 1024 * 1024 * 1024)]
-        max_nested_bytes: u64,
-        /// The temporary storage a search may use for nested archives
-        #[arg(long, default_value_t = 64 * 1024 * 1024 * 1024)]
-        max_spool_bytes: u64,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Export a deterministic manifest of the native rows of one archive
-    Manifest {
-        file: PathBuf,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
+    /// Inspect the decoded contents of one entry, without extracting it
+    Inspect {
+        /// A canonical entry path
+        path: String,
+        /// Inspect the bytes as stored instead of the decoded payload
         #[arg(long)]
-        executable: Option<PathBuf>,
-        /// A local name table, or a `.lut` file. Defaults to
-        /// `<archive>.names.txt` when it exists. The built-in LUTs always apply
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// json (one document) or jsonl (a header, then one row per line)
-        #[arg(long, default_value = "json")]
-        format: String,
-        /// Where to write the manifest. Defaults to standard output
+        raw: bool,
+        /// Records and entries included in the report
+        #[arg(long, default_value_t = lforge_core::inspect::DEFAULT_SAMPLE)]
+        sample: usize,
+        /// Read every block's storage class instead of the first sample
         #[arg(long)]
-        output: Option<PathBuf>,
-        /// Replace the output file if it already exists
+        blocks: bool,
+        /// Decode every decodable block and report what failed
         #[arg(long)]
-        overwrite: bool,
-    },
-    /// Inventory the entries of supported archives as a deterministic,
-    /// machine-readable manifest, optionally descending into nested archives
-    Inventory {
-        /// An archive file, or a directory searched recursively for .rpf and
-        /// .zip files
-        path: PathBuf,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// A local name table, or a `.lut` file. The built-in LUTs always apply
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// Enter archives stored inside an archive, recognised from content
-        #[arg(long)]
-        recursive: bool,
-        /// jsonl (a header, then one record per line, then a summary) or json
-        /// (one document)
-        #[arg(long, value_parser = crate::inventory::OutputFormat::parse, default_value = "jsonl")]
-        format: crate::inventory::OutputFormat,
-        /// Where to write the inventory. Defaults to standard output
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Replace the output file if it already exists
-        #[arg(long)]
-        overwrite: bool,
-        /// Archives in a chain, counting the root
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_depth)]
-        max_depth: usize,
-        /// Archives opened, roots included
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_archives)]
-        max_archives: u64,
-        /// Entries recorded, all archives included
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_entries)]
-        max_entries: u64,
-        /// Largest payload decoded into temporary storage
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_entry_bytes)]
-        max_entry_bytes: u64,
-        /// Total payload bytes decoded into temporary storage
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_decoded_bytes)]
-        max_decoded_bytes: u64,
-        /// Temporary storage held on one chain
-        #[arg(long, default_value_t = crate::inventory::Limits::default().max_temp_bytes)]
-        max_temp_bytes: u64,
-        /// Only emit entries whose recognised content format has this id
-        #[arg(long = "content-format")]
-        content_format: Option<String>,
-        /// Only emit entries of this RPF9 type id
-        #[arg(long = "type", value_name = "TYPE")]
-        type_id: Option<u8>,
-        /// Only emit entries whose name or resolved name contains this text
-        #[arg(long)]
-        name: Option<String>,
-        /// Only emit entries with this stored hash64 or key32
-        #[arg(long, value_parser = rows::parse_hash)]
-        hash: Option<lforge_rage9::rpf::names::Key>,
-        /// Only emit entries whose payload is readable: true or false
-        #[arg(long, value_name = "BOOL", value_parser = clap::value_parser!(bool))]
-        readable: Option<bool>,
-        /// Only emit entries stopped at this failure stage
-        #[arg(long = "failure-stage")]
-        failure_stage: Option<String>,
-        /// Only emit entries in an archive nested this many levels under the
-        /// root
-        #[arg(long)]
-        depth: Option<usize>,
-    },
-    /// Count every entry of every reachable RPF9 archive by its classification
-    Census {
-        /// An archive file, or a directory searched recursively for .rpf files
-        path: PathBuf,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// Enter archives stored inside an archive
-        #[arg(long)]
-        recursive: bool,
-        /// Classify from metadata only, reading no payload
-        #[arg(long)]
-        metadata_only: bool,
-        /// Also write one record per entry
-        #[arg(long)]
-        entries: bool,
-        /// Samples kept per combination
-        #[arg(long, default_value_t = 3)]
-        samples: usize,
-        /// Where to write the census. Defaults to standard output
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Replace the output file if it already exists
-        #[arg(long)]
-        overwrite: bool,
-        /// Archives in a chain, counting the root
-        #[arg(long, default_value_t = 8)]
-        max_depth: usize,
-        /// Archives opened, roots included
-        #[arg(long, default_value_t = 4096)]
-        max_archives: u64,
-        /// Entries classified
-        #[arg(long, default_value_t = 2000000u64)]
-        max_entries: u64,
-        /// Largest nested archive copied to temporary storage
-        #[arg(long, default_value_t = 2147483648u64)]
-        max_nested_bytes: u64,
-        /// Total bytes copied to temporary storage
-        #[arg(long, default_value_t = 68719476736u64)]
-        max_spool_bytes: u64,
-        /// A journal of completed archives, so an interrupted run resumes
-        #[arg(long)]
-        journal: Option<PathBuf>,
-        /// Binds the journal to one build, mode, rule set and limit set
-        #[arg(long, default_value = "")]
-        journal_identity: String,
-        /// The name to report a single archive under, normally its path
-        /// relative to the installation. Every sample chain starts with it
-        #[arg(long)]
-        root_name: Option<String>,
-    },
-    /// Print the engine's type-to-extension registry for all 256 ids
-    Registry {
+        verify: bool,
         /// Print as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Verify every entry of one chunk encoding by decoding it in full and
-    /// hashing the result
-    Verify {
-        /// An archive file, or a directory searched recursively for .rpf files
-        path: PathBuf,
-        /// The name to report a single archive under, normally its
-        /// installation-relative path
+    /// Extract one entry, a folder subtree, or every entry of an archive
+    Extract {
+        /// The canonical paths to extract
+        #[arg(required = true)]
+        paths: Vec<String>,
+        /// The directory the files are written into
         #[arg(long)]
-        root_name: Option<String>,
-        /// Descend into an archive stored in the previous one before verifying
-        /// its rows: `row:N` for a native RPF9 row
-        #[arg(long = "enter", value_name = "SELECTOR")]
-        enters: Vec<crate::nested::Selector>,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long)]
-        executable: Option<PathBuf>,
-        /// The chunk encoding to decode in full
-        #[arg(long, default_value_t = 4)]
-        encoding: u8,
-        /// A stored representation to select instead of --encoding
-        #[arg(long, value_name = "STORAGE", value_parser = [
-            "chunked-2", "chunked-3", "chunked-4", "raw-deflate", "stored"
-        ])]
-        storage: Option<String>,
-        /// Only rows with this payload-transform state
-        #[arg(long, value_name = "BOOL")]
-        transform: Option<bool>,
-        /// Enter archives stored inside an archive
+        output: PathBuf,
+        /// Enter archives stored in the selection and extract their entries too
         #[arg(long)]
         recursive: bool,
-        /// Where to write the record stream. Defaults to standard output
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Replace the output file if it already exists
+        /// Replace an existing file instead of refusing to write it
         #[arg(long)]
         overwrite: bool,
-        /// Archives in a chain, counting the root
-        #[arg(long, default_value_t = crate::verify::Limits::default().max_depth)]
-        max_depth: usize,
-        /// Archives opened, roots included
-        #[arg(long, default_value_t = crate::verify::Limits::default().max_archives)]
-        max_archives: u64,
-        /// Entries examined, all archives included
-        #[arg(long, default_value_t = crate::verify::Limits::default().max_entries)]
-        max_entries: u64,
-        /// Largest nested archive copied to temporary storage
-        #[arg(long, default_value_t = crate::verify::Limits::default().max_nested_bytes)]
-        max_nested_bytes: u64,
-        /// Total bytes copied to temporary storage
-        #[arg(long, default_value_t = crate::verify::Limits::default().max_spool_bytes)]
-        max_spool_bytes: u64,
-    },
-    /// List scan-recovery candidates, or export one of them. These are entries
-    /// recovered from the data area, not native table-of-contents entries
-    #[command(group(
-        ArgGroup::new("recover_mode").required(true).args(["list", "id"])
-    ))]
-    Recover {
-        file: PathBuf,
-        /// List the recovery candidates
-        #[arg(long, conflicts_with_all = ["output", "overwrite"])]
-        list: bool,
-        /// Export the candidate with this id, its archive offset as
-        /// `recover --list` reports it
-        #[arg(long, value_parser = lforge_binary::parse_offset, requires = "output")]
-        id: Option<u64>,
-        /// Where to write the exported candidate
-        #[arg(long, requires = "id")]
-        output: Option<PathBuf>,
-        /// Replace the output file if it already exists
-        #[arg(long, requires = "id")]
-        overwrite: bool,
-        /// Neither read nor write the index cache
+        /// Write the stored bytes instead of the decoded payload
         #[arg(long)]
-        no_cache: bool,
-        /// Print the candidate list as JSON
+        raw: bool,
+        /// Print the machine-readable report
         #[arg(long)]
         json: bool,
     },
 }
 
-pub fn run(command: Command) -> Result<(), String> {
+pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
+    let context = Context::new(
+        options.exe.as_deref(),
+        options.root.as_deref(),
+        options.no_cache,
+    )?;
+    let names = &options.name_files;
     match command {
-        Command::Info {
-            file,
-            no_cache,
-            json,
-        } => info(&file, no_cache, json),
-        Command::List {
-            file,
-            no_cache,
-            json,
-        } => list(&file, no_cache, json),
-        Command::Resource {
-            file,
-            id,
-            no_cache,
-            drawable,
-            dictionary,
-            record,
-            json,
-        } => resource(&file, id, no_cache, drawable, dictionary, record, json),
-        Command::Registry { json } => crate::registry::run(json),
-        Command::Verify {
+        Command::Info { path, json } => info(&context, names, &path, json),
+        Command::Ls {
             path,
-            root_name,
-            enters,
-            executable,
-            encoding,
-            storage,
-            transform,
             recursive,
-            output,
-            overwrite,
-            max_depth,
-            max_archives,
-            max_entries,
-            max_nested_bytes,
-            max_spool_bytes,
-        } => {
-            let cancel = AtomicBool::new(false);
-            crate::verify::run(
-                &crate::verify::Options {
-                    path,
-                    root_name,
-                    enters,
-                    executable,
-                    encoding,
-                    storage: storage
-                        .as_deref()
-                        .map(|value| {
-                            crate::verify::Storage::parse(value)
-                                .ok_or_else(|| format!("unknown storage {value}"))
-                        })
-                        .transpose()?,
-                    transform,
-                    recursive,
-                    output,
-                    overwrite,
-                    limits: crate::verify::Limits {
-                        max_depth,
-                        max_archives,
-                        max_entries,
-                        max_nested_bytes,
-                        max_spool_bytes,
-                    },
-                },
-                &cancel,
-            )
-        }
-        Command::Census {
-            path,
-            executable,
-            recursive,
-            metadata_only,
-            entries,
-            samples,
-            output,
-            overwrite,
-            max_depth,
-            max_archives,
-            max_entries,
-            max_nested_bytes,
-            max_spool_bytes,
-            journal,
-            journal_identity,
-            root_name,
-        } => {
-            let cancel = AtomicBool::new(false);
-            crate::census::run(
-                &crate::census::Options {
-                    path,
-                    root_name,
-                    executable,
-                    recursive,
-                    metadata_only,
-                    entries,
-                    samples,
-                    output,
-                    overwrite,
-                    limits: crate::census::Limits {
-                        max_depth,
-                        max_archives,
-                        max_entries,
-                        max_nested_bytes,
-                        max_spool_bytes,
-                    },
-                    journal,
-                    journal_identity,
-                },
-                &cancel,
-            )
-        }
-        Command::Metadata {
-            file,
-            entries,
+            depth,
+            offset,
             limit,
-            candidates,
-            archive_path,
-            mount_prefix,
-            extensions,
-            executable,
             json,
-        } => metadata::run(
-            &file,
-            &metadata::Options {
-                entries,
-                limit,
-                candidates,
-                archive_path,
-                mount_prefix,
-                extensions,
-                executable,
-                json,
-            },
+        } => ls(
+            &context, names, &path, recursive, depth, offset, limit, json,
         ),
-        Command::Extract {
-            file,
-            enters,
-            row,
-            output,
-            overwrite,
-            max_output_bytes,
-            executable,
-        } => {
-            let cancel = AtomicBool::new(false);
-            let resolved = (!enters.is_empty())
-                .then(|| crate::nested::resolve(&file, executable.as_deref(), &enters, &cancel))
-                .transpose()?;
-            let path = resolved
-                .as_ref()
-                .map_or(file.as_path(), |r| r.path.as_path());
-            extract::run(
+        Command::Search {
+            target,
+            name,
+            path,
+            hash,
+            type_id,
+            extension,
+            readable,
+            archive,
+            recursive,
+            depth,
+            offset,
+            limit,
+            json,
+        } => search(
+            &context,
+            names,
+            &target,
+            &Filters {
+                name,
                 path,
-                row,
-                &output,
-                overwrite,
-                max_output_bytes,
-                executable.as_deref(),
-            )
-        }
+                hash,
+                type_id,
+                extension,
+                readable,
+                archive,
+            },
+            recursive,
+            depth,
+            offset,
+            limit,
+            json,
+        ),
         Command::Inspect {
-            file,
-            enters,
-            row,
-            zip,
+            path,
             raw,
-            executable,
             sample,
             blocks,
             verify,
-            candidates,
-            metadata_output,
-            metadata_xml,
-            overwrite,
             json,
-        } => crate::inspect::archive(
-            &file,
-            executable.as_deref(),
-            &enters,
-            &crate::inspect::Selection { row, zip, raw },
-            &crate::inspect::Options {
-                sample,
-                blocks,
-                verify,
-                texture: None,
-                output: None,
-                overwrite,
-                json,
-                names: candidates,
-                metadata_names: None,
-                metadata_output,
-                metadata_xml,
-            },
+        } => inspect(&context, names, &path, raw, sample, blocks, verify, json),
+        Command::Extract {
+            paths,
+            output,
+            recursive,
+            overwrite,
+            raw,
+            json,
+        } => extract(
+            &context, names, &paths, &output, recursive, overwrite, raw, json,
         ),
-        Command::Ls {
-            file,
-            enters,
-            executable,
-            candidates,
-            offset,
-            limit,
-            json,
-        } => {
-            let cancel = AtomicBool::new(false);
-            let resolved = (!enters.is_empty())
-                .then(|| crate::nested::resolve(&file, executable.as_deref(), &enters, &cancel))
-                .transpose()?;
-            let path = resolved.as_ref().map_or(file, |r| r.path.clone());
-            rows::run_ls(rows::LsOptions {
-                file: path,
-                executable,
-                candidates,
-                offset,
-                limit,
-                json,
-            })
-        }
-        Command::Search {
-            path,
-            executable,
-            candidates,
-            name,
-            hash,
-            type_id,
-            extension,
-            readable,
-            transformed,
-            archive,
-            offset,
-            limit,
-            max_depth,
-            max_archives,
-            recursive,
-            max_nested_bytes,
-            max_spool_bytes,
-            json,
-        } => rows::run_search(rows::SearchOptions {
-            path,
-            executable,
-            candidates,
-            name,
-            hash,
-            type_id,
-            extension,
-            readable,
-            transformed,
-            archive,
-            offset,
-            limit,
-            max_depth,
-            max_archives,
-            json,
-            recursive,
-            max_nested_bytes,
-            max_spool_bytes,
-        }),
-        Command::Manifest {
-            file,
-            executable,
-            candidates,
-            format,
-            output,
-            overwrite,
-        } => rows::run_manifest(rows::ManifestOptions {
-            file,
-            executable,
-            candidates,
-            format,
-            output,
-            overwrite,
-        }),
-        Command::Inventory {
-            path,
-            executable,
-            candidates,
-            recursive,
-            format,
-            output,
-            overwrite,
-            max_depth,
-            max_archives,
-            max_entries,
-            max_entry_bytes,
-            max_decoded_bytes,
-            max_temp_bytes,
-            content_format,
-            type_id,
-            name,
-            hash,
-            readable,
-            failure_stage,
-            depth,
-        } => crate::inventory::run(crate::inventory::Options {
-            path,
-            executable,
-            candidates,
-            recursive,
-            format,
-            output,
-            overwrite,
-            limits: crate::inventory::Limits {
-                max_depth,
-                max_archives,
-                max_entries,
-                max_entry_bytes,
-                max_decoded_bytes,
-                max_temp_bytes,
-            },
-            filters: crate::inventory::Filters {
-                content_format,
-                type_id,
-                name,
-                hash,
-                readable,
-                failure_stage,
-                depth,
-            },
-        }),
-        Command::Probe {
-            file,
-            executable,
-            json,
-        } => crate::probe::run(&file, &executable, json),
-        Command::Recover {
-            file,
-            list,
-            id,
-            output,
-            overwrite,
-            no_cache,
-            json,
-        } => recover::run(recover::Options {
-            file,
-            list,
-            id,
-            output,
-            overwrite,
-            no_cache,
-            json,
-        }),
     }
 }
 
-/// The stable identifier of an entry, page or region: its archive offset.
-pub(crate) fn id(offset: u64) -> String {
-    format!("0x{offset:010X}")
-}
-
-/// Loads the cached index or scans the archive, showing progress on a
-/// terminal. Ctrl+C ends a scan without writing a cache file.
-pub(crate) fn index(path: &Path, no_cache: bool) -> Result<(Index, Origin), String> {
-    let mut source = lforge_binary::Source::open(path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    rpf::read_header(&mut source).map_err(|err| format!("{}: {err}", path.display()))?;
-
-    let cache_dir = (!no_cache)
-        .then(lforge_core::data_dir)
-        .flatten()
-        .map(|dir| dir.join("cache").join("rpf"));
-    let progress = Progress::default();
-    let cancel = AtomicBool::new(false);
-    let show_progress = io::stderr().is_terminal();
-    let (done, finished) = mpsc::channel::<()>();
-    let result = thread::scope(|scope| {
-        if show_progress {
-            let progress = &progress;
-            scope.spawn(move || {
-                while finished.recv_timeout(Duration::from_millis(200)).is_err() {
-                    if let Some(fraction) = progress.fraction() {
-                        eprint!("\rindexing {:5.1}%", fraction * 100.0);
-                    }
-                }
-            });
-        }
-        let result = rpf::open(path, cache_dir.as_deref(), &progress, &cancel);
-        drop(done);
-        result
+/// The access block every document carries. It states how entries were found,
+/// whether the native metadata authenticated, and why recovery was used.
+fn access_json(archive: &Archive) -> Value {
+    let mut value = json!({
+        "mode": archive.mode().code(),
+        "access": archive.mode().text(),
+        "authenticated": matches!(archive.authentication(), Some(Authentication::Authenticated(_))),
     });
-    if show_progress && progress.total() > 0 && !cancel.load(Ordering::Relaxed) {
-        eprint!("\r{:16}\r", "");
+    if let Some(authentication) = archive.authentication() {
+        value["authentication"] = crate::rows::authentication_json(authentication);
     }
-    result.map_err(|err| format!("cannot index {}: {err}", path.display()))
+    if let Some(fallback) = archive.fallback() {
+        value["fallback"] = json!({
+            "kind": fallback.kind.code(),
+            "reason": fallback.kind.text(),
+            "detail": fallback.reason,
+        });
+        value["limitations"] = json!([RECOVERY_LIMITATION]);
+    }
+    value
 }
 
-fn counts(index: &Index) -> BTreeMap<(&'static str, &'static str), (u64, u64)> {
-    let mut counts = BTreeMap::new();
-    for entry in &index.entries {
-        let count = counts
-            .entry((entry.kind.name(), entry.status.name()))
-            .or_insert((0, 0));
-        count.0 += 1;
-        count.1 += entry.len;
+/// One entry, in whichever mode found it. The canonical path is the identity;
+/// the row index and the archive offset are diagnostic metadata only.
+fn entry_json(path: &ResourcePath, entry: &ArchiveEntry) -> Value {
+    let mut value = json!({
+        "path": path.display(),
+        "identity": path.identity(),
+        "name": entry.id.name,
+        "hash": entry.key.map(|key| key.canonical()),
+        "type_id": entry.type_id,
+        "extension": entry.extension,
+        "provenance": entry.provenance.code(),
+        "authenticated": entry.provenance.authenticated(),
+        "size": {
+            "logical": entry.logical_size,
+            "stored": entry.stored_size,
+        },
+        "readable": entry.readable(),
+        "readability": entry.readability.state,
+        "completeness": entry.completeness.map(|complete| complete.code()),
+        "kind": entry.kind,
+        "row": entry.row,
+        "offset": entry.offset,
+    });
+    if let Some(reason) = &entry.readability.reason {
+        value["readability_reason"] = json!(reason);
     }
-    counts
+    if let Some(limitation) = access::entry_limitation(entry) {
+        value["limitation"] = json!(limitation);
+    }
+    value
+}
+
+fn info(context: &Context, names: &[PathBuf], text: &str, json: bool) -> Result<(), CliError> {
+    let (_, components) = resource::split_canonical(text)
+        .ok_or_else(|| CliError::failure(format!("'{text}' is not a canonical path")))?;
+    if components.is_empty() {
+        // Archive-level information is cheap: a recovery scan is not spent just
+        // to report that recovery is the access mode.
+        let archive = context.open_named(text, true)?;
+        return archive_info(&archive, json);
+    }
+    let resolved = context.resolve(text, names)?;
+    let Some(entry) = resolved.entry.as_ref() else {
+        return archive_info(&resolved.archive, json);
+    };
+    let path = resolved.archive.entry_path(entry);
+    if json {
+        let document = json!({
+            "schema": INFO_SCHEMA,
+            "access": access_json(&resolved.archive),
+            "entry": entry_json(&path, entry),
+        });
+        print_json(&document)?;
+        return Ok(());
+    }
+    println!("path:         {}", path.display());
+    println!("identity:     {}", path.identity());
+    println!("name:         {}", entry.id.name.as_deref().unwrap_or("-"));
+    println!(
+        "type:         {}",
+        entry
+            .type_id
+            .map(|type_id| type_id.to_string())
+            .unwrap_or_else(|| "-".to_string())
+    );
+    println!(
+        "extension:    {}",
+        entry.extension.as_deref().unwrap_or("-")
+    );
+    println!("provenance:   {}", entry.provenance.code());
+    if let Some(complete) = entry.completeness {
+        println!("completeness: {}", complete.code());
+    }
+    println!("logical size: {}", size_text(entry.logical_size));
+    println!("stored size:  {}", size_text(entry.stored_size));
+    println!(
+        "readable:     {}",
+        entry
+            .readable()
+            .map(|readable| readable.to_string())
+            .unwrap_or_else(|| format!("not attempted ({})", entry.readability.state))
+    );
+    for limitation in path.limitations() {
+        println!("limitation:   {limitation}");
+    }
+    Ok(())
+}
+
+fn archive_info(archive: &Archive, json: bool) -> Result<(), CliError> {
+    let path = archive.path.archive_display();
+    let size = archive.source().len();
+    let entries = archive
+        .native()
+        .map(|opened| opened.metadata.rows() as usize)
+        .or_else(|| archive.recovery().map(|index| index.entries.len()));
+    if json {
+        let mut document = json!({
+            "schema": INFO_SCHEMA,
+            "archive": path,
+            "format": "RPF9",
+            "size": size,
+            "access": access_json(archive),
+        });
+        if let Some(entries) = entries {
+            document["entries"] = json!(entries);
+        }
+        print_json(&document)?;
+        return Ok(());
+    }
+    println!("archive:      {path}");
+    println!("format:       RPF9");
+    println!("size:         {size} bytes");
+    println!("access:       {}", archive.mode().text());
+    if let Some(authentication) = archive.authentication() {
+        println!("authentication: {}", authentication.status());
+    }
+    if let Some(fallback) = archive.fallback() {
+        println!("reason:       {}", fallback.kind.text());
+        println!("detail:       {}", fallback.reason);
+        println!("note:         {RECOVERY_LIMITATION}");
+    }
+    match entries {
+        Some(entries) => println!("entries:      {entries}"),
+        None => println!("entries:      not enumerated"),
+    }
+    Ok(())
+}
+
+fn size_text(size: Option<u64>) -> String {
+    size.map(|size| size.to_string())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// One row of a listing or search: the entry, its canonical path, and how deep
+/// in the archive chain it was found.
+struct Row {
+    path: ResourcePath,
+    entry: ArchiveEntry,
+    depth: usize,
+    archive: String,
+    mode: Mode,
+}
+
+/// A traversal's side effects: entries that could not be entered, and whether
+/// a budget stopped it.
+#[derive(Default)]
+struct Traversal {
+    rows: Vec<Row>,
+    skipped: Vec<String>,
+    opened: usize,
+    truncated: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ls(
+    context: &Context,
+    names: &[PathBuf],
+    text: &str,
+    recursive: bool,
+    depth: usize,
+    offset: usize,
+    limit: Option<usize>,
+    json: bool,
+) -> Result<(), CliError> {
+    let selection = context.select(text, names)?;
+    let mut archive = selection.archive;
+    let mut entries = selection.entries;
+    let mut base = if let Some(prefix) = &selection.prefix {
+        format!("{}!{prefix}", archive.path.archive_display())
+    } else {
+        archive.path.archive_display()
+    };
+    // A path that names an archive selects what is inside it, not the entry
+    // that stores it.
+    if selection.single
+        && entries.first().is_some_and(|entry| {
+            entry.is_archive_type() || entry.provenance == Provenance::Recovered
+        })
+    {
+        let entry = entries.first().expect("one entry").clone();
+        let (child, _) = context.open_child(&archive, &entry, NestedLimits::default())?;
+        base = child.path.archive_display();
+        archive = child;
+        let tables = context.tables(archive.origin(), names)?;
+        entries = archive.entries(&tables);
+    }
+    let mut traversal = Traversal::default();
+    let mut limits = NestedLimits::default();
+    descend(
+        context,
+        names,
+        &archive,
+        entries,
+        0,
+        if recursive { depth } else { 0 },
+        &mut limits,
+        &mut traversal,
+    );
+    let total = traversal.rows.len();
+    let offset = offset.min(total);
+    let limit = limit.unwrap_or(total);
+    let shown: Vec<&Row> = traversal.rows[offset..].iter().take(limit).collect();
+    let truncated = traversal.truncated || offset + shown.len() < total;
+    if json {
+        let entries: Vec<Value> = shown
+            .iter()
+            .map(|row| {
+                let mut value = entry_json(&row.path, &row.entry);
+                value["archive"] = json!(row.archive);
+                value["depth"] = json!(row.depth);
+                value
+            })
+            .collect();
+        let document = json!({
+            "schema": LIST_SCHEMA,
+            "archive": base,
+            "access": access_json(&archive),
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "returned": entries.len(),
+            "truncated": truncated,
+            "nested_archives": traversal.opened,
+            "skipped": traversal.skipped,
+            "entries": entries,
+        });
+        print_json(&document)?;
+        return Ok(());
+    }
+    println!("archive:  {base}");
+    println!("access:   {}", archive.mode().text());
+    if let Some(fallback) = archive.fallback() {
+        println!("reason:   {}", fallback.kind.text());
+    }
+    println!();
+    for row in &shown {
+        let extension = row.entry.extension.as_deref().unwrap_or("-");
+        println!(
+            "{:<8} {:<9} {:<6} {:>12}  {}",
+            row.entry.provenance.code(),
+            row.entry
+                .type_id
+                .map_or("".to_string(), |id| id.to_string()),
+            extension,
+            size_text(row.entry.logical_size),
+            row.path.display()
+        );
+    }
+    println!();
+    println!("showing {} of {} entries", shown.len(), total);
+    if archive.mode() == Mode::Recovery {
+        println!("note: {RECOVERY_LIMITATION}");
+    }
+    for skipped in &traversal.skipped {
+        println!("skipped: {skipped}");
+    }
+    Ok(())
+}
+
+/// Appends `entries` to `traversal`, then enters the archives among them when
+/// `depth_left` allows it. One archive that cannot be entered never changes
+/// the access mode of another.
+#[allow(clippy::too_many_arguments)]
+fn descend(
+    context: &Context,
+    names: &[PathBuf],
+    archive: &Archive,
+    entries: Vec<ArchiveEntry>,
+    depth: usize,
+    depth_left: usize,
+    limits: &mut NestedLimits,
+    traversal: &mut Traversal,
+) {
+    for entry in entries {
+        let path = archive.entry_path(&entry);
+        let enterable = depth_left > 0
+            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        traversal.rows.push(Row {
+            path,
+            entry: entry.clone(),
+            depth,
+            archive: archive.path.archive_display(),
+            mode: archive.mode(),
+        });
+        if !enterable {
+            continue;
+        }
+        if traversal.opened >= MAX_NESTED_ARCHIVES {
+            traversal.truncated = true;
+            continue;
+        }
+        match context.open_child(archive, &entry, *limits) {
+            Ok((child, spent)) => {
+                limits.spooled += spent;
+                traversal.opened += 1;
+                let child_entries = match context.tables(child.origin(), names) {
+                    Ok(tables) => child.entries(&tables),
+                    Err(reason) => {
+                        traversal
+                            .skipped
+                            .push(format!("{}: {reason}", child.path.archive_display()));
+                        continue;
+                    }
+                };
+                descend(
+                    context,
+                    names,
+                    &child,
+                    child_entries,
+                    depth + 1,
+                    depth_left - 1,
+                    limits,
+                    traversal,
+                );
+            }
+            Err(reason) => traversal.skipped.push(format!(
+                "{}: {reason}",
+                archive.entry_path(&entry).display()
+            )),
+        }
+    }
+}
+
+/// The filters `archive search` applies. Every one of them must match.
+struct Filters {
+    name: Option<String>,
+    path: Option<String>,
+    hash: Option<lforge_rage9::rpf::names::Key>,
+    type_id: Option<u8>,
+    extension: Option<String>,
+    readable: Option<bool>,
+    archive: Option<String>,
+}
+
+impl Filters {
+    fn matches(&self, row: &Row) -> bool {
+        if let Some(name) = &self.name {
+            let needle = name.to_ascii_lowercase();
+            let entry = &row.entry;
+            let named = entry
+                .id
+                .name
+                .as_deref()
+                .is_some_and(|name| name.to_ascii_lowercase().contains(&needle))
+                || entry.id.file_label().to_ascii_lowercase().contains(&needle);
+            if !named {
+                return false;
+            }
+        }
+        if let Some(path) = &self.path
+            && !row
+                .path
+                .display()
+                .to_ascii_lowercase()
+                .contains(&path.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if let Some(hash) = self.hash
+            && row.entry.key != Some(hash)
+        {
+            return false;
+        }
+        if let Some(type_id) = self.type_id
+            && row.entry.type_id != Some(type_id)
+        {
+            return false;
+        }
+        if let Some(extension) = &self.extension {
+            let confirmed = row
+                .entry
+                .extension
+                .as_deref()
+                .is_some_and(|confirmed| confirmed.eq_ignore_ascii_case(extension));
+            if !confirmed {
+                return false;
+            }
+        }
+        if let Some(readable) = self.readable
+            && row.entry.readable() != Some(readable)
+        {
+            return false;
+        }
+        if let Some(archive) = &self.archive
+            && !row
+                .archive
+                .to_ascii_lowercase()
+                .contains(&archive.to_ascii_lowercase())
+        {
+            return false;
+        }
+        true
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search(
+    context: &Context,
+    names: &[PathBuf],
+    target: &std::path::Path,
+    filters: &Filters,
+    recursive: bool,
+    depth: usize,
+    offset: usize,
+    limit: usize,
+    json: bool,
+) -> Result<(), CliError> {
+    let cancel = AtomicBool::new(false);
+    if !target.exists() {
+        return Err(CliError::failure(format!(
+            "cannot open {}: no such file or directory",
+            target.display()
+        )));
+    }
+    let single = target.is_file();
+    let (archives, walk_truncated) = access::collect_archives(
+        target,
+        access::ScanLimits {
+            max_depth: 32,
+            max_archives: MAX_NESTED_ARCHIVES,
+        },
+        &cancel,
+    )?;
+    let mut rows: Vec<Row> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut truncated = walk_truncated;
+    let mut opened = 0usize;
+    let mut complete = true;
+    for file in &archives {
+        let archive = match context.open(file, false) {
+            Ok(archive) => archive,
+            Err(reason) => {
+                skipped.push(format!("{}: {reason}", file.display()));
+                continue;
+            }
+        };
+        opened += 1;
+        complete &= archive.mode() == Mode::Native;
+        let tables = match context.tables(archive.origin(), names) {
+            Ok(tables) => tables,
+            Err(reason) => {
+                skipped.push(format!("{}: {reason}", file.display()));
+                continue;
+            }
+        };
+        let entries = archive.entries(&tables);
+        let mut traversal = Traversal::default();
+        let mut limits = NestedLimits::default();
+        descend(
+            context,
+            names,
+            &archive,
+            entries,
+            0,
+            if recursive { depth } else { 0 },
+            &mut limits,
+            &mut traversal,
+        );
+        opened += traversal.opened;
+        truncated |= traversal.truncated;
+        skipped.extend(traversal.skipped);
+        rows.extend(traversal.rows);
+    }
+    let matched: Vec<&Row> = rows.iter().filter(|row| filters.matches(row)).collect();
+    let total = matched.len();
+    let shown: Vec<&&Row> = matched.iter().skip(offset).take(limit).collect();
+    let output_truncated = offset + shown.len() < total;
+    if json {
+        let entries: Vec<Value> = shown
+            .iter()
+            .map(|row| {
+                let mut value = entry_json(&row.path, &row.entry);
+                value["archive"] = json!(row.archive);
+                value["depth"] = json!(row.depth);
+                value["archive_mode"] = json!(row.mode.code());
+                value
+            })
+            .collect();
+        let mut document = json!({
+            "schema": SEARCH_SCHEMA,
+            "root": target.display().to_string(),
+            "archives": opened,
+            "complete_enumeration": complete,
+            "matched": total,
+            "offset": offset,
+            "limit": limit,
+            "returned": entries.len(),
+            "truncated": output_truncated || truncated,
+            "skipped": skipped,
+            "entries": entries,
+        });
+        if !complete {
+            document["limitations"] = json!([RECOVERY_LIMITATION]);
+        }
+        print_json(&document)?;
+        return Ok(());
+    }
+    println!(
+        "{} of {} matched entries shown ({} matched in {} archives)",
+        shown.len(),
+        total,
+        total,
+        opened
+    );
+    for row in &shown {
+        println!(
+            "{:<9} {:<6} {:>12}  {}",
+            row.entry.provenance.code(),
+            row.entry.extension.as_deref().unwrap_or("-"),
+            size_text(row.entry.logical_size),
+            row.path.display()
+        );
+    }
+    for skipped in &skipped {
+        println!("skipped: {skipped}");
+    }
+    if !complete {
+        println!("note: {RECOVERY_LIMITATION}");
+        if total == 0 {
+            println!(
+                "note: a recovery-based search found no match, which does not establish that the \
+                 archive has no matching entry"
+            );
+        }
+    }
+    if truncated {
+        println!("stopped: a traversal limit was reached");
+    }
+    if single {
+        // The root is a file, so the archive count above is the file itself.
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect(
+    context: &Context,
+    names: &[PathBuf],
+    text: &str,
+    raw: bool,
+    sample: usize,
+    blocks: bool,
+    verify: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    let selection = context.select(text, names)?;
+    if !selection.single || selection.entries.len() != 1 {
+        return Err(CliError::failure(format!(
+            "'{text}' selects {} entries; inspect one canonical entry path",
+            selection.entries.len()
+        )));
+    }
+    let archive = &selection.archive;
+    let entry = &selection.entries[0];
+    let path = archive.entry_path(entry);
+    let cancel = AtomicBool::new(false);
+    let mut file = tempfile::tempfile()
+        .map_err(|err| CliError::failure(format!("cannot create temporary storage: {err}")))?;
+    let written = if raw {
+        archive
+            .write_raw(entry, &mut file, MAX_INSPECT, &cancel)
+            .map_err(CliError::unsupported)?
+    } else {
+        archive
+            .write_entry(entry, &mut file, MAX_INSPECT, &cancel)
+            .map_err(CliError::unsupported)?
+    };
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| CliError::failure(err.to_string()))?;
+    let options = lforge_core::inspect::Options {
+        sample,
+        blocks,
+        verify,
+        texture: None,
+    };
+    let report = lforge_core::inspect::inspect(&mut file, written, &options, &cancel)
+        .map_err(CliError::failure)?;
+    let representation = if raw { "stored" } else { "decoded" };
+    if json {
+        let document = json!({
+            "schema": INSPECT_SCHEMA,
+            "access": access_json(archive),
+            "entry": entry_json(&path, entry),
+            "representation": representation,
+            "bytes": written,
+            "format": report.format.map(|format| format.json()),
+            "structure": report.structure,
+            "failure": report.failure.map(|failure| json!({
+                "stage": failure.stage,
+                "message": failure.message,
+            })),
+        });
+        print_json(&document)?;
+        return Ok(());
+    }
+    println!("path:           {}", path.display());
+    println!(
+        "name:           {}",
+        entry.id.name.as_deref().unwrap_or("-")
+    );
+    println!(
+        "extension:      {}",
+        entry.extension.as_deref().unwrap_or("-")
+    );
+    println!("provenance:     {}", entry.provenance.code());
+    println!("representation: {representation}");
+    println!("bytes:          {written}");
+    match report.format {
+        Some(format) => {
+            println!("format:         {} ({})", format.name, format.support);
+            println!("detail:         {}", format.detail);
+        }
+        None => println!("format:         unrecognised"),
+    }
+    if let Some(failure) = &report.failure {
+        println!("failure:        {} at {}", failure.message, failure.stage);
+    }
+    if report.format.is_some_and(|format| format.id == "rpf9") {
+        println!(
+            "note:           this entry is an archive; `archive ls \"{}\"` lists it",
+            path.display()
+        );
+    }
+    println!("use --json for the parsed structure");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract(
+    context: &Context,
+    names: &[PathBuf],
+    paths: &[String],
+    output_dir: &std::path::Path,
+    recursive: bool,
+    overwrite: bool,
+    raw: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    // The installation is read only. Refuse an output inside the directory
+    // that holds the executable used for access.
+    if let Some(install) = context.executable_dir() {
+        let install = install.canonicalize().unwrap_or_else(|_| install.clone());
+        if let Ok(target) = output_dir.canonicalize()
+            && target.starts_with(&install)
+        {
+            return Err(CliError::failure(format!(
+                "{} is inside the game installation ({}); extraction never writes there",
+                output_dir.display(),
+                install.display()
+            )));
+        }
+    }
+    let mut target = Target::new(output_dir)?;
+    let mut report = ExtractReport::default();
+    let mut limits = NestedLimits::default();
+    let mut opened = 0usize;
+    for text in paths {
+        let selection = match context.select(text, names) {
+            Ok(selection) => selection,
+            Err(reason) => return Err(CliError::unresolved(reason)),
+        };
+        let entries = selection.entries;
+        extract_entries(
+            context,
+            names,
+            &selection.archive,
+            entries,
+            recursive,
+            0,
+            &mut limits,
+            &mut opened,
+            &mut target,
+            overwrite,
+            raw,
+            &mut report,
+        );
+    }
+    if json {
+        let document = json!({
+            "schema": EXTRACT_SCHEMA,
+            "output": output_dir.display().to_string(),
+            "representation": if raw { "stored" } else { "decoded" },
+            "written": report.written,
+            "failed": report.failed,
+            "truncated": report.truncated,
+            "entries": report.entries,
+        });
+        print_json(&document)?;
+    } else {
+        for entry in &report.entries {
+            match (
+                entry.get("output").and_then(Value::as_str),
+                entry.get("error").and_then(Value::as_str),
+            ) {
+                (Some(output), _) => println!(
+                    "wrote {} -> {output}",
+                    entry["path"].as_str().unwrap_or("?")
+                ),
+                (None, Some(error)) => {
+                    println!("failed {}: {error}", entry["path"].as_str().unwrap_or("?"))
+                }
+                _ => {}
+            }
+        }
+        println!("{} written, {} failed", report.written, report.failed);
+        if report.truncated {
+            println!("stopped: a traversal limit was reached");
+        }
+    }
+    if report.failed == 0 {
+        return Ok(());
+    }
+    let reason = report
+        .first_error
+        .clone()
+        .unwrap_or_else(|| "the entry could not be written".to_string());
+    if report.written == 0 {
+        return Err(CliError::failure(format!(
+            "no entry could be extracted ({} failed): {reason}",
+            report.failed
+        )));
+    }
+    Err(CliError::partial(format!(
+        "{} entries written, {} failed: {reason}",
+        report.written, report.failed
+    )))
 }
 
 #[derive(Default)]
-struct ResourceSummary {
-    complete: u64,
-    partial: u64,
-    unverified: u64,
-    system_pages: u64,
-    graphics_pages: u64,
-    system_len: u64,
-    graphics_len: u64,
+struct ExtractReport {
+    written: u64,
+    failed: u64,
+    truncated: bool,
+    /// The first failure, so the final error says why nothing was written.
+    first_error: Option<String>,
+    entries: Vec<Value>,
 }
 
-fn resource_summary(index: &Index) -> ResourceSummary {
-    let mut summary = ResourceSummary::default();
-    for resource in &index.resources {
-        match resource.status() {
-            Status::Complete => summary.complete += 1,
-            Status::Partial => summary.partial += 1,
-            Status::Unverified => summary.unverified += 1,
+impl ExtractReport {
+    fn fail(&mut self, path: &str, reason: String) {
+        self.failed += 1;
+        if self.first_error.is_none() {
+            self.first_error = Some(reason.clone());
         }
-        let layout = &resource.layout;
-        summary.system_pages += layout.segment_pages(Segment::System).count() as u64;
-        summary.graphics_pages += layout.segment_pages(Segment::Graphics).count() as u64;
-        summary.system_len += layout.segment_len(Segment::System);
-        summary.graphics_len += layout.segment_len(Segment::Graphics);
+        self.entries.push(json!({
+            "path": path,
+            "error": reason,
+        }));
     }
-    summary
 }
 
-fn info(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
-    let (index, origin) = index(path, no_cache)?;
-    let header = &index.header;
-    let percent = |part: u64| {
-        if index.data_len() == 0 {
-            0.0
-        } else {
-            part as f64 * 100.0 / index.data_len() as f64
-        }
-    };
-    let counts = counts(&index);
-    let resources = resource_summary(&index);
-    let origin = match origin {
-        Origin::Cache => "cache",
-        Origin::Scan => "scan",
-    };
-
-    if json {
-        let info = json!({
-            "schema": INFO_SCHEMA,
-            "path": std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy(),
-            "format": "RPF9",
-            "size": index.archive_len,
-            "toc_end": index.header.toc_end(),
-            "data_start": header.data_start(),
-            "header": lforge_binary::hex_bytes(header.bytes()),
-            "table_of_contents": "encrypted, not read",
-            "index_source": origin,
-            "streams": index.streams.len(),
-            "entries": index.entries.len(),
-            "recovered_bytes": index.recovered_len(),
-            "unrecovered_regions": index.regions.len(),
-            "unrecovered_bytes": index.unrecovered_len(),
-            "resources": {
-                "count": index.resources.len(),
-                "complete": resources.complete,
-                "partial": resources.partial,
-                "unverified": resources.unverified,
-                "system_pages": resources.system_pages,
-                "graphics_pages": resources.graphics_pages,
-                "system_size": resources.system_len,
-                "graphics_size": resources.graphics_len,
-            },
-            "by_kind": counts.iter().map(|((kind, status), (count, bytes))| json!({
-                "kind": kind,
-                "status": status,
-                "count": count,
-                "size": bytes,
-            })).collect::<Vec<Value>>(),
-        });
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&info).expect("JSON value")
-        );
-        return Ok(());
-    }
-
-    println!("format:      RPF9");
-    println!(
-        "size:        {} bytes ({:#x})",
-        index.archive_len, index.archive_len
-    );
-    println!("toc end:     {:#x}", header.toc_end());
-    println!("data start:  {:#x}", header.data_start());
-    for (row, bytes) in header.bytes().chunks(16).enumerate() {
-        let label = if row == 0 { "header:" } else { "" };
-        println!("{label:13}{}", lforge_binary::hex_bytes(bytes));
-    }
-    println!("index:       from {origin}");
-    println!();
-    println!("{RECOVERY_NOTE}");
-    if index.entries.is_empty() {
-        println!("{NOTHING_RECOVERED}");
-    }
-    println!();
-    println!(
-        "entries:     {} from {} streams, {:.1}% of the data area",
-        index.entries.len(),
-        index.streams.len(),
-        percent(index.recovered_len())
-    );
-    println!(
-        "unrecovered: {} regions, {} bytes ({:.1}%)",
-        index.regions.len(),
-        index.unrecovered_len(),
-        percent(index.unrecovered_len())
-    );
-    if !index.resources.is_empty() {
-        println!(
-            "resources:   {} ({} complete, {} partial, {} unverified)",
-            index.resources.len(),
-            resources.complete,
-            resources.partial,
-            resources.unverified
-        );
-        println!(
-            "             system {} bytes in {} pages, graphics {} bytes in {} pages",
-            resources.system_len,
-            resources.system_pages,
-            resources.graphics_len,
-            resources.graphics_pages
-        );
-    }
-    if !counts.is_empty() {
-        println!();
-        println!(
-            "{:<10} {:<11} {:>8} {:>14}",
-            "kind", "status", "count", "bytes"
-        );
-        for ((kind, status), (count, bytes)) in &counts {
-            println!("{kind:<10} {status:<11} {count:>8} {bytes:>14}");
-        }
-    }
-    Ok(())
-}
-
-fn list(path: &Path, no_cache: bool, json: bool) -> Result<(), String> {
-    let (index, _) = index(path, no_cache)?;
-    let out = io::stdout().lock();
-    let mut out = BufWriter::new(out);
-    let result = if json {
-        list_json(&index, &mut out)
-    } else {
-        list_text(&index, &mut out)
-    };
-    result
-        .and_then(|()| out.flush())
-        .or_else(ignore_broken_pipe)
-        .map_err(|err| format!("cannot write output: {err}"))
-}
-
-/// Bytes reconstructed for a drawable walk or a dictionary read.
-const MAX_RECONSTRUCT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// Reconstructs the two segments of a resource.
-fn reconstruct_segments(
-    path: &Path,
-    index: &Index,
-    resource: &Resource,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let entry = index
-        .entry_at(resource.offset)
-        .ok_or_else(|| "the resource has no entry to reconstruct".to_string())?;
-    let source = lforge_binary::Source::open(path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    let mut bytes = Vec::new();
-    rpf::read_entry(
-        source,
-        index,
-        entry,
-        MAX_RECONSTRUCT_BYTES,
-        &mut bytes,
-        &AtomicBool::new(false),
-    )
-    .map_err(|err| format!("the resource cannot be reconstructed: {err}"))?;
-    let system_len = resource.layout.segment_len(Segment::System) as usize;
-    if system_len > bytes.len() {
-        return Err(format!(
-            "the reconstructed resource is {} bytes, shorter than the {system_len} byte system segment",
-            bytes.len()
-        ));
-    }
-    let (system, graphics) = bytes.split_at(system_len);
-    Ok((system.to_vec(), graphics.to_vec()))
-}
-
-/// Reconstructs the resource and walks its drawable structure.
-fn inspect_drawable(
-    path: &Path,
-    index: &Index,
-    resource: &Resource,
-) -> Result<lforge_rage9::drawable::Report, String> {
-    let (system, graphics) = reconstruct_segments(path, index, resource)?;
-    lforge_rage9::drawable::inspect(&system, &graphics)
-        .ok_or_else(|| "the resource does not have the drawable chain shape".to_string())
-}
-
-fn aabb_json(aabb: lforge_rage9::drawable::Aabb) -> Value {
-    json!({ "min": aabb.min, "max": aabb.max })
-}
-
-fn drawable_json(report: &lforge_rage9::drawable::Report) -> Value {
-    use lforge_rage9::drawable::GraphicsBase;
-    let attributes = |buffer: &lforge_rage9::drawable::VertexBuffer| {
-        buffer
-            .attributes
-            .iter()
-            .map(|attribute| {
-                json!({
-                    "slot": attribute.slot,
-                    "offset": attribute.offset,
-                    "size": attribute.size,
-                    "format": attribute.format,
-                })
-            })
-            .collect::<Vec<Value>>()
-    };
-    let lod: Vec<Value> = report
-        .lod
-        .iter()
-        .map(|slot| {
-            json!({
-                "slot": slot.slot,
-                "model_count": slot.model_count,
-                "capacity": slot.capacity,
-                "shader_indices": slot.shader_indices,
-                "models": slot.models.iter().map(|model| {
-                    json!({
-                        "offset": model.at,
-                        "geometry_count": model.geometry_count,
-                        "capacity": model.capacity,
-                        "word_14": model.word_14,
-                        "flags": model.flags,
-                        "bounds": model.bounds.as_ref().map(|bounds| json!({
-                            "offset": bounds.at,
-                            "records": bounds.records,
-                            "aggregate": aabb_json(bounds.aggregate),
-                            "per_geometry": bounds.per_geometry.iter().map(|aabb| aabb_json(*aabb)).collect::<Vec<Value>>(),
-                            "extra_min_equal": bounds.extra_min_equal,
-                            "extra_max_equal": bounds.extra_max_equal,
-                            "union_matches": bounds.union_matches,
-                            "union_delta": bounds.union_delta,
-                        })),
-                        "geometries": model.geometries.iter().map(|geometry| {
-                            json!({
-                                "offset": geometry.at,
-                                "word_30": geometry.word_30,
-                                "vertex_buffer": geometry.vertex_buffer.as_ref().map(|buffer| json!({
-                                    "offset": buffer.at,
-                                    "elements": buffer.elements,
-                                    "unit": buffer.unit,
-                                    "word_0e": buffer.word_0e,
-                                    "word_10": buffer.word_10,
-                                    "graphics": buffer.graphics,
-                                    "vertex_count": buffer.vertex_count,
-                                    "packed_flags": buffer.packed_flags,
-                                    "declared_bytes": buffer.declared_bytes,
-                                    "attribute_bytes": buffer.attribute_bytes,
-                                    "layout_end": buffer.layout_end,
-                                    "prefix_gap": buffer.prefix_gap,
-                                    "attributes": attributes(buffer),
-                                    "declarations": buffer.declarations.iter().map(|declaration| json!({
-                                        "format": declaration.format,
-                                        "offset": declaration.offset,
-                                        "matches_layout": declaration.matches_layout,
-                                    })).collect::<Vec<Value>>(),
-                                })),
-                                "index": geometry.index.as_ref().map(|index| json!({
-                                    "offset": index.at,
-                                    "clusters": index.clusters,
-                                    "count_a": index.count_a,
-                                    "count_b": index.count_b,
-                                    "count_word": index.count_word,
-                                    "low_byte": index.low_byte,
-                                    "high_byte": index.high_byte,
-                                    "elements": index.elements,
-                                    "unit": index.unit,
-                                    "graphics": index.graphics,
-                                    "in_bounds": index.in_bounds,
-                                    "header": index.header,
-                                    "header_matches": index.header_matches,
-                                    "range": index.range.map(|range| json!({
-                                        "segment": range.segment.name(),
-                                        "offset": range.offset,
-                                        "length": range.len,
-                                    })),
-                                })),
-                            })
-                        }).collect::<Vec<Value>>(),
-                    })
-                }).collect::<Vec<Value>>(),
-            })
-        })
-        .collect();
-    let graphics_base = match &report.graphics_base {
-        GraphicsBase::Unique { base, supports } => json!({
-            "state": "unique",
-            "base": base,
-            "supports": supports,
-            "note": "the marker bytes are a sample observation, not a signature",
-        }),
-        GraphicsBase::Ambiguous { candidates } => json!({
-            "state": "ambiguous",
-            "candidates": candidates,
-        }),
-        GraphicsBase::Unavailable => json!({ "state": "unavailable" }),
-    };
-    json!({
-        "status": report.status,
-        "header": {
-            "page_map": report.header.page_map,
-            "shader_group": report.header.shader_group,
-            "skeleton": report.header.skeleton,
-            "name": report.header.name,
-            "name_text": report.header.name_text,
-            "list": report.header.list,
-            "bounds": {
-                "centre": report.header.bounds.centre,
-                "radius": report.header.bounds.radius,
-                "min": report.header.bounds.min,
-                "max": report.header.bounds.max,
-            },
-            "lod_slots": report.header.lod_slots,
-            "distances": report.header.distances,
-            "flags": report.header.flags,
-            "word_b8": report.header.word_a8_hi,
-        },
-        "lod": lod,
-        "empty_slots": report.empty_slots,
-        "graphics_base": graphics_base,
-        "model_union": {
-            "matches": report.model_union.matches,
-            "delta": report.model_union.delta,
-            "models": report.model_union.models,
-            "trivial": report.model_union.trivial,
-            "tolerance": lforge_rage9::drawable::AABB_TOLERANCE,
-        },
-        "header_union": report.header_union.map(|check| json!({
-            "matches": check.matches,
-            "delta": check.delta,
-            "finite": check.finite,
-            "note": "independent of the model check and never a failure; the research records no tolerance for this comparison, so the model tolerance is used as a display threshold",
-        })),
-        "materials": {
-            "shaders": report.materials.shaders,
-            "declared_slots": report.materials.declared_slots,
-            "bound": report.materials.bound,
-            "unbound": report.materials.unbound,
-            "invalid": report.materials.invalid,
-            "distinct_keys": report.materials.distinct_keys,
-            "key_resolution": "not evaluated",
-            "note": "keys are hashes; no dictionary record is selected",
-        },
-        "shader_group": report.shader_group.as_ref().map(|group| json!({
-            "offset": group.at,
-            "count": group.count,
-            "capacity": group.capacity,
-            "shaders": group.shaders.iter().map(|shader| json!({
-                "offset": shader.at,
-                "shader_hash": format!("0x{:08X}", shader.shader_hash),
-                "marker": format!("0x{:08X}", shader.marker),
-                "texture_parameters": shader.texture_parameters,
-                "total_parameters": shader.total_parameters,
-                "word_06": shader.word_06,
-                "slots": shader.slots,
-                "bound_slots": shader.bound_slots,
-                "parameters": shader.parameters.iter().map(|parameter| json!({
-                    "index": parameter.index,
-                    "name_hash": format!("0x{:08X}", parameter.name_hash),
-                    "packed": parameter.packed,
-                    "class": parameter.class,
-                    "slot": parameter.slot,
-                    "texture": parameter.texture,
-                })).collect::<Vec<Value>>(),
-                "slot_states": shader.slot_states.iter().map(|slot| json!({
-                    "index": slot.index,
-                    "state": slot.state.name(),
-                    "key": slot.key.map(|key| format!("0x{key:016X}")),
-                })).collect::<Vec<Value>>(),
-            })).collect::<Vec<Value>>(),
-        })),
-        "issues": report.issues.iter().map(|issue| issue.to_string()).collect::<Vec<String>>(),
-        "limitations": [
-            "layout slots and format codes are values, not semantics",
-            "the 0x80-byte vertex prefix has no established meaning",
-            "index descriptors are structural; no triangle is formed",
-            "vertex positions are not decoded",
-            "material hashes are candidates, not recovered names",
-            "texture keys are not resolved to dictionary records",
-        ],
-    })
-}
-
-fn resource_json(index: &Index, resource: &Resource) -> Value {
-    let layout = &resource.layout;
-    let pages: Vec<Value> = index
-        .resource_pages(resource)
-        .map(|(page, streams)| {
-            let offset = match page.storage {
-                Storage::Raw { offset } => offset,
-                Storage::Streams => streams.first().map_or(resource.offset, |s| s.offset),
-            };
-            let stored: u64 = match page.storage {
-                Storage::Raw { .. } => page.len,
-                Storage::Streams => streams.iter().map(|s| u64::from(s.stored_len)).sum(),
-            };
-            json!({
-                "id": id(offset),
-                "offset": offset,
-                "segment": page.segment.name(),
-                "size": page.len,
-                "storage": page.storage.name(),
-                "compressed_size": stored,
-                "streams": page.stream_count,
-            })
-        })
-        .collect();
-    let pointers = layout.pointers;
-    json!({
-        "status": resource.status().name(),
-        "transport": TRANSPORT_NOTE,
-        "system_size": layout.segment_len(Segment::System),
-        "graphics_size": layout.segment_len(Segment::Graphics),
-        "page_map": match layout.page_map {
-            Ok(map) => json!({
-                "offset": map.offset,
-                "system_pages": map.system_pages,
-                "graphics_pages": map.graphics_pages,
-            }),
-            Err(_) => Value::Null,
-        },
-        "tag": layout.tag,
-        "pages": pages,
-        "pointers": {
-            "system": pointers.system,
-            "graphics": pointers.graphics,
-            "system_outside": pointers.system_outside,
-            "graphics_outside": pointers.graphics_outside,
-            "all_checked": pointers.checked,
-        },
-        "issues": layout.issues().iter().map(|issue| issue.describe()).collect::<Vec<_>>(),
-    })
-}
-
-fn list_json(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    let entries: Vec<Value> = index
-        .entries
-        .iter()
-        .map(|entry| {
-            let mut value = json!({
-                "id": id(entry.offset),
-                "offset": entry.offset,
-                "kind": entry.kind.name(),
-                "extension": entry.kind.extension(),
-                "extension_synthetic": entry.kind.extension_is_synthetic(),
-                "status": entry.status.name(),
-                "size": entry.len,
-                "compressed_size": entry.stored_len,
-                "streams": entry.stream_count(),
-            });
-            if let Some(resource) = index.resource_at(entry.offset) {
-                value["resource"] = resource_json(index, resource);
-            }
-            value
-        })
-        .collect();
-    let regions: Vec<Value> = index
-        .regions
-        .iter()
-        .map(|region| {
-            json!({
-                "id": id(region.offset),
-                "offset": region.offset,
-                "size": region.len,
-            })
-        })
-        .collect();
-    let listing = json!({
-        "schema": LIST_SCHEMA,
-        "note": if index.entries.is_empty() {
-            format!("{RECOVERY_NOTE} {NOTHING_RECOVERED}")
-        } else {
-            RECOVERY_NOTE.to_string()
-        },
-        "table_of_contents": "encrypted, not read",
-        "names": "none recovered; ids are archive offsets",
-        "entries": entries,
-        "unrecovered_regions": regions,
-    });
-    serde_json::to_writer_pretty(&mut *out, &listing)?;
-    writeln!(out)
-}
-
-fn list_text(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out, "{RECOVERY_NOTE}")?;
-    if index.entries.is_empty() {
-        writeln!(out, "{NOTHING_RECOVERED}")?;
-    }
-    writeln!(out)?;
-    writeln!(
-        out,
-        "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-        "id", "kind", "status", "size", "compressed", "streams"
-    )?;
-    for entry in &index.entries {
-        writeln!(
-            out,
-            "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-            id(entry.offset),
-            entry.kind.name(),
-            entry.status.name(),
-            entry.len,
-            entry.stored_len,
-            entry.stream_count()
-        )?;
-    }
-    for region in &index.regions {
-        writeln!(
-            out,
-            "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-            id(region.offset),
-            "-",
-            "unrecovered",
-            region.len,
-            "-",
-            "-"
-        )?;
-    }
-    Ok(())
-}
-
-fn resource(
-    path: &Path,
-    offset: u64,
-    no_cache: bool,
-    drawable: bool,
-    dictionary: bool,
-    record: Option<u32>,
-    json: bool,
-) -> Result<(), String> {
-    let (index, _) = index(path, no_cache)?;
-    let resource = index
-        .resource_at(offset)
-        .or_else(|| index.page_at(offset).map(|(resource, ..)| resource))
-        .ok_or_else(|| format!("no resource or resource page has the id {}", id(offset)))?;
-    let drawable = if drawable {
-        Some(inspect_drawable(path, &index, resource)?)
-    } else {
-        None
-    };
-    let dictionary = if dictionary {
-        let (system, graphics) = reconstruct_segments(path, &index, resource)?;
-        Some(
-            lforge_core::dictionary::report(
-                &system,
-                graphics.len() as u64,
-                record,
-                lforge_core::dictionary::DEFAULT_RECORD_SAMPLE,
-            )
-            .map_err(|err| format!("the resource is not a texture dictionary: {err}"))?,
-        )
-    } else {
-        None
-    };
-    let mut report = resource_json(&index, resource);
-    if let Some(drawable_report) = &drawable {
-        report
-            .as_object_mut()
-            .expect("object")
-            .insert("drawable".into(), drawable_json(drawable_report));
-    }
-    if let Some(dictionary_report) = &dictionary {
-        report
-            .as_object_mut()
-            .expect("object")
-            .insert("dictionary".into(), dictionary_report.clone());
-    }
-    if json {
-        let mut value = json!({ "id": id(resource.offset), "offset": resource.offset });
-        value
-            .as_object_mut()
-            .expect("object")
-            .extend(report.as_object().expect("object").clone());
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).expect("JSON value")
-        );
-        return Ok(());
-    }
-
-    let layout = &resource.layout;
-    let segment = |segment: Segment| {
-        let pages = layout.segment_pages(segment).count();
-        format!(
-            "{} bytes in {pages} {}",
-            layout.segment_len(segment),
-            if pages == 1 { "page" } else { "pages" }
-        )
-    };
-    println!("resource:    {}", id(resource.offset));
-    println!("status:      {}", resource.status().name());
-    println!("transport:   {TRANSPORT_NOTE}");
-    println!("system:      {}", segment(Segment::System));
-    println!("graphics:    {}", segment(Segment::Graphics));
-    match layout.page_map {
-        Ok(map) => println!(
-            "page map:    at {:#x}, declares {} system and {} graphics pages",
-            map.offset, map.system_pages, map.graphics_pages
-        ),
-        Err(err) => println!("page map:    {}", err.describe()),
-    }
-    if let Some(tag) = layout.tag {
-        println!("tag:         0DRP {tag:#04x}");
-    }
-    let pointers = layout.pointers;
-    println!(
-        "pointers:    {} system, {} graphics; {} and {} outside{}",
-        pointers.system,
-        pointers.graphics,
-        pointers.system_outside,
-        pointers.graphics_outside,
-        if pointers.checked {
-            ""
-        } else {
-            " (not all checked)"
-        }
-    );
-    println!();
-    println!(
-        "{:<12} {:<9} {:<8} {:>12} {:>12} {:>7}",
-        "page", "segment", "storage", "size", "compressed", "streams"
-    );
-    for (page, streams) in index.resource_pages(resource) {
-        let (offset, stored) = match page.storage {
-            Storage::Raw { offset } => (offset, page.len),
-            Storage::Streams => (
-                streams.first().map_or(resource.offset, |s| s.offset),
-                streams.iter().map(|s| u64::from(s.stored_len)).sum(),
-            ),
-        };
-        println!(
-            "{:<12} {:<9} {:<8} {:>12} {:>12} {:>7}",
-            id(offset),
-            page.segment.name(),
-            page.storage.name(),
-            page.len,
-            stored,
-            page.stream_count
-        );
-    }
-    if let Some(tail) = layout.tail {
-        println!();
-        println!("warning: {}", tail.describe());
-    }
-    let issues = layout.issues();
-    if !issues.is_empty() {
-        println!();
-        for issue in issues {
-            println!("warning: {}", issue.describe());
-        }
-    }
-    if let Some(drawable) = &drawable {
-        println!();
-        println!("drawable:    {}", drawable.status);
-        let models: usize = drawable.lod.iter().map(|slot| slot.models.len()).sum();
-        let geometries: usize = drawable
-            .lod
-            .iter()
-            .flat_map(|slot| slot.models.iter())
-            .map(|model| model.geometries.len())
-            .sum();
-        println!(
-            "             {} populated LOD slots, {models} models, {geometries} geometries",
-            drawable.lod.len()
-        );
-        match &drawable.graphics_base {
-            lforge_rage9::drawable::GraphicsBase::Unique { base, supports } => {
-                println!("graphics:    base {base:#x} from {supports} distinct pointers");
-            }
-            lforge_rage9::drawable::GraphicsBase::Ambiguous { candidates } => {
-                println!("graphics:    {candidates} candidate bases; the base is not established");
-            }
-            lforge_rage9::drawable::GraphicsBase::Unavailable => {
-                println!("graphics:    no base is supported by two distinct pointers");
-            }
-        }
-        if let Some(group) = &drawable.shader_group {
-            println!(
-                "shaders:     {} of {} slots",
-                group.shaders.len(),
-                group.count
-            );
-            for shader in &group.shaders {
-                println!(
-                    "             at {:#x}: marker {:#010X}, {} texture of {} parameters, {} of {} slots bound",
-                    shader.at,
-                    shader.marker,
-                    shader.texture_parameters,
-                    shader.total_parameters,
-                    shader.bound_slots,
-                    shader.slots
-                );
-            }
-        }
-        for issue in &drawable.issues {
-            println!("warning: drawable: {issue}");
-        }
-        println!(
-            "bounds:      model union {} (delta {:.6}), header union {}",
-            if drawable.model_union.matches {
-                "matches"
-            } else {
-                "differs"
-            },
-            drawable.model_union.delta,
-            match drawable.header_union {
-                Some(check) if check.matches => "matches",
-                Some(_) => "differs (not a failure)",
-                None => "not evaluated",
-            }
-        );
-        println!(
-            "materials:   {} bound, {} unbound, {} invalid of {} slots; keys not resolved",
-            drawable.materials.bound,
-            drawable.materials.unbound,
-            drawable.materials.invalid,
-            drawable.materials.declared_slots
-        );
-    }
-    if let Some(dictionary) = &dictionary {
-        println!();
-        let empty = dictionary["empty"].as_bool().unwrap_or(false);
-        if empty {
-            println!("dictionary:  empty; no hash or value array");
-        } else {
-            println!(
-                "dictionary:  {} hashes of {} capacity, {} records; allocation partition {}",
-                dictionary["hash_count"],
-                dictionary["hash_capacity"],
-                dictionary["value_count"],
-                if dictionary["checks"]["partition_ok"].as_bool() == Some(true) {
-                    "agrees"
-                } else {
-                    "does not agree"
+#[allow(clippy::too_many_arguments)]
+fn extract_entries(
+    context: &Context,
+    names: &[PathBuf],
+    archive: &Archive,
+    entries: Vec<ArchiveEntry>,
+    recursive: bool,
+    depth: usize,
+    limits: &mut NestedLimits,
+    opened: &mut usize,
+    target: &mut Target,
+    overwrite: bool,
+    raw: bool,
+    report: &mut ExtractReport,
+) {
+    for entry in entries {
+        let path = archive.entry_path(&entry);
+        let components = path.components();
+        let fallback = format!("recovered-0x{:010X}", entry.offset.unwrap_or_default());
+        match target.path_for(&components, &fallback) {
+            Ok(destination) => {
+                let cancel = AtomicBool::new(false);
+                let written = output::write_file(&destination, overwrite, |writer| {
+                    if raw {
+                        archive.write_raw(&entry, writer, MAX_OUTPUT, &cancel)
+                    } else {
+                        archive.write_entry(&entry, writer, MAX_OUTPUT, &cancel)
+                    }
+                });
+                match written {
+                    Ok(bytes) => {
+                        report.written += 1;
+                        report.entries.push(json!({
+                            "path": path.display(),
+                            "provenance": entry.provenance.code(),
+                            "output": destination.display().to_string(),
+                            "bytes": bytes,
+                            "representation": if raw { "stored" } else { "decoded" },
+                        }));
+                    }
+                    Err(reason) => {
+                        report.fail(&path.display(), reason);
+                    }
                 }
-            );
+            }
+            Err(reason) => {
+                report.fail(&path.display(), reason);
+            }
         }
-        if let Some(record) = dictionary.get("record") {
-            println!("             record {}", record["index"]);
-            println!(
-                "             {} × {}, format {}, {} mip levels",
-                record["width"], record["height"], record["format_id"], record["mip_levels"]
-            );
-            println!(
-                "             name {} {}",
-                record["name"]["variant"].as_str().unwrap_or("-"),
-                record["name"]["check"].as_str().unwrap_or("-")
-            );
-        } else if let Some(items) = dictionary["records"]["items"].as_array() {
-            for record in items {
-                println!(
-                    "             {:<4} at {} {} × {} format {:<3} {} mip  name {}",
-                    record["index"],
-                    record["offset"].as_str().unwrap_or("-"),
-                    record["width"],
-                    record["height"],
-                    record["format_id"],
-                    record["mip_levels"],
-                    record["name"]["check"].as_str().unwrap_or("-"),
+        if !recursive || depth >= 8 {
+            continue;
+        }
+        if !(entry.is_archive_type() || entry.provenance == Provenance::Recovered) {
+            continue;
+        }
+        if *opened >= MAX_NESTED_ARCHIVES {
+            report.truncated = true;
+            continue;
+        }
+        match context.open_child(archive, &entry, *limits) {
+            Ok((child, spent)) => {
+                limits.spooled += spent;
+                *opened += 1;
+                let child_entries = match context.tables(child.origin(), names) {
+                    Ok(tables) => child.entries(&tables),
+                    Err(reason) => {
+                        report.fail(&child.path.archive_display(), reason);
+                        continue;
+                    }
+                };
+                extract_entries(
+                    context,
+                    names,
+                    &child,
+                    child_entries,
+                    recursive,
+                    depth + 1,
+                    limits,
+                    opened,
+                    target,
+                    overwrite,
+                    raw,
+                    report,
                 );
+            }
+            Err(reason) => {
+                report.fail(&path.display(), reason);
             }
         }
     }
-    Ok(())
 }
 
-/// Piping into `head` closes stdout early; that is not a failure.
-pub(crate) fn ignore_broken_pipe(err: io::Error) -> io::Result<()> {
-    if err.kind() == io::ErrorKind::BrokenPipe {
-        Ok(())
-    } else {
-        Err(err)
-    }
+fn print_json(value: &Value) -> Result<(), CliError> {
+    let text =
+        serde_json::to_string_pretty(value).map_err(|err| CliError::failure(err.to_string()))?;
+    println!("{text}");
+    Ok(())
 }

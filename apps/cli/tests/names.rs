@@ -68,6 +68,7 @@ fn indexes_rows_across_archives_and_skips_broken_files() {
     sample_archives(temp.path());
     let executable = temp.path().join("alpha.rpf");
     let report = json(&lforge(&[
+        "debug",
         "names",
         "index",
         temp.path().to_str().unwrap(),
@@ -98,6 +99,7 @@ fn harvests_payload_text_and_exports_a_lut_that_resolves_again() {
     let executable = temp.path().join("alpha.rpf");
     let results = temp.path().join("results.jsonl");
     let report = json(&lforge(&[
+        "debug",
         "names",
         "harvest",
         temp.path().to_str().unwrap(),
@@ -137,6 +139,7 @@ fn harvests_payload_text_and_exports_a_lut_that_resolves_again() {
 
     let lut = temp.path().join("resolved.lut");
     let exported = json(&lforge(&[
+        "debug",
         "names",
         "export",
         results.to_str().unwrap(),
@@ -161,6 +164,7 @@ fn harvests_payload_text_and_exports_a_lut_that_resolves_again() {
 
     let archive = temp.path().join("alpha.rpf");
     let resolved = json(&lforge(&[
+        "debug",
         "archive",
         "metadata",
         archive.to_str().unwrap(),
@@ -205,6 +209,7 @@ fn export_refuses_a_harvest_without_matches() {
     let results = temp.path().join("empty.jsonl");
     std::fs::write(&results, "").unwrap();
     let output = lforge(&[
+        "debug",
         "names",
         "export",
         results.to_str().unwrap(),
@@ -222,6 +227,7 @@ fn harvest_reports_transform_skips() {
     let executable = temp.path().join("alpha.rpf");
     let output = temp.path().join("results.jsonl");
     let report = json(&lforge(&[
+        "debug",
         "names",
         "harvest",
         temp.path().to_str().unwrap(),

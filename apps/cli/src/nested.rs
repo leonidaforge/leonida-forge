@@ -86,11 +86,6 @@ impl Selector {
         }
     }
 
-    /// `row` or `zip`, the selector's kind.
-    pub fn selector_kind(&self) -> &'static str {
-        self.kind()
-    }
-
     /// The row or central-directory index the selector names.
     pub fn selector_index(&self) -> u64 {
         self.index()

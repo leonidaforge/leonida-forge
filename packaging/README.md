@@ -27,9 +27,9 @@ For the CLI:
 lforge --help
 lforge info
 lforge archive info game.rpf
-lforge archive recover game.rpf --list
-lforge archive metadata game.rpf --executable game.exe --entries --json
-lforge archive extract game.rpf --executable game.exe --row 42 --output entry.bin
+lforge archive ls game.rpf
+lforge archive --exe game.exe ls game.rpf --json
+lforge debug archive metadata game.rpf --executable game.exe --entries --json
 ```
 
 ## RPF9 support
@@ -74,10 +74,10 @@ This is not full native GTA VI RPF9 support.
 - Export an entry from its context menu or from **File > Save Selection As**.
 - List and export recovery candidates from the CLI.
 - Index native hashes, harvest candidate names from readable payloads and the
-  local executable, and export validated LUT files with `lforge names`.
+  local executable, and export validated LUT files with `lforge debug names`.
 - List, search and export deterministic manifests of authenticated native rows
   with `lforge archive ls`, `search` and `manifest`, and audit the LUTs with
-  `lforge names audit`.
+  `lforge debug names audit`.
 
 ## Known limitations
 

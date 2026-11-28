@@ -65,7 +65,7 @@ fn info_reports_header_and_recovery_summary() {
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
     let info = json(&lforge(
-        &["archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "info", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["format"], "RPF9");
@@ -83,7 +83,10 @@ fn info_reports_header_and_recovery_summary() {
     })));
     assert!(!temp.path().join("Leonida Forge").exists());
 
-    let text = lforge(&["archive", "info", path, "--no-cache"], temp.path());
+    let text = lforge(
+        &["debug", "archive", "info", path, "--no-cache"],
+        temp.path(),
+    );
     let stdout = String::from_utf8(text.stdout).unwrap();
     assert!(stdout.contains("format:      RPF9"));
     assert!(stdout.contains("table of contents is encrypted"));
@@ -95,7 +98,7 @@ fn list_distinguishes_entries_and_unrecovered_regions() {
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
     let listing = json(&lforge(
-        &["archive", "list", path, "--json", "--no-cache"],
+        &["debug", "archive", "list", path, "--json", "--no-cache"],
         temp.path(),
     ));
     let entries = listing["entries"].as_array().unwrap();
@@ -118,7 +121,10 @@ fn list_distinguishes_entries_and_unrecovered_regions() {
     assert_eq!(regions[0]["size"], 32);
     assert!(listing["note"].as_str().unwrap().contains("encrypted"));
 
-    let text = lforge(&["archive", "list", path, "--no-cache"], temp.path());
+    let text = lforge(
+        &["debug", "archive", "list", path, "--no-cache"],
+        temp.path(),
+    );
     let stdout = String::from_utf8(text.stdout).unwrap();
     assert!(stdout.contains("0x0000000080 xml        complete"));
     assert!(stdout.contains("unrecovered"));
@@ -131,13 +137,16 @@ fn an_archive_without_streams_is_not_reported_as_empty() {
     write_rpf(&path, &[vec![0x99; 100]]);
     let path = path.to_str().unwrap();
     let listing = json(&lforge(
-        &["archive", "list", path, "--json", "--no-cache"],
+        &["debug", "archive", "list", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert!(listing["entries"].as_array().unwrap().is_empty());
     let note = listing["note"].as_str().unwrap();
     assert!(note.contains("does not mean the archive is empty"));
-    let text = lforge(&["archive", "info", path, "--no-cache"], temp.path());
+    let text = lforge(
+        &["debug", "archive", "info", path, "--no-cache"],
+        temp.path(),
+    );
     assert!(
         String::from_utf8(text.stdout)
             .unwrap()
@@ -150,11 +159,17 @@ fn a_second_run_uses_the_cache_in_app_data() {
     let temp = tempfile::tempdir().unwrap();
     let path = sample(temp.path());
     let path = path.to_str().unwrap();
-    let first = json(&lforge(&["archive", "info", path, "--json"], temp.path()));
+    let first = json(&lforge(
+        &["debug", "archive", "info", path, "--json"],
+        temp.path(),
+    ));
     assert_eq!(first["index_source"], "scan");
     let cache = temp.path().join("Leonida Forge").join("cache").join("rpf");
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
-    let second = json(&lforge(&["archive", "info", path, "--json"], temp.path()));
+    let second = json(&lforge(
+        &["debug", "archive", "info", path, "--json"],
+        temp.path(),
+    ));
     assert_eq!(second["index_source"], "cache");
     assert_eq!(second["entries"], first["entries"]);
 }
@@ -177,7 +192,13 @@ fn rejects_files_that_are_not_rpf9_archives() {
         (&missing, "cannot open"),
     ] {
         let output = lforge(
-            &["archive", "list", path.to_str().unwrap(), "--no-cache"],
+            &[
+                "debug",
+                "archive",
+                "list",
+                path.to_str().unwrap(),
+                "--no-cache",
+            ],
             temp.path(),
         );
         assert_eq!(output.status.code(), Some(1));
@@ -216,7 +237,7 @@ fn reports_reconstructed_resources() {
     let path = path.to_str().unwrap();
 
     let info = json(&lforge(
-        &["archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "info", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["resources"]["count"], 1);
@@ -224,7 +245,7 @@ fn reports_reconstructed_resources() {
     assert_eq!(info["resources"]["graphics_size"], 0x2_0000);
 
     let listing = json(&lforge(
-        &["archive", "list", path, "--json", "--no-cache"],
+        &["debug", "archive", "list", path, "--json", "--no-cache"],
         temp.path(),
     ));
     let entries = listing["entries"].as_array().unwrap();
@@ -235,7 +256,15 @@ fn reports_reconstructed_resources() {
 
     let id = format!("0x{:X}", offsets[0]);
     let report = json(&lforge(
-        &["archive", "resource", path, &id, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "resource",
+            path,
+            &id,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
     assert_eq!(report["offset"], offsets[0]);
@@ -249,6 +278,7 @@ fn reports_reconstructed_resources() {
     // A page id leads to its resource.
     let by_page = json(&lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path,
@@ -261,7 +291,7 @@ fn reports_reconstructed_resources() {
     assert_eq!(by_page, report);
 
     let text = lforge(
-        &["archive", "resource", path, &id, "--no-cache"],
+        &["debug", "archive", "resource", path, &id, "--no-cache"],
         temp.path(),
     );
     let stdout = String::from_utf8(text.stdout).unwrap();
@@ -269,7 +299,7 @@ fn reports_reconstructed_resources() {
     assert!(stdout.contains("warning: 1 of 2 graphics pages found"));
 
     let missing = lforge(
-        &["archive", "resource", path, "0x40", "--no-cache"],
+        &["debug", "archive", "resource", path, "0x40", "--no-cache"],
         temp.path(),
     );
     assert_eq!(missing.status.code(), Some(1));
@@ -287,6 +317,7 @@ fn refuses_a_drawable_walk_of_a_resource_without_the_chain() {
     let id = format!("0x{:X}", offsets[0]);
     let output = lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),
@@ -366,6 +397,7 @@ fn metadata_lists_decoded_entries_with_names() {
     let archive = archive.to_str().unwrap();
     let candidates = candidates.to_str().unwrap();
     let args = [
+        "debug",
         "archive",
         "metadata",
         archive,
@@ -418,6 +450,7 @@ fn metadata_lists_decoded_entries_with_names() {
 
     let limited = json(&lforge(
         &[
+            "debug",
             "archive",
             "metadata",
             archive,
@@ -437,7 +470,15 @@ fn metadata_lists_decoded_entries_with_names() {
             > 0
     );
     let text = lforge(
-        &["archive", "metadata", archive, "--entries", "--limit", "1"],
+        &[
+            "debug",
+            "archive",
+            "metadata",
+            archive,
+            "--entries",
+            "--limit",
+            "1",
+        ],
         temp.path(),
     );
     assert!(
@@ -454,6 +495,7 @@ fn metadata_explains_why_entries_are_unavailable() {
     decoded_rpf(&processed, 9);
     let report = json(&lforge(
         &[
+            "debug",
             "archive",
             "metadata",
             processed.to_str().unwrap(),
@@ -480,7 +522,13 @@ fn metadata_explains_why_entries_are_unavailable() {
     // A header whose table layout is invalid is still reported.
     let path = sample(temp.path());
     let report = json(&lforge(
-        &["archive", "metadata", path.to_str().unwrap(), "--json"],
+        &[
+            "debug",
+            "archive",
+            "metadata",
+            path.to_str().unwrap(),
+            "--json",
+        ],
         temp.path(),
     ));
     assert_eq!(report["state"], "unreadable");
@@ -507,6 +555,7 @@ fn metadata_reports_declared_and_unconfirmed_name_mappings() {
 
     let report = json(&lforge(
         &[
+            "debug",
             "archive",
             "metadata",
             archive_text,
@@ -547,6 +596,7 @@ fn metadata_reports_declared_and_unconfirmed_name_mappings() {
     std::fs::write(&names, format!("hash64:{hash:016X}\tNotTheName\n")).unwrap();
     let report = json(&lforge(
         &[
+            "debug",
             "archive",
             "metadata",
             archive_text,
@@ -567,7 +617,14 @@ fn metadata_reports_declared_and_unconfirmed_name_mappings() {
     // Without a local table only the built-in mappings apply, and none of them
     // has this key.
     let report = json(&lforge(
-        &["archive", "metadata", archive_text, "--entries", "--json"],
+        &[
+            "debug",
+            "archive",
+            "metadata",
+            archive_text,
+            "--entries",
+            "--json",
+        ],
         temp.path(),
     ));
     let names = &report["entries"]["names"];
@@ -583,7 +640,14 @@ fn metadata_reports_declared_and_unconfirmed_name_mappings() {
     let sidecar = temp.path().join("mapped.rpf.names.txt");
     std::fs::write(&sidecar, "item.rpf\n").unwrap();
     let report = json(&lforge(
-        &["archive", "metadata", archive_text, "--entries", "--json"],
+        &[
+            "debug",
+            "archive",
+            "metadata",
+            archive_text,
+            "--entries",
+            "--json",
+        ],
         temp.path(),
     ));
     assert_eq!(report["entries"]["names"]["sidecar"], true);
@@ -616,7 +680,7 @@ fn metadata_rejects_invalid_arguments() {
         (vec!["--candidates", "missing.txt"], "cannot read"),
     ] {
         let output = lforge(
-            &[&["archive", "metadata", archive][..], &args].concat(),
+            &[&["debug", "archive", "metadata", archive][..], &args].concat(),
             temp.path(),
         );
         assert_eq!(output.status.code(), Some(1));
@@ -630,12 +694,15 @@ fn metadata_rejects_invalid_arguments() {
         vec!["--candidates", candidates, "--extension", "ydr=7:other"],
     ] {
         let output = lforge(
-            &[&["archive", "metadata", archive][..], &args].concat(),
+            &[&["debug", "archive", "metadata", archive][..], &args].concat(),
             temp.path(),
         );
         assert_eq!(output.status.code(), Some(2), "{args:?}");
     }
-    let output = lforge(&["archive", "metadata", "missing.rpf"], temp.path());
+    let output = lforge(
+        &["debug", "archive", "metadata", "missing.rpf"],
+        temp.path(),
+    );
     assert_eq!(output.status.code(), Some(1));
 }
 
@@ -647,7 +714,7 @@ fn a_psin_stream_is_named_psin_not_pso() {
     let path = path.to_str().unwrap();
 
     let listing = json(&lforge(
-        &["archive", "list", path, "--json", "--no-cache"],
+        &["debug", "archive", "list", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(listing["schema"], "leonida-forge.archive-list/1");
@@ -660,7 +727,7 @@ fn a_psin_stream_is_named_psin_not_pso() {
     assert!(!text.contains("\"pso\""), "{text}");
 
     let info = json(&lforge(
-        &["archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "info", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["schema"], "leonida-forge.archive-info/1");
@@ -706,7 +773,7 @@ fn a_raw_continuation_resource_after_another_one_does_not_panic() {
     let path = path.to_str().unwrap();
 
     let info = json(&lforge(
-        &["archive", "info", path, "--json", "--no-cache"],
+        &["debug", "archive", "info", path, "--json", "--no-cache"],
         temp.path(),
     ));
     assert_eq!(info["resources"]["count"], 2);
@@ -717,7 +784,15 @@ fn a_raw_continuation_resource_after_another_one_does_not_panic() {
 
     let id = format!("0x{:X}", offset);
     let report = json(&lforge(
-        &["archive", "resource", path, &id, "--json", "--no-cache"],
+        &[
+            "debug",
+            "archive",
+            "resource",
+            path,
+            &id,
+            "--json",
+            "--no-cache",
+        ],
         temp.path(),
     ));
     assert_eq!(report["status"], "complete");
@@ -735,7 +810,7 @@ fn a_raw_continuation_resource_after_another_one_does_not_panic() {
     assert!(report["issues"].as_array().unwrap().is_empty());
 
     let text = lforge(
-        &["archive", "resource", path, &id, "--no-cache"],
+        &["debug", "archive", "resource", path, &id, "--no-cache"],
         temp.path(),
     );
     assert!(text.status.success());
@@ -762,6 +837,7 @@ fn a_damaged_tail_after_a_resource_is_reported_not_counted() {
     let id = format!("0x{:X}", offset);
     let report = json(&lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),
@@ -859,6 +935,7 @@ fn a_resource_dictionary_is_inspected_record_by_record() {
     let id = format!("0x{:X}", offset);
     let report = json(&lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),
@@ -889,6 +966,7 @@ fn a_resource_dictionary_is_inspected_record_by_record() {
 
     let one = json(&lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),
@@ -906,6 +984,7 @@ fn a_resource_dictionary_is_inspected_record_by_record() {
 
     let text = lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),
@@ -942,6 +1021,7 @@ fn a_resource_that_is_not_a_dictionary_is_refused() {
     let id = format!("0x{:X}", offset);
     let output = lforge(
         &[
+            "debug",
             "archive",
             "resource",
             path.to_str().unwrap(),

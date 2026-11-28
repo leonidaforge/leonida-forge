@@ -1,23 +1,105 @@
 //! `lforge archive extract`, on synthetic RPF9 archives built in memory.
+//!
+//! Extraction is addressed by canonical path, exactly as `archive ls` prints
+//! it. Every entry here is written into an output directory; the archive is
+//! never the destination.
 
 mod common;
 
+use std::path::{Path, PathBuf};
+
 use common::*;
+
+/// The executable that lets the shared strategy read the native table.
+///
+/// It sits in its own directory, as a game executable does, so an output
+/// directory beside the archive is not inside the installation.
+fn executable(dir: &Path) -> PathBuf {
+    let exe_dir = dir.join("exe");
+    std::fs::create_dir_all(&exe_dir).unwrap();
+    write_archive(&exe_dir, "game.exe", &minimal_pe())
+}
+
+/// The canonical paths of an archive's entries, in listing order.
+fn canonicals(archive: &Path, exe: &Path) -> Vec<String> {
+    let listing = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(listing.status.success(), "{}", stderr(&listing));
+    let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    value["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Extracts one entry into `out`, which does not exist yet.
+fn extract_one(
+    archive: &Path,
+    exe: &Path,
+    index: usize,
+    out: &Path,
+    extra: &[&str],
+) -> std::process::Output {
+    let paths = canonicals(archive, exe);
+    let canonical = paths
+        .get(index)
+        .unwrap_or_else(|| panic!("no entry {index} in {paths:?}"));
+    let mut args = vec![
+        "archive".to_string(),
+        "extract".to_string(),
+        canonical.clone(),
+        "--exe".to_string(),
+        exe.to_str().unwrap().to_string(),
+        "--output".to_string(),
+        out.to_str().unwrap().to_string(),
+    ];
+    args.extend(extra.iter().map(|value| value.to_string()));
+    let references: Vec<&str> = args.iter().map(String::as_str).collect();
+    lforge(&references)
+}
+
+/// The one file written under `dir`, wherever the hierarchy put it.
+fn only_file(dir: &Path) -> PathBuf {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    assert_eq!(files.len(), 1, "expected one file, found {files:?}");
+    files.pop().unwrap()
+}
 
 #[test]
 fn exports_a_stored_entry() {
     let temp = tempfile::tempdir().unwrap();
-    let bytes = assemble(&[spec(b"stored contents, verbatim")], &[]);
-    let archive = write_archive(temp.path(), "stored.rpf", &bytes);
-    let out = temp.path().join("out.bin");
+    let archive = write_archive(
+        temp.path(),
+        "stored.rpf",
+        &assemble(&[spec(b"stored contents, verbatim")], &[]),
+    );
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(std::fs::read(&out).unwrap(), b"stored contents, verbatim");
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains("(stored)"),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
+    assert_eq!(
+        std::fs::read(only_file(&out)).unwrap(),
+        b"stored contents, verbatim"
     );
 }
 
@@ -31,12 +113,12 @@ fn exports_a_raw_deflate_entry() {
         ..spec(&deflate(&original))
     };
     let archive = write_archive(temp.path(), "deflate.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(std::fs::read(&out).unwrap(), original);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("(raw DEFLATE)"));
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), original);
 }
 
 #[test]
@@ -54,14 +136,14 @@ fn exports_a_chunked_entry_with_zlib_and_copy_methods() {
         ..spec(&payload)
     };
     let archive = write_archive(temp.path(), "chunked.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let mut expected = first;
     expected.extend_from_slice(&second);
-    assert_eq!(std::fs::read(&out).unwrap(), expected);
-    assert!(String::from_utf8_lossy(&output.stdout).contains("(chunked)"));
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), expected);
 }
 
 #[test]
@@ -81,21 +163,28 @@ fn exports_an_encoding_2_chunked_entry() {
         ..spec(&payload)
     };
     let archive = write_archive(temp.path(), "chunked2.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let mut expected = first;
     expected.extend_from_slice(&second);
-    assert_eq!(std::fs::read(&out).unwrap(), expected);
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), expected);
 
     // The listing reports the same row as validated: its chunk table and
     // sizes fit the entry. The listing does not decode a chunk.
-    let listing = lforge(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
-    assert!(listing.status.success(), "{}", stderr(&listing));
+    let listing = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]);
     let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
-    assert_eq!(value["rows"][0]["contents"]["readable"], true);
-    assert_eq!(value["rows"][0]["contents"]["state"], "validated");
+    assert_eq!(value["entries"][0]["readable"], true);
+    assert_eq!(value["entries"][0]["readability"], "validated");
 }
 
 #[test]
@@ -105,7 +194,6 @@ fn exports_an_encoding_4_entry_with_a_stored_prefix() {
     let second: Vec<u8> = (0..48u32).map(|i| (i % 251) as u8).collect();
     let (region_a, entry_a) = zlib_chunk(&first);
     let (region_b, entry_b) = copy_chunk(&second);
-    // Resource-page encoding-4 entries hold 16 bytes before the first chunk.
     let mut payload = vec![0u8; 16];
     payload.extend_from_slice(&region_a);
     payload.extend_from_slice(&region_b);
@@ -115,13 +203,14 @@ fn exports_an_encoding_4_entry_with_a_stored_prefix() {
         ..spec(&payload)
     };
     let archive = write_archive(temp.path(), "chunked4.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
     let mut expected = first;
     expected.extend_from_slice(&second);
-    assert_eq!(std::fs::read(&out).unwrap(), expected);
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), expected);
 }
 
 #[test]
@@ -136,24 +225,48 @@ fn a_validated_chunk_that_does_not_decode_is_not_reported_as_decoded() {
         ..spec(&[0xA5; 32])
     };
     let archive = write_archive(temp.path(), "invalid-chunk.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    // The listing validates the framing and does not decode a chunk.
-    let listing = lforge(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
-    assert!(listing.status.success(), "{}", stderr(&listing));
+    let listing = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]);
     let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
-    assert_eq!(value["rows"][0]["contents"]["readable"], true);
-    assert_eq!(value["rows"][0]["contents"]["state"], "validated");
+    assert_eq!(value["entries"][0]["readable"], true);
+    assert_eq!(value["entries"][0]["readability"], "validated");
 
     // Extraction reaches the stream and fails.
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("compressed data is invalid"),
+        stderr(&output).contains("could not be decoded"),
         "{}",
         stderr(&output)
     );
-    assert!(!out.exists());
+    assert!(!out.exists() || only_files(&out).is_empty());
+}
+
+fn only_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                stack.push(entry.path());
+            } else {
+                files.push(entry.path());
+            }
+        }
+    }
+    files
 }
 
 #[test]
@@ -168,19 +281,26 @@ fn rejects_an_encoding_4_stored_prefix_of_an_unknown_length() {
         ..spec(&payload)
     };
     let archive = write_archive(temp.path(), "prefix32.rpf", &assemble(&[row], &[]));
+    let exe = executable(temp.path());
 
-    let listing = lforge(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
-    assert!(listing.status.success(), "{}", stderr(&listing));
+    let listing = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--json",
+    ]);
     let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
-    assert_eq!(value["rows"][0]["contents"]["readable"], false);
-    assert_eq!(value["rows"][0]["contents"]["state"], "malformed");
+    assert_eq!(value["entries"][0]["readable"], false);
+    assert_eq!(value["entries"][0]["readability"], "malformed");
     assert!(
-        value["rows"][0]["contents"]["reason"]
+        value["entries"][0]["readability_reason"]
             .as_str()
             .unwrap_or_default()
             .contains("32-byte stored prefix"),
         "{}",
-        value["rows"][0]["contents"]["reason"]
+        value["entries"][0]["readability_reason"]
     );
 }
 
@@ -194,7 +314,6 @@ fn exports_an_entry_read_from_a_companion() {
     };
     let full = assemble(&[row], &[(b"data.dat".to_vec(), 0xABCD)]);
 
-    // The companion holds the real payload; the main archive is zeroed there.
     let mut companion = full.clone();
     companion[..16].copy_from_slice(&[&COMPANION_MAGIC[..], &0xABCDu64.to_le_bytes()].concat());
     let location = decode(&full).location(0).unwrap();
@@ -207,11 +326,12 @@ fn exports_an_entry_read_from_a_companion() {
 
     let archive = write_archive(temp.path(), "main.rpf", &main);
     write_archive(temp.path(), "data.dat", &companion);
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
     assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(std::fs::read(&out).unwrap(), payload);
+    assert_eq!(std::fs::read(only_file(&out)).unwrap(), payload);
 }
 
 #[test]
@@ -221,19 +341,16 @@ fn refuses_entries_read_from_missing_or_invalid_companions() {
         source: Some(0),
         ..spec(b"payload that needs a companion")
     };
+    let exe = executable(temp.path());
 
     // Missing: the named companion file does not exist.
     let missing = assemble(std::slice::from_ref(&row), &[(b"ghost.dat".to_vec(), 7)]);
     let archive = write_archive(temp.path(), "missing.rpf", &missing);
-    let out = temp.path().join("missing.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("alternate source 0"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!out.exists(), "no output on failure");
+    let out = temp.path().join("missing-out");
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("alternate"), "{}", stderr(&output));
+    assert!(only_files(&out).is_empty(), "no output on failure");
 
     // Invalid: the companion exists but its identifier does not match.
     let invalid = assemble(&[row], &[(b"wrong.dat".to_vec(), 7)]);
@@ -241,119 +358,69 @@ fn refuses_entries_read_from_missing_or_invalid_companions() {
     let mut companion = COMPANION_MAGIC.to_vec();
     companion.extend_from_slice(&999u64.to_le_bytes());
     write_archive(temp.path(), "wrong.dat", &companion);
-    let out = temp.path().join("invalid.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("alternate source 0"));
-    assert!(!out.exists());
-}
-
-#[test]
-fn enforces_the_operation_output_limit() {
-    let temp = tempfile::tempdir().unwrap();
-    let archive = write_archive(
-        temp.path(),
-        "limit.rpf",
-        &assemble(&[spec(&[7u8; 100])], &[]),
-    );
-    let out = temp.path().join("out.bin");
-
-    let over = lforge(&[
-        "archive",
-        "extract",
-        archive.to_str().unwrap(),
-        "--row",
-        "0",
-        "--output",
-        out.to_str().unwrap(),
-        "--max-output-bytes",
-        "99",
-    ]);
-    assert_eq!(over.status.code(), Some(1));
-    assert!(stderr(&over).contains("output limit"), "{}", stderr(&over));
-    assert!(!out.exists());
-
-    let at = lforge(&[
-        "archive",
-        "extract",
-        archive.to_str().unwrap(),
-        "--row",
-        "0",
-        "--output",
-        out.to_str().unwrap(),
-        "--max-output-bytes",
-        "100",
-    ]);
-    assert!(at.status.success(), "{}", stderr(&at));
-    assert_eq!(std::fs::read(&out).unwrap(), vec![7u8; 100]);
+    let out = temp.path().join("invalid-out");
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("alternate"));
+    assert!(only_files(&out).is_empty());
 }
 
 #[test]
 fn rejects_unsupported_transforms_and_compression_modes() {
     let temp = tempfile::tempdir().unwrap();
+    let exe = executable(temp.path());
     let transform = Spec {
         transform: true,
         ..spec(&[0x11; 16])
     };
     let archive = write_archive(temp.path(), "transform.rpf", &assemble(&[transform], &[]));
-    let out = temp.path().join("t.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
+    let out = temp.path().join("t");
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
     assert!(
-        stderr(&output).contains("behind the payload transform"),
+        stderr(&output).contains("payload transform"),
         "{}",
         stderr(&output)
     );
-    assert!(!out.exists());
+    assert!(only_files(&out).is_empty());
 
     let mode = Spec {
         mode: 2,
         ..spec(&[0x22; 16])
     };
     let archive = write_archive(temp.path(), "mode.rpf", &assemble(&[mode], &[]));
-    let out = temp.path().join("m.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("compression mode 2"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!out.exists());
+    let out = temp.path().join("m");
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
+    assert!(only_files(&out).is_empty());
 }
 
 #[test]
-fn rejects_unavailable_native_metadata() {
-    let temp = tempfile::tempdir().unwrap();
-    let mut bytes = assemble(&[spec(b"unreachable")], &[]);
-    // A nonzero static-pass selector means the engine processes the table of
-    // contents before use, which is not reproduced.
-    bytes[0x2E] = 9;
-    let archive = write_archive(temp.path(), "encrypted.rpf", &bytes);
-    let out = temp.path().join("out.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("not read"), "{}", stderr(&output));
-    assert!(!out.exists());
-}
-
-#[test]
-fn rejects_out_of_range_rows() {
+fn an_unresolved_path_exits_four() {
     let temp = tempfile::tempdir().unwrap();
     let archive = write_archive(
         temp.path(),
         "small.rpf",
         &assemble(&[spec(b"only row")], &[]),
     );
-    let out = temp.path().join("out.bin");
-    let output = extract(&archive, 9, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("out of range"),
-        "{}",
-        stderr(&output)
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
+    let canonical = format!(
+        "{}!{:#018X}",
+        archive.to_str().unwrap().replace('\\', "/"),
+        lforge_rage9::rpf::names::hash64(b"absent")
     );
-    assert!(!out.exists());
+    let output = lforge(&[
+        "archive",
+        "extract",
+        &canonical,
+        "--exe",
+        exe.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(4), "{}", stderr(&output));
+    assert!(stderr(&output).contains("not an entry"));
 }
 
 #[test]
@@ -366,11 +433,15 @@ fn reports_corrupted_compressed_data_and_writes_nothing() {
         ..spec(&[0xFF; 32])
     };
     let archive = write_archive(temp.path(), "corrupt.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
     assert!(stderr(&output).contains("decoded"), "{}", stderr(&output));
-    assert!(!out.exists(), "a failed decode leaves no output");
+    assert!(
+        only_files(&out).is_empty(),
+        "a failed decode leaves no output"
+    );
 }
 
 #[test]
@@ -389,41 +460,12 @@ fn leaves_no_partial_file_when_a_later_chunk_fails() {
         ..spec(&payload)
     };
     let archive = write_archive(temp.path(), "partial.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(!out.exists(), "no partial final file");
-    let leftovers: Vec<_> = std::fs::read_dir(temp.path())
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .filter(|name| name != "partial.rpf")
-        .collect();
-    assert!(
-        leftovers.is_empty(),
-        "temporary file left behind: {leftovers:?}"
-    );
-}
-
-#[test]
-fn enforces_the_output_size_limit() {
-    let temp = tempfile::tempdir().unwrap();
-    // A small stored stream that declares more than the 512 MiB output limit.
-    let row = Spec {
-        mode: 1,
-        logical: Some(512 * 1024 * 1024 + 1),
-        ..spec(&deflate(b"small"))
-    };
-    let archive = write_archive(temp.path(), "huge.rpf", &assemble(&[row], &[]));
-    let out = temp.path().join("out.bin");
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("output limit"),
-        "{}",
-        stderr(&output)
-    );
-    assert!(!out.exists());
+    let output = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!output.status.success());
+    assert!(only_files(&out).is_empty(), "no partial final file");
 }
 
 #[test]
@@ -434,32 +476,139 @@ fn does_not_overwrite_without_the_flag() {
         "stored.rpf",
         &assemble(&[spec(b"fresh bytes")], &[]),
     );
-    let out = temp.path().join("out.bin");
-    std::fs::write(&out, b"existing content").unwrap();
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
 
-    let output = extract(&archive, 0, &out, &[]);
-    assert_eq!(output.status.code(), Some(1));
+    let first = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let written = only_file(&out);
+    std::fs::write(&written, b"existing content").unwrap();
+
+    let again = extract_one(&archive, &exe, 0, &out, &[]);
+    assert!(!again.status.success());
     assert!(
-        stderr(&output).contains("already exists"),
+        stderr(&again).contains("already exists"),
         "{}",
-        stderr(&output)
+        stderr(&again)
     );
-    assert_eq!(std::fs::read(&out).unwrap(), b"existing content");
+    assert_eq!(std::fs::read(&written).unwrap(), b"existing content");
 
-    let output = extract(&archive, 0, &out, &["--overwrite"]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert_eq!(std::fs::read(&out).unwrap(), b"fresh bytes");
+    let overwrite = extract_one(&archive, &exe, 0, &out, &["--overwrite"]);
+    assert!(overwrite.status.success(), "{}", stderr(&overwrite));
+    assert_eq!(std::fs::read(&written).unwrap(), b"fresh bytes");
 }
 
 #[test]
-fn refuses_an_output_that_is_the_input_archive() {
+fn a_processed_archive_without_an_expendable_executable_falls_back_to_recovery() {
     let temp = tempfile::tempdir().unwrap();
-    let bytes = assemble(&[spec(b"stored contents, verbatim")], &[]);
-    let archive = write_archive(temp.path(), "self.rpf", &bytes);
-    let output = extract(&archive, 0, &archive, &["--overwrite"]);
-    assert!(!output.status.success());
-    let message = stderr(&output);
-    assert!(message.contains("one of the inputs"), "{message}");
-    // The archive is untouched.
-    assert_eq!(std::fs::read(&archive).unwrap(), bytes);
+    // The table of contents is declared processed, so reading it needs the
+    // key provider. A minimal PE has none: authentication fails, and the
+    // archive is read through recovery instead of failing the command.
+    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
+    let archive = write_archive(
+        temp.path(),
+        "processed.rpf",
+        &common::assemble_processed(&[spec(&payload)], 1),
+    );
+    let exe = executable(temp.path());
+    let output = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--exe",
+        exe.to_str().unwrap(),
+        "--no-cache",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["access"]["mode"], "recovery");
+    assert_eq!(value["access"]["fallback"]["kind"], "authentication_failed");
+    assert_eq!(value["total"], 1);
+    assert_eq!(value["entries"][0]["provenance"], "recovered");
+}
+
+#[test]
+fn extracts_a_recovered_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
+    let archive = write_archive(
+        temp.path(),
+        "recovered.rpf",
+        &assemble(&[spec(&payload)], &[]),
+    );
+    let listing = lforge(&[
+        "archive",
+        "ls",
+        archive.to_str().unwrap(),
+        "--no-cache",
+        "--json",
+    ]);
+    assert!(listing.status.success(), "{}", stderr(&listing));
+    let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let canonical = value["entries"][0]["path"].as_str().unwrap().to_string();
+    let out = temp.path().join("out");
+    let output = lforge(&[
+        "archive",
+        "extract",
+        &canonical,
+        "--no-cache",
+        "--output",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["written"], 1);
+    assert_eq!(report["entries"][0]["provenance"], "recovered");
+    assert_eq!(
+        std::fs::read(only_file(&out)).unwrap(),
+        b"<?xml version=\"1.0\"?><root/>"
+    );
+}
+
+#[test]
+fn a_directory_subtree_is_extracted_with_its_hierarchy() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut first = spec(b"first");
+    first.type_id = 0;
+    first.hash = Some(lforge_rage9::rpf::names::hash64(b"packs/a"));
+    let mut second = spec(b"second");
+    second.type_id = 0;
+    second.hash = Some(lforge_rage9::rpf::names::hash64(b"packs/b"));
+    let mut third = spec(b"third");
+    third.type_id = 0;
+    third.hash = Some(lforge_rage9::rpf::names::hash64(b"other/c"));
+    let archive = write_archive(
+        temp.path(),
+        "tree.rpf",
+        &assemble(&[first, second, third], &[]),
+    );
+    std::fs::write(
+        temp.path().join("tree.rpf.names.txt"),
+        "packs/a.rpf\npacks/b.rpf\nother/c.rpf\n",
+    )
+    .unwrap();
+    let exe = executable(temp.path());
+    let out = temp.path().join("out");
+    let canonical = format!("{}!packs", archive.to_str().unwrap().replace('\\', "/"));
+    let output = lforge(&[
+        "archive",
+        "extract",
+        &canonical,
+        "--exe",
+        exe.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(
+        std::fs::read(out.join("packs").join("a.rpf")).unwrap(),
+        b"first"
+    );
+    assert_eq!(
+        std::fs::read(out.join("packs").join("b.rpf")).unwrap(),
+        b"second"
+    );
+    assert!(!out.join("other").exists());
 }

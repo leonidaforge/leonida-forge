@@ -151,6 +151,7 @@ fn a_resource_row_exports_the_shared_metadata_document() {
     let output_json = temp.path().join("document.json");
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),
@@ -217,6 +218,7 @@ fn a_resource_row_exports_xml_that_names_itself_as_generated() {
     let output_xml = temp.path().join("document.xml");
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),
@@ -262,6 +264,7 @@ fn a_resource_row_without_its_page_table_says_what_is_missing() {
     let bytes = assemble(&[stored], &[]);
     let archive = write_archive(temp.path(), "stored.rpf", &bytes);
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),

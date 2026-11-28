@@ -78,6 +78,7 @@ fn an_rbf0_row_exports_the_shared_metadata_document() {
     let output_json = temp.path().join("document.json");
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),
@@ -126,6 +127,7 @@ fn an_rbf0_row_exports_xml_that_names_itself_as_generated() {
     let output_xml = temp.path().join("document.xml");
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),
@@ -153,6 +155,7 @@ fn an_rbf0_row_is_inspectable_without_writing_a_document() {
     let archive = archive(temp.path());
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         archive.to_str().unwrap(),

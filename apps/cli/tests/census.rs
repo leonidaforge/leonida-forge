@@ -39,7 +39,7 @@ fn resource() -> Vec<u8> {
 }
 
 fn census(path: &Path, extra: &[&str]) -> Output {
-    let mut args = vec!["archive", "census", path.to_str().unwrap()];
+    let mut args = vec!["debug", "archive", "census", path.to_str().unwrap()];
     args.extend_from_slice(extra);
     lforge(&args)
 }

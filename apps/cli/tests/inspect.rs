@@ -5,7 +5,31 @@ mod common;
 
 use std::io::Write;
 
-use common::{assemble, lforge, spec, write_archive};
+use std::path::Path;
+use std::process::{Command, Output};
+
+use common::{assemble, spec, write_archive};
+
+/// Runs the CLI.
+fn run(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_lforge"))
+        .args(args)
+        .output()
+        .expect("failed to run lforge")
+}
+
+/// `binary inspect FILE` is no longer a public command. The same format
+/// recognition is reached through the diagnostic archive inspector, on one
+/// archive row, so these tests keep their assertions and now exercise the
+/// path that actually exists.
+fn lforge(args: &[&str]) -> Output {
+    if args.len() >= 3 && args[0] == "binary" && args[1] == "inspect" {
+        let mut rewritten = vec!["debug", "archive", "inspect", args[2], "--row", "0"];
+        rewritten.extend_from_slice(&args[3..]);
+        return run(&rewritten);
+    }
+    run(args)
+}
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use serde_json::Value;
@@ -96,9 +120,11 @@ fn block() -> Vec<u8> {
     zlib(&data)
 }
 
-fn write(dir: &std::path::Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
-    let path = dir.join(name);
-    std::fs::write(&path, bytes).unwrap();
+/// Writes `bytes` as the only row of a synthetic archive, so the diagnostic
+/// inspector can decode them exactly as they are.
+fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+    let path = dir.join(name).with_extension("rpf");
+    std::fs::write(&path, assemble(&[spec(bytes)], &[])).unwrap();
     path
 }
 
@@ -129,7 +155,7 @@ fn binary_inspect_reports_an_rds5_container() {
     assert_eq!(document["format"]["id"], "rds5");
     assert_eq!(document["format"]["support"], "structural");
     assert_eq!(
-        document["source"]["file"].as_str().unwrap(),
+        document["source"]["archive"].as_str().unwrap(),
         path.to_str().unwrap()
     );
     let structure = &document["structure"];
@@ -392,6 +418,7 @@ fn archive_inspect_reads_a_row_without_extracting_it() {
     let path = write_archive(temp.path(), "row.rpf", &assemble(&[spec(&payload)], &[]));
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -428,6 +455,7 @@ fn archive_inspect_names_the_payload_transform_descriptor() {
     let path = write_archive(temp.path(), "transform.rpf", &assemble(&[row], &[]));
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -473,6 +501,7 @@ fn archive_inspect_seeks_through_a_chunked_row() {
     let path = write_archive(temp.path(), "chunked.rpf", &assemble(&[row], &[]));
 
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),
@@ -500,6 +529,7 @@ fn archive_inspect_rejects_an_out_of_range_row() {
         &assemble(&[spec(&rds5(&[block()]))], &[]),
     );
     let output = lforge(&[
+        "debug",
         "archive",
         "inspect",
         path.to_str().unwrap(),

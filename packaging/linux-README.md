@@ -22,15 +22,15 @@ commands with an `--output` argument write a file, and only to the path given.
 ./lforge --help
 ./lforge info --json
 ./lforge archive info game.rpf
-./lforge archive recover game.rpf --list
-./lforge archive metadata game.rpf --executable game.exe --entries --json
-./lforge archive extract game.rpf --executable game.exe --row 42 --output entry.bin
+./lforge archive ls game.rpf
+./lforge archive --exe game.exe ls game.rpf --json
+./lforge debug archive metadata game.rpf --executable game.exe --entries --json
 ```
 
 The CLI validates publication packages for the website importer:
 
 ```sh
-./lforge catalog validate catalog-export.zip --json
+./lforge-exporter validate catalog-export.zip --json
 ```
 
 ## RPF9 support

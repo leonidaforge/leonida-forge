@@ -200,11 +200,11 @@ serializes.
 resource-form commands.
 
 ```text
-lforge archive inspect <archive> --row R --metadata-output doc.json
-lforge archive inspect <archive> --enter row:N --row R --metadata-output doc.xml --metadata-xml
+lforge debug archive inspect <archive> --row R --metadata-output doc.json
+lforge debug archive inspect <archive> --enter row:N --row R --metadata-output doc.xml --metadata-xml
 ```
 
-`lforge archive inspect` without `--metadata-output` reports the table counts
+`lforge debug archive inspect` without `--metadata-output` reports the table counts
 and the decoder's notes.
 
 ## Desktop

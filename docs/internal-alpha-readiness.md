@@ -47,14 +47,14 @@ pushed.
 - Filter the current listing by visible label, stored name hash or key, and
   type, without indexing the archive.
 - Index native hashes, harvest candidate strings from readable payloads and the
-  local executable, and export validated LUT files with `lforge names`.
+  local executable, and export validated LUT files with `lforge debug names`.
 - List, search and export deterministic manifests of authenticated native rows
   with `lforge archive ls`, `search` and `manifest`. Revalidate the bundled LUTs
-  and compare them with a Research checkout with `lforge names audit`.
+  and compare them with a Research checkout with `lforge debug names audit`.
 - Inspect any file as bytes in the Binary Inspector, including files inside
   archives.
 - Inspect a recognised file format from its contents, in the Binary Inspector and
-  with `lforge binary inspect` and `lforge archive inspect`. Both front ends use
+  with `lforge debug archive inspect` and `lforge archive inspect`. Both front ends use
   the same recogniser in `lforge-core`. The RDS5 container reports its header,
   record array, ETPF chunk extent, block catalogue, block storage classes and
   per-element descriptor values; `binary inspect --texture` reconstructs one

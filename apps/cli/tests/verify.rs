@@ -47,6 +47,7 @@ fn verifies_encoding_4_with_and_without_a_stored_prefix() {
     let output = temp.path().join("verify.jsonl");
 
     let result = lforge(&[
+        "debug",
         "archive",
         "verify",
         archive.to_str().unwrap(),
@@ -94,6 +95,7 @@ fn replaces_an_existing_output_only_when_asked() {
     std::fs::write(&output, "old\n").unwrap();
 
     let refused = lforge(&[
+        "debug",
         "archive",
         "verify",
         archive.to_str().unwrap(),
@@ -104,6 +106,7 @@ fn replaces_an_existing_output_only_when_asked() {
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "old\n");
 
     let replaced = lforge(&[
+        "debug",
         "archive",
         "verify",
         archive.to_str().unwrap(),
@@ -131,6 +134,7 @@ fn reports_a_chunk_that_does_not_decode() {
     let output = temp.path().join("verify.jsonl");
 
     let result = lforge(&[
+        "debug",
         "archive",
         "verify",
         archive.to_str().unwrap(),
