@@ -164,6 +164,34 @@ impl Target {
         Ok(candidate)
     }
 
+    /// The directory that stands for one entered archive, whose `components`
+    /// are its canonical path components after the root archive. Every
+    /// component becomes a directory.
+    pub fn directory_for(
+        &mut self,
+        components: &[String],
+        fallback: &str,
+    ) -> Result<PathBuf, String> {
+        let mut parts: Vec<String> = Vec::new();
+        for component in components {
+            for piece in component.split(['/', '\\']) {
+                if piece.is_empty() || piece == "." {
+                    continue;
+                }
+                parts.push(sanitize(piece));
+            }
+        }
+        if parts.is_empty() {
+            parts.push(sanitize(fallback));
+        }
+        let mut path = self.root.clone();
+        for part in parts {
+            path.push(part);
+        }
+        self.create_contained(&path)?;
+        Ok(path)
+    }
+
     /// Creates `directory` and refuses it if it resolves outside the root.
     fn create_contained(&self, directory: &Path) -> Result<(), String> {
         std::fs::create_dir_all(directory)

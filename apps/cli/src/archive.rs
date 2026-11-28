@@ -14,7 +14,7 @@ use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Subcommand};
 use lforge_core::access::{
-    self, Archive, ArchiveEntry, Authentication, Mode, NestedLimits, Provenance,
+    self, Archive, ArchiveEntry, Authentication, Mode, NestedLimits, PayloadSource, Provenance,
 };
 use lforge_core::resource::{self, ResourcePath};
 use serde_json::{Value, json};
@@ -141,7 +141,7 @@ pub enum Command {
     },
     /// Inspect the decoded contents of one entry, without extracting it
     Inspect {
-        /// A canonical entry path
+        /// A canonical entry path, or a folder path inside an archive
         path: String,
         /// Inspect the bytes as stored instead of the decoded payload
         #[arg(long)]
@@ -155,6 +155,15 @@ pub enum Command {
         /// Decode every decodable block and report what failed
         #[arg(long)]
         verify: bool,
+        /// Inspect the selection's entries, entering archives stored in it
+        #[arg(long)]
+        recursive: bool,
+        /// The deepest archive level a recursive inspection enters
+        #[arg(long, default_value_t = 8)]
+        depth: usize,
+        /// The most entries a recursive inspection reports; 0 reports every one
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -170,6 +179,9 @@ pub enum Command {
         /// Enter archives stored in the selection and extract their entries too
         #[arg(long)]
         recursive: bool,
+        /// The deepest archive level a recursive extraction enters
+        #[arg(long, default_value_t = 8)]
+        depth: usize,
         /// Replace an existing file instead of refusing to write it
         #[arg(long)]
         overwrite: bool,
@@ -240,17 +252,23 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
             sample,
             blocks,
             verify,
+            recursive,
+            depth,
+            limit,
             json,
-        } => inspect(&context, names, &path, raw, sample, blocks, verify, json),
+        } => inspect(
+            &context, names, &path, raw, sample, blocks, verify, recursive, depth, limit, json,
+        ),
         Command::Extract {
             paths,
             output,
             recursive,
+            depth,
             overwrite,
             raw,
             json,
         } => extract(
-            &context, names, &paths, &output, recursive, overwrite, raw, json,
+            &context, names, &paths, &output, recursive, depth, overwrite, raw, json,
         ),
     }
 }
@@ -811,6 +829,205 @@ fn search(
     Ok(())
 }
 
+/// Temporary storage one inspection decodes into. Reused across the entries of
+/// a recursive run, so a run does not create one file per entry.
+struct Scratch {
+    file: std::fs::File,
+}
+
+impl Scratch {
+    fn new() -> Result<Self, CliError> {
+        let file = tempfile::tempfile()
+            .map_err(|err| CliError::failure(format!("cannot create temporary storage: {err}")))?;
+        Ok(Self { file })
+    }
+}
+
+/// What one entry's inspection found.
+struct Inspected {
+    bytes: u64,
+    payload: PayloadSource,
+    report: lforge_core::inspect::Report,
+}
+
+impl Inspected {
+    /// The inspection as a document, without the entry's own fields.
+    fn json(&self, representation: &str) -> Value {
+        json!({
+            "representation": representation,
+            "bytes": self.bytes,
+            "payload": payload_json(&self.payload),
+            "format": self.report.format.map(|format| format.json()),
+            "structure": self.report.structure,
+            "failure": self.report.failure.as_ref().map(|failure| json!({
+                "stage": failure.stage,
+                "message": failure.message,
+            })),
+        })
+    }
+}
+
+/// Which layer produced the bytes, for the documents that report it.
+fn payload_json(payload: &PayloadSource) -> Value {
+    let mut value = json!({ "source": payload.code() });
+    if let Some(failure) = payload.native_failure() {
+        value["native_failure"] = json!(failure);
+    }
+    value
+}
+
+/// Decodes one entry into `scratch` and inspects it there. The scratch file is
+/// truncated first, so a long traversal never grows with the bytes it decodes.
+fn inspect_entry(
+    archive: &Archive,
+    entry: &ArchiveEntry,
+    raw: bool,
+    sample: usize,
+    blocks: bool,
+    verify: bool,
+    scratch: &mut Scratch,
+) -> Result<Inspected, String> {
+    use std::io::{Seek, SeekFrom};
+    let cancel = AtomicBool::new(false);
+    let file = &mut scratch.file;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
+    file.set_len(0).map_err(|err| err.to_string())?;
+    let (written, payload) = if raw {
+        let bytes = archive.write_raw(entry, file, MAX_INSPECT, &cancel)?;
+        (bytes, PayloadSource::Native)
+    } else {
+        let content = archive.write_entry(entry, file, MAX_INSPECT, &cancel)?;
+        (content.bytes, content.payload)
+    };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
+    let options = lforge_core::inspect::Options {
+        sample,
+        blocks,
+        verify,
+        texture: None,
+    };
+    let report = lforge_core::inspect::inspect(file, written, &options, &cancel)?;
+    Ok(Inspected {
+        bytes: written,
+        payload,
+        report,
+    })
+}
+
+/// One entry a recursive inspection reached, and what inspecting it found.
+struct InspectedRow {
+    path: ResourcePath,
+    entry: ArchiveEntry,
+    depth: usize,
+    archive: String,
+    result: Result<Inspected, String>,
+}
+
+/// The side effects of a recursive inspection: what it inspected, what it could
+/// not enter, and whether a budget stopped it.
+#[derive(Default)]
+struct Inspection {
+    rows: Vec<InspectedRow>,
+    skipped: Vec<String>,
+    opened: usize,
+    truncated: bool,
+}
+
+impl Inspection {
+    fn inspected(&self) -> usize {
+        self.rows.iter().filter(|row| row.result.is_ok()).count()
+    }
+}
+
+/// Inspects `entries`, then the archives among them while `depth_left` allows.
+///
+/// One archive that cannot be entered never stops the traversal or changes
+/// another archive's access mode, and one entry that cannot be decoded never
+/// hides the entries after it. The budget bounds the work, not the honesty of
+/// the report: a stopped traversal says so.
+#[allow(clippy::too_many_arguments)]
+fn inspect_entries(
+    context: &Context,
+    names: &[PathBuf],
+    archive: &Archive,
+    entries: Vec<ArchiveEntry>,
+    depth: usize,
+    depth_left: usize,
+    limit: usize,
+    raw: bool,
+    sample: usize,
+    blocks: bool,
+    verify: bool,
+    scratch: &mut Scratch,
+    limits: &mut NestedLimits,
+    inspection: &mut Inspection,
+) {
+    for entry in entries {
+        if inspection.rows.len() >= limit {
+            inspection.truncated = true;
+            return;
+        }
+        let path = archive.entry_path(&entry);
+        let result = inspect_entry(archive, &entry, raw, sample, blocks, verify, scratch);
+        inspection.rows.push(InspectedRow {
+            path,
+            entry: entry.clone(),
+            depth,
+            archive: archive.path.archive_display(),
+            result,
+        });
+        let enterable = depth_left > 0
+            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        if !enterable {
+            continue;
+        }
+        if inspection.opened >= MAX_NESTED_ARCHIVES {
+            inspection.truncated = true;
+            continue;
+        }
+        match context.open_child(archive, &entry, *limits) {
+            Ok((child, spent)) => {
+                limits.spooled += spent;
+                inspection.opened += 1;
+                let child_entries = match context.tables(child.origin(), names) {
+                    Ok(tables) => child.entries(&tables),
+                    Err(reason) => {
+                        inspection
+                            .skipped
+                            .push(format!("{}: {reason}", child.path.archive_display()));
+                        continue;
+                    }
+                };
+                inspect_entries(
+                    context,
+                    names,
+                    &child,
+                    child_entries,
+                    depth + 1,
+                    depth_left - 1,
+                    limit,
+                    raw,
+                    sample,
+                    blocks,
+                    verify,
+                    scratch,
+                    limits,
+                    inspection,
+                );
+                if inspection.truncated {
+                    return;
+                }
+            }
+            Err(reason) => inspection.skipped.push(format!(
+                "{}: {reason}",
+                archive.entry_path(&entry).display()
+            )),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect(
     context: &Context,
@@ -820,59 +1037,178 @@ fn inspect(
     sample: usize,
     blocks: bool,
     verify: bool,
+    recursive: bool,
+    depth: usize,
+    limit: usize,
     json: bool,
 ) -> Result<(), CliError> {
     let selection = context.select(text, names)?;
-    if !selection.single || selection.entries.len() != 1 {
-        return Err(CliError::failure(format!(
-            "'{text}' selects {} entries; inspect one canonical entry path",
-            selection.entries.len()
-        )));
+    let archive = selection.archive;
+    let mut scratch = Scratch::new()?;
+    let representation = if raw { "stored" } else { "decoded" };
+    if !recursive {
+        if !selection.single || selection.entries.len() != 1 {
+            return Err(CliError::failure(format!(
+                "'{text}' selects {} entries; inspect one canonical entry path, or pass --recursive",
+                selection.entries.len()
+            )));
+        }
+        let entry = &selection.entries[0];
+        let path = archive.entry_path(entry);
+        let inspected = inspect_entry(&archive, entry, raw, sample, blocks, verify, &mut scratch)
+            .map_err(CliError::failure)?;
+        if json {
+            let mut document = inspected.json(representation);
+            document["schema"] = json!(INSPECT_SCHEMA);
+            document["access"] = access_json(&archive);
+            document["entry"] = entry_json(&path, entry);
+            document["recursive"] = json!(false);
+            print_json(&document)?;
+            return Ok(());
+        }
+        print_inspection_text(&path, entry, representation, &inspected);
+        return Ok(());
     }
-    let archive = &selection.archive;
-    let entry = &selection.entries[0];
-    let path = archive.entry_path(entry);
-    let cancel = AtomicBool::new(false);
-    let mut file = tempfile::tempfile()
-        .map_err(|err| CliError::failure(format!("cannot create temporary storage: {err}")))?;
-    let written = if raw {
-        archive
-            .write_raw(entry, &mut file, MAX_INSPECT, &cancel)
-            .map_err(CliError::unsupported)?
-    } else {
-        archive
-            .write_entry(entry, &mut file, MAX_INSPECT, &cancel)
-            .map_err(CliError::unsupported)?
-    };
-    use std::io::{Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))
-        .map_err(|err| CliError::failure(err.to_string()))?;
-    let options = lforge_core::inspect::Options {
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    let mut inspection = Inspection::default();
+    let mut limits = NestedLimits::default();
+    inspect_entries(
+        context,
+        names,
+        &archive,
+        selection.entries,
+        0,
+        depth,
+        limit,
+        raw,
         sample,
         blocks,
         verify,
-        texture: None,
-    };
-    let report = lforge_core::inspect::inspect(&mut file, written, &options, &cancel)
-        .map_err(CliError::failure)?;
-    let representation = if raw { "stored" } else { "decoded" };
+        &mut scratch,
+        &mut limits,
+        &mut inspection,
+    );
+    let total = inspection.rows.len();
     if json {
-        let document = json!({
+        let entries: Vec<Value> = inspection
+            .rows
+            .iter()
+            .map(|row| {
+                let mut value = entry_json(&row.path, &row.entry);
+                value["archive"] = json!(row.archive);
+                value["depth"] = json!(row.depth);
+                value["inspection"] = match &row.result {
+                    Ok(inspected) => inspected.json(representation),
+                    Err(reason) => json!({
+                        "representation": representation,
+                        "error": reason,
+                    }),
+                };
+                value
+            })
+            .collect();
+        let mut document = json!({
             "schema": INSPECT_SCHEMA,
-            "access": access_json(archive),
-            "entry": entry_json(&path, entry),
-            "representation": representation,
-            "bytes": written,
-            "format": report.format.map(|format| format.json()),
-            "structure": report.structure,
-            "failure": report.failure.map(|failure| json!({
-                "stage": failure.stage,
-                "message": failure.message,
-            })),
+            "archive": archive.path.archive_display(),
+            "access": access_json(&archive),
+            "recursive": true,
+            "returned": entries.len(),
+            "inspected": inspection.inspected(),
+            "failed": total - inspection.inspected(),
+            "truncated": inspection.truncated,
+            "nested_archives": inspection.opened,
+            "skipped": inspection.skipped,
+            "entries": entries,
         });
+        if archive.mode() == Mode::Recovery {
+            document["limitations"] = json!([RECOVERY_LIMITATION]);
+        }
         print_json(&document)?;
+        return finish_inspection(&inspection, &archive, false);
+    }
+    println!("archive:  {}", archive.path.archive_display());
+    println!("access:   {}", archive.mode().text());
+    println!();
+    for row in &inspection.rows {
+        match &row.result {
+            Ok(inspected) => {
+                let format = inspected
+                    .report
+                    .format
+                    .map(|format| format!("{} ({})", format.name, format.support))
+                    .unwrap_or_else(|| "unrecognised".to_string());
+                println!(
+                    "{:<9} {:>10}  {:<26}  {}",
+                    row.entry.provenance.code(),
+                    inspected.bytes,
+                    format,
+                    row.path.display()
+                );
+            }
+            Err(_) => println!(
+                "{:<9} {:>10}  {:<26}  {}",
+                row.entry.provenance.code(),
+                "-",
+                "failed",
+                row.path.display()
+            ),
+        }
+        if let Err(reason) = &row.result {
+            println!("          {reason}");
+        }
+    }
+    println!();
+    println!(
+        "inspected {} entries ({} failed)",
+        inspection.inspected(),
+        total - inspection.inspected()
+    );
+    if inspection.truncated {
+        println!("stopped: the entry budget was reached; pass --limit 0 for every entry");
+    }
+    for skipped in &inspection.skipped {
+        println!("skipped: {skipped}");
+    }
+    finish_inspection(&inspection, &archive, true)
+}
+
+/// The exit status a recursive inspection reports: a run that inspected
+/// nothing but reported failures failed, and a run that inspected some entries
+/// and failed others is partial.
+fn finish_inspection(
+    inspection: &Inspection,
+    archive: &Archive,
+    text: bool,
+) -> Result<(), CliError> {
+    let inspected = inspection.inspected();
+    let failed = inspection.rows.len() - inspected;
+    if text && archive.mode() == Mode::Recovery {
+        println!("note: {RECOVERY_LIMITATION}");
+    }
+    if failed == 0 {
         return Ok(());
     }
+    let reason = inspection
+        .rows
+        .iter()
+        .find_map(|row| row.result.as_ref().err().cloned())
+        .unwrap_or_else(|| "the entry could not be inspected".to_string());
+    if inspected == 0 {
+        return Err(CliError::failure(format!(
+            "no entry could be inspected ({failed} failed): {reason}"
+        )));
+    }
+    Err(CliError::partial(format!(
+        "{inspected} entries inspected, {failed} failed: {reason}"
+    )))
+}
+
+fn print_inspection_text(
+    path: &ResourcePath,
+    entry: &ArchiveEntry,
+    representation: &str,
+    inspected: &Inspected,
+) {
     println!("path:           {}", path.display());
     println!(
         "name:           {}",
@@ -883,26 +1219,33 @@ fn inspect(
         entry.extension.as_deref().unwrap_or("-")
     );
     println!("provenance:     {}", entry.provenance.code());
+    println!("payload:        {}", inspected.payload.code());
+    if let Some(failure) = inspected.payload.native_failure() {
+        println!("native failure: {failure}");
+    }
     println!("representation: {representation}");
-    println!("bytes:          {written}");
-    match report.format {
+    println!("bytes:          {}", inspected.bytes);
+    match inspected.report.format {
         Some(format) => {
             println!("format:         {} ({})", format.name, format.support);
             println!("detail:         {}", format.detail);
         }
         None => println!("format:         unrecognised"),
     }
-    if let Some(failure) = &report.failure {
+    if let Some(failure) = &inspected.report.failure {
         println!("failure:        {} at {}", failure.message, failure.stage);
     }
-    if report.format.is_some_and(|format| format.id == "rpf9") {
+    if inspected
+        .report
+        .format
+        .is_some_and(|format| format.id == "rpf9")
+    {
         println!(
             "note:           this entry is an archive; `archive ls \"{}\"` lists it",
             path.display()
         );
     }
     println!("use --json for the parsed structure");
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -912,6 +1255,7 @@ fn extract(
     paths: &[String],
     output_dir: &std::path::Path,
     recursive: bool,
+    depth: usize,
     overwrite: bool,
     raw: bool,
     json: bool,
@@ -946,6 +1290,7 @@ fn extract(
             &selection.archive,
             entries,
             recursive,
+            depth,
             0,
             &mut limits,
             &mut opened,
@@ -963,6 +1308,7 @@ fn extract(
             "written": report.written,
             "failed": report.failed,
             "truncated": report.truncated,
+            "notes": report.notes,
             "entries": report.entries,
         });
         print_json(&document)?;
@@ -985,6 +1331,13 @@ fn extract(
         println!("{} written, {} failed", report.written, report.failed);
         if report.truncated {
             println!("stopped: a traversal limit was reached");
+        }
+        for note in &report.notes {
+            println!(
+                "note: {} was written as its own bytes: {}",
+                note["path"].as_str().unwrap_or("?"),
+                note["reason"].as_str().unwrap_or("")
+            );
         }
     }
     if report.failed == 0 {
@@ -1014,6 +1367,9 @@ struct ExtractReport {
     /// The first failure, so the final error says why nothing was written.
     first_error: Option<String>,
     entries: Vec<Value>,
+    /// Things the caller should know that are not failures, such as an
+    /// archive that could not be entered and was written as its own bytes.
+    notes: Vec<Value>,
 }
 
 impl ExtractReport {
@@ -1027,8 +1383,19 @@ impl ExtractReport {
             "error": reason,
         }));
     }
+
+    fn note(&mut self, path: &str, reason: String) {
+        self.notes.push(json!({ "path": path, "reason": reason }));
+    }
 }
 
+/// Extracts `entries`, then the entries of the archives among them.
+///
+/// An entered archive is written as the directory tree of its entries, not as
+/// a file beside them: a file and a directory of the same canonical name
+/// cannot both exist, and the entries are what a recursive extraction asks
+/// for. An archive that cannot be entered is written as its own bytes and
+/// reported as a note.
 #[allow(clippy::too_many_arguments)]
 fn extract_entries(
     context: &Context,
@@ -1036,6 +1403,7 @@ fn extract_entries(
     archive: &Archive,
     entries: Vec<ArchiveEntry>,
     recursive: bool,
+    depth_limit: usize,
     depth: usize,
     limits: &mut NestedLimits,
     opened: &mut usize,
@@ -1048,71 +1416,96 @@ fn extract_entries(
         let path = archive.entry_path(&entry);
         let components = path.components();
         let fallback = format!("recovered-0x{:010X}", entry.offset.unwrap_or_default());
+        let enterable = recursive
+            && depth < depth_limit
+            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        if enterable {
+            if *opened >= MAX_NESTED_ARCHIVES {
+                report.truncated = true;
+            } else {
+                match context.open_child(archive, &entry, *limits) {
+                    Ok((child, spent)) => {
+                        limits.spooled += spent;
+                        *opened += 1;
+                        let child_entries = match context.tables(child.origin(), names) {
+                            Ok(tables) => child.entries(&tables),
+                            Err(reason) => {
+                                report.fail(&child.path.archive_display(), reason);
+                                continue;
+                            }
+                        };
+                        if child_entries.is_empty() {
+                            // An archive with no recovered entry still leaves
+                            // the directory that stands for it.
+                            if let Err(reason) = target.directory_for(&components, &fallback) {
+                                report.fail(&path.display(), reason);
+                                continue;
+                            }
+                            report.written += 1;
+                            report.entries.push(json!({
+                                "path": path.display(),
+                                "provenance": entry.provenance.code(),
+                                "output": target
+                                    .directory_for(&components, &fallback)
+                                    .map(|directory| directory.display().to_string())
+                                    .unwrap_or_default(),
+                                "bytes": 0,
+                                "representation": "directory",
+                            }));
+                        }
+                        extract_entries(
+                            context,
+                            names,
+                            &child,
+                            child_entries,
+                            recursive,
+                            depth_limit,
+                            depth + 1,
+                            limits,
+                            opened,
+                            target,
+                            overwrite,
+                            raw,
+                            report,
+                        );
+                        continue;
+                    }
+                    Err(reason) => report.note(&path.display(), reason.to_string()),
+                }
+            }
+        }
         match target.path_for(&components, &fallback) {
             Ok(destination) => {
                 let cancel = AtomicBool::new(false);
+                let mut payload = PayloadSource::Native;
                 let written = output::write_file(&destination, overwrite, |writer| {
                     if raw {
                         archive.write_raw(&entry, writer, MAX_OUTPUT, &cancel)
                     } else {
-                        archive.write_entry(&entry, writer, MAX_OUTPUT, &cancel)
+                        let content = archive.write_entry(&entry, writer, MAX_OUTPUT, &cancel)?;
+                        payload = content.payload;
+                        Ok(content.bytes)
                     }
                 });
                 match written {
                     Ok(bytes) => {
                         report.written += 1;
-                        report.entries.push(json!({
+                        let mut entry_doc = json!({
                             "path": path.display(),
                             "provenance": entry.provenance.code(),
                             "output": destination.display().to_string(),
                             "bytes": bytes,
                             "representation": if raw { "stored" } else { "decoded" },
-                        }));
+                        });
+                        if !raw {
+                            entry_doc["payload"] = payload_json(&payload);
+                        }
+                        report.entries.push(entry_doc);
                     }
                     Err(reason) => {
                         report.fail(&path.display(), reason);
                     }
                 }
-            }
-            Err(reason) => {
-                report.fail(&path.display(), reason);
-            }
-        }
-        if !recursive || depth >= 8 {
-            continue;
-        }
-        if !(entry.is_archive_type() || entry.provenance == Provenance::Recovered) {
-            continue;
-        }
-        if *opened >= MAX_NESTED_ARCHIVES {
-            report.truncated = true;
-            continue;
-        }
-        match context.open_child(archive, &entry, *limits) {
-            Ok((child, spent)) => {
-                limits.spooled += spent;
-                *opened += 1;
-                let child_entries = match context.tables(child.origin(), names) {
-                    Ok(tables) => child.entries(&tables),
-                    Err(reason) => {
-                        report.fail(&child.path.archive_display(), reason);
-                        continue;
-                    }
-                };
-                extract_entries(
-                    context,
-                    names,
-                    &child,
-                    child_entries,
-                    recursive,
-                    depth + 1,
-                    limits,
-                    opened,
-                    target,
-                    overwrite,
-                    raw,
-                    report,
-                );
             }
             Err(reason) => {
                 report.fail(&path.display(), reason);
