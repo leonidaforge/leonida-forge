@@ -490,7 +490,11 @@ fn refuses_an_output_inside_the_game_installation() {
         inside.to_str().unwrap(),
     ]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains("game installation"), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("game installation"),
+        "{}",
+        stderr(&output)
+    );
     assert!(
         !inside.exists(),
         "the refused directory must not be created: {}",
