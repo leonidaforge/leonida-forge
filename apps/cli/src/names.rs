@@ -26,8 +26,10 @@ use lforge_rage9::rpf::names::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::metadata;
 use crate::native::{self, Alternates, Opened};
 use crate::output;
+use crate::references;
 
 const MAX_METADATA: u64 = 256 * 1024 * 1024;
 const MAX_JSONL_BYTES: u64 = 512 * 1024 * 1024;
@@ -120,6 +122,57 @@ pub enum Command {
         /// A Research checkout's `names` directory to compare with
         #[arg(long)]
         research: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Explain references: every bounded variant, the engine key it resolves to
+    /// and both published hashes
+    Explain {
+        /// Reference strings as written, for example `$(root)/include/a.meta`
+        #[arg(required = true)]
+        references: Vec<String>,
+        /// An archive whose rows the resolved keys are looked up in
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        /// The executable to recognize the metadata key provider in, when the
+        /// archive's metadata is processed
+        #[arg(long, requires = "archive")]
+        executable: Option<PathBuf>,
+        /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32]
+        #[arg(long = "extension", value_parser = metadata::parse_extension)]
+        extensions: Vec<metadata::Extension>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Extract the file references of XML payloads and match them against the
+    /// rows of the same archives
+    References {
+        /// An .rpf file whose XML payloads are read and whose rows are indexed.
+        /// Repeatable, so a reference in one archive can address a row in
+        /// another
+        #[arg(long = "archive", required = true)]
+        archives: Vec<PathBuf>,
+        /// The executable that authenticates processed metadata
+        #[arg(long)]
+        executable: PathBuf,
+        /// Where to write the JSONL reference report
+        #[arg(long)]
+        output: PathBuf,
+        /// Replace the report if it already exists
+        #[arg(long)]
+        overwrite: bool,
+        /// A local name table used only to mark rows that already resolve. The
+        /// built-in LUTs always apply
+        #[arg(long = "name-file", visible_alias = "candidates")]
+        candidates: Vec<PathBuf>,
+        /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32]
+        #[arg(long = "extension", value_parser = metadata::parse_extension)]
+        extensions: Vec<metadata::Extension>,
+        #[arg(long, default_value_t = 8 * 1024 * 1024)]
+        max_payload_bytes: u64,
+        #[arg(long, default_value_t = 100_000)]
+        max_references: usize,
+        /// Print the summary as JSON
         #[arg(long)]
         json: bool,
     },
@@ -256,7 +309,97 @@ pub fn run(command: Command) -> Result<(), String> {
             research,
             json,
         } => audit(lut.as_deref(), research.as_deref(), json),
+        Command::Explain {
+            references: texts,
+            archive,
+            executable,
+            extensions,
+            json,
+        } => {
+            let types = types_from(&extensions);
+            let value =
+                references::explain(&texts, &types, archive.as_deref(), executable.as_deref())?;
+            if json {
+                print_json(&value)
+            } else {
+                print_explain_text(&value)
+            }
+        }
+        Command::References {
+            archives,
+            executable,
+            output,
+            overwrite,
+            candidates,
+            extensions,
+            max_payload_bytes,
+            max_references,
+            json,
+        } => {
+            let types = types_from(&extensions);
+            let value = references::scan(references::ScanOptions {
+                archives,
+                executable,
+                output,
+                overwrite,
+                candidates,
+                types,
+                max_payload_bytes,
+                max_references,
+            })?;
+            if json {
+                print_json(&value)
+            } else {
+                print_scan_text(&value)
+            }
+        }
     }
+}
+
+fn types_from(extensions: &[metadata::Extension]) -> Types {
+    let mut types = Types::default();
+    for extension in extensions {
+        extension.apply(&mut types);
+    }
+    types
+}
+
+fn print_explain_text(value: &Value) -> Result<(), String> {
+    let references = value["references"].as_array().cloned().unwrap_or_default();
+    for reference in references {
+        println!("{}", reference["reference"].as_str().unwrap_or_default());
+        let variants = reference["variants"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        for variant in variants {
+            println!(
+                "  {:<28} {:<11} {:<8} {:<8} {}",
+                variant["expansion"].as_str().unwrap_or_default(),
+                variant["status"].as_str().unwrap_or_default(),
+                variant["algorithm"].as_str().unwrap_or("-"),
+                variant["key"].as_str().unwrap_or("-"),
+                variant["variant"].as_str().unwrap_or_default(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn print_scan_text(value: &Value) -> Result<(), String> {
+    let number = |key: &str| value[key].as_u64().unwrap_or(0);
+    println!("rows:                {}", number("rows"));
+    println!("documents parsed:    {}", number("documents_parsed"));
+    println!("references:          {}", number("references"));
+    println!("distinct references: {}", number("distinct_references"));
+    println!("matched:             {}", number("matched"));
+    println!("unmatched:           {}", number("unmatched"));
+    println!("unsupported:         {}", number("unsupported"));
+    println!("collisions:          {}", number("collisions"));
+    println!("matched rows:        {}", number("matched_rows"));
+    println!("newly resolved rows: {}", number("newly_resolved_rows"));
+    println!("newly resolved keys: {}", number("newly_resolved_keys"));
+    Ok(())
 }
 
 fn print_json(value: &Value) -> Result<(), String> {

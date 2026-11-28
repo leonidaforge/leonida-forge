@@ -9,6 +9,7 @@ mod native;
 mod nested;
 mod output;
 mod probe;
+mod references;
 mod registry;
 mod rows;
 mod verify;

@@ -65,6 +65,17 @@ pub fn parse_extension(text: &str) -> Result<Extension, String> {
     })
 }
 
+impl Extension {
+    /// Applies the mapping to `types`: the extension selects the type and,
+    /// when given, the type's key class.
+    pub fn apply(&self, types: &mut Types) {
+        types.insert_extension(self.extension.as_bytes(), self.type_id);
+        if let Some(class) = self.class {
+            types.insert_class(self.type_id, class);
+        }
+    }
+}
+
 /// The name tables and the address rules they are applied under.
 struct Naming {
     sources: Vec<NameSource>,
@@ -113,10 +124,7 @@ impl Naming {
         };
         let mut types = Types::default();
         for extension in &options.extensions {
-            types.insert_extension(extension.extension.as_bytes(), extension.type_id);
-            if let Some(class) = extension.class {
-                types.insert_class(extension.type_id, class);
-            }
+            extension.apply(&mut types);
         }
         let sources = tables
             .sources

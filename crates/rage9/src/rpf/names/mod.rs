@@ -20,6 +20,7 @@ pub mod builtin;
 pub mod harvest;
 pub mod index;
 pub mod lut;
+pub mod reference;
 pub mod resolve;
 pub mod table;
 
