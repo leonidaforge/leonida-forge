@@ -469,6 +469,36 @@ fn leaves_no_partial_file_when_a_later_chunk_fails() {
 }
 
 #[test]
+fn refuses_an_output_inside_the_game_installation() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = write_archive(
+        temp.path(),
+        "stored.rpf",
+        &assemble(&[spec(b"stored bytes")], &[]),
+    );
+    let exe = executable(temp.path());
+    let canonical = canonicals(&archive, &exe).remove(0);
+    // Beside the executable is where a game installation would put a new file.
+    let inside = exe.parent().unwrap().join("out");
+    let output = lforge(&[
+        "archive",
+        "extract",
+        &canonical,
+        "--exe",
+        exe.to_str().unwrap(),
+        "--output",
+        inside.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("game installation"), "{}", stderr(&output));
+    assert!(
+        !inside.exists(),
+        "the refused directory must not be created: {}",
+        inside.display()
+    );
+}
+
+#[test]
 fn does_not_overwrite_without_the_flag() {
     let temp = tempfile::tempdir().unwrap();
     let archive = write_archive(

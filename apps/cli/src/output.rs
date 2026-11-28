@@ -91,19 +91,34 @@ pub fn ensure_not_input(output: &Path, inputs: &[&Path]) -> Result<(), String> {
     Ok(())
 }
 
-/// The canonical form of `path`, resolving the existing part and keeping the
-/// missing tail. `None` when no part of it can be resolved.
-fn resolved(path: &Path) -> Option<PathBuf> {
-    if let Ok(canonical) = path.canonicalize() {
-        return Some(canonical);
+/// The canonical form of `path`, resolving the nearest existing ancestor and
+/// applying the part that does not exist yet. `None` when no ancestor can be
+/// resolved.
+///
+/// A directory that is about to be created must be comparable with one that
+/// exists: `canonicalize` fails on a missing path, so a caller that compares
+/// before creating would otherwise miss every path it is about to write.
+pub fn resolved(path: &Path) -> Option<PathBuf> {
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            let mut resolved = canonical;
+            for part in missing.iter().rev() {
+                match part.to_str() {
+                    Some(".") => {}
+                    Some("..") => {
+                        resolved.pop();
+                    }
+                    _ => resolved.push(part),
+                }
+            }
+            return Some(resolved);
+        }
+        let name = current.file_name()?.to_os_string();
+        missing.push(name);
+        current = current.parent()?.to_path_buf();
     }
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-    let name = path.file_name()?;
-    let parent = match parent {
-        Some(parent) => parent.canonicalize().ok()?,
-        None => std::env::current_dir().ok()?,
-    };
-    Some(parent.join(name))
 }
 
 /// A destination tree an extraction writes into.

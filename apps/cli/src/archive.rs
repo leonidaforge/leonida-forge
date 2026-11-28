@@ -1306,18 +1306,18 @@ fn extract(
     json: bool,
 ) -> Result<(), CliError> {
     // The installation is read only. Refuse an output inside the directory
-    // that holds the executable used for access.
-    if let Some(install) = context.executable_dir() {
-        let install = install.canonicalize().unwrap_or_else(|_| install.clone());
-        if let Ok(target) = output_dir.canonicalize()
-            && target.starts_with(&install)
-        {
-            return Err(CliError::failure(format!(
-                "{} is inside the game installation ({}); extraction never writes there",
-                output_dir.display(),
-                install.display()
-            )));
-        }
+    // that holds the executable used for access. The directory usually does
+    // not exist yet, so the comparison resolves the part of it that does.
+    if let Some(install) = context.executable_dir()
+        && let Some(install) = output::resolved(&install)
+        && let Some(target) = output::resolved(output_dir)
+        && target.starts_with(&install)
+    {
+        return Err(CliError::failure(format!(
+            "{} is inside the game installation ({}); extraction never writes there",
+            output_dir.display(),
+            install.display()
+        )));
     }
     let mut target = Target::new(output_dir)?;
     let mut report = ExtractReport::default();
