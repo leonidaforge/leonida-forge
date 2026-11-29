@@ -653,7 +653,7 @@ impl Reader<'_> {
                 let block = &self.blocks[index];
                 (block.id, block.offset, block.len, block.segment)
             };
-            contents.push(self.read_block(id, offset, len, segment)?);
+            contents.push(self.read_block(index as u32 + 1, id, offset, len, segment)?);
         }
         for (block, content) in self.blocks.iter_mut().zip(contents) {
             block.content = content;
@@ -663,6 +663,7 @@ impl Reader<'_> {
 
     fn read_block(
         &mut self,
+        index: u32,
         id: u32,
         offset: u32,
         len: u32,
@@ -676,13 +677,15 @@ impl Reader<'_> {
             return self.read_records(&structure, offset, len, segment);
         }
         let Some(kind) = PoolKind::of(id) else {
-            if let Some(content) = self.read_element_pool(id, bytes) {
-                return Ok(content);
+            match self.read_element_pool(index, id, bytes) {
+                Ok(content) => return Ok(content),
+                Err(refusal) => {
+                    self.unsupported += 1;
+                    return Ok(Content::Unsupported(format!(
+                        "block {index} of type {id:#010x}: {refusal}"
+                    )));
+                }
             }
-            self.unsupported += 1;
-            return Ok(Content::Unsupported(format!(
-                "no structure, no known pool and no established element width has the type {id:#010x}"
-            )));
         };
         if kind == PoolKind::Reference64 {
             let mut words = Vec::new();
@@ -718,18 +721,34 @@ impl Reader<'_> {
     /// The reading is the container's: [`crate::psin::pso::element_pool`] reads
     /// the same element widths in both forms, and an array-header pool is only
     /// read as headers when every reference states a span that fits inside the
-    /// block it names.
-    fn read_element_pool(&mut self, id: u32, bytes: &[u8]) -> Option<Content> {
+    /// block it names. The stride a header is checked against is this form's:
+    /// a pool's own width where the block is a pool, a structure's record size
+    /// where the block holds records.
+    fn read_element_pool(
+        &mut self,
+        index: u32,
+        id: u32,
+        bytes: &[u8],
+    ) -> Result<Content, crate::psin::pso::PoolRefusal> {
         let blocks: Vec<(u32, u32)> = self
             .blocks
             .iter()
             .map(|block| (block.id, block.len))
             .collect();
+        let strides: Vec<Option<u32>> = blocks
+            .iter()
+            .map(|(id, _)| self.block_stride(*id))
+            .collect();
         let block = |number: u32| {
-            number.checked_sub(1).and_then(|index| {
+            number.checked_sub(1).and_then(|slot| {
+                let slot = slot as usize;
                 blocks
-                    .get(index as usize)
-                    .map(|(id, len)| crate::psin::pso::BlockSpan { id: *id, len: *len })
+                    .get(slot)
+                    .map(|(id, len)| crate::psin::pso::BlockSpan {
+                        id: *id,
+                        len: *len,
+                        stride: strides.get(slot).copied().flatten(),
+                    })
             })
         };
         let left = self
@@ -740,21 +759,25 @@ impl Reader<'_> {
         let (content, total, note) = crate::psin::pso::element_pool(id, bytes, left, &block)?;
         let decoded = crate::psin::pso::element_count(&content);
         if let Some(note) = note {
-            self.truncated = true;
-            self.issues
-                .push(format!("block {id:#010x} was kept as stored: {note}"));
+            // A demotion is not a truncation: the block was read, just not as
+            // headers. It belongs with the issues, not with the limits.
+            self.issues.push(format!(
+                "block {index} ({id:#010x}) was kept as stored: {note}"
+            ));
         }
         if let Err(reason) = self.spend(decoded) {
-            // The budget refused the read, so the block is not decoded. It is
-            // counted as unsupported: a block that keeps its bytes is not a
-            // block this decoder read.
+            // The budget refused the read, so the block keeps its bytes. It is
+            // counted as unsupported: a block this decoder did not read is not
+            // a decoded block.
             self.unsupported += 1;
-            return Some(Content::Unsupported(reason.to_string()));
+            return Ok(Content::Unsupported(format!(
+                "block {index} ({id:#010x}): {reason}"
+            )));
         }
         if decoded < total as usize {
             self.truncated = true;
             self.issues.push(format!(
-                "block {id:#010x} holds {total} elements; the first {decoded} were decoded"
+                "block {index} holds {total} elements; the first {decoded} were decoded"
             ));
         }
         // An array-header pool names the blocks its headers point at, so those
@@ -769,7 +792,22 @@ impl Reader<'_> {
                 self.note_inbound(number);
             }
         }
-        Some(content)
+        Ok(content)
+    }
+
+    /// The element width a block's own type establishes in this form.
+    fn block_stride(&self, id: u32) -> Option<u32> {
+        if let Some(kind) = PoolKind::of(id) {
+            return kind.stride().map(|width| width as u32);
+        }
+        let code = u16::try_from(id & 0xffff).ok()?;
+        if let Some(width) = element_width(code, (id >> 16) as u16) {
+            return Some(width);
+        }
+        if let Some(width) = crate::psin::pso::pool_element_width(id) {
+            return Some(width.width);
+        }
+        unique(&self.structures, id, |structure| structure.name).map(|structure| structure.size)
     }
 
     fn read_records(

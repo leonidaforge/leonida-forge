@@ -841,3 +841,73 @@ fn embedded_records_are_charged_to_the_value_budget() {
     let err = super::decode(&system, &graphics, &limits).expect_err("the budget stops it");
     assert!(matches!(err, Error::Limit(_)), "{err:?}");
 }
+
+/// The first block's content of a builder with no records.
+fn block_content(builder: Builder) -> Document {
+    let (system, graphics) = builder.build();
+    super::decode(&system, &graphics, &Limits::default()).expect("the resource decodes")
+}
+
+#[test]
+fn an_element_pool_of_an_established_width_is_read() {
+    let document = block_content(Builder::new().block(pool(0x31, vec![0u8; 32])));
+    let Content::Words { width, total, .. } = &document.blocks[0].content else {
+        panic!("not kept as stored");
+    };
+    assert_eq!(*width, 16);
+    assert_eq!(*total, 2);
+    assert_eq!(document.unsupported_blocks, 0);
+}
+
+#[test]
+fn a_pool_whose_length_contradicts_its_width_names_the_length() {
+    let document = block_content(Builder::new().block(pool(0x31, vec![0u8; 17])));
+    let Content::Unsupported(reason) = &document.blocks[0].content else {
+        panic!("not unsupported");
+    };
+    assert!(reason.contains("not whole 16-byte elements"), "{reason}");
+    assert!(!reason.contains("no established element width"), "{reason}");
+    assert_eq!(document.unsupported_blocks, 1);
+}
+
+#[test]
+fn a_header_pool_binds_into_the_pool_it_names() {
+    let mut header = Vec::new();
+    header.extend_from_slice(&2u32.to_le_bytes());
+    header.extend_from_slice(&2u32.to_le_bytes());
+    header.extend_from_slice(&1u64.to_le_bytes());
+    let document = block_content(
+        Builder::new()
+            .block(pool(0x4a, vec![0u8; 8]))
+            .block(pool(0x5c, header)),
+    );
+    let Content::ArrayHeaders { headers, .. } = &document.blocks[1].content else {
+        panic!("not read as array headers");
+    };
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].count, 2);
+    assert_eq!(document.unsupported_blocks, 0);
+}
+
+#[test]
+fn a_demoted_header_pool_is_an_issue_and_not_a_truncation() {
+    let mut header = Vec::new();
+    header.extend_from_slice(&3u32.to_le_bytes());
+    header.extend_from_slice(&4u32.to_le_bytes());
+    header.extend_from_slice(&1u64.to_le_bytes());
+    let document = block_content(
+        Builder::new()
+            .block(pool(0x4a, vec![0u8; 8]))
+            .block(pool(0x5c, header)),
+    );
+    assert!(matches!(document.blocks[1].content, Content::Words { .. }));
+    assert!(!document.truncated, "a demotion is not a limit");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("kept as stored")),
+        "{:?}",
+        document.issues
+    );
+}

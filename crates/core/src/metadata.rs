@@ -217,26 +217,15 @@ impl Document {
         }
     }
 
-    /// The counts a status line shows, in one shape for both formats.
+    /// The counts a status line shows, in one shape for both formats. Each form
+    /// states its own counts and this adds the format, so no form can report a
+    /// count another form reports and it does not.
     pub fn counts_json(&self) -> Json {
-        match self {
-            Document::Pso(document) => {
-                let counts = pso::counts(document);
-                json!({
-                    "format": "pso",
-                    "structures": counts.structures,
-                    "fields": counts.fields,
-                    "enums": counts.enums,
-                    "blocks": counts.blocks,
-                    "records": counts.records,
-                    "recordsDecoded": counts.records_decoded,
-                    "roots": counts.roots,
-                })
-            }
+        let mut counts = match self {
+            Document::Pso(document) => pso::counts_json(document),
             Document::Rbf0(document) => {
                 let counts = crate::rbf0::counts(document);
                 json!({
-                    "format": "rbf0",
                     "names": counts.names,
                     "elements": counts.elements,
                     "depth": counts.depth,
@@ -246,7 +235,11 @@ impl Document {
                 })
             }
             Document::Odrp(document) => crate::odrp::counts_json(document),
+        };
+        if let Some(object) = counts.as_object_mut() {
+            object.insert("format".into(), json!(self.format()));
         }
+        counts
     }
 }
 

@@ -35,6 +35,13 @@ pub struct Counts {
     /// record, so the two totals are stated apart.
     pub elements: usize,
     pub elements_decoded: usize,
+    /// Pools whose bytes are kept and whose element values are not read.
+    pub opaque_pools: usize,
+    /// Arrays and maps whose span resolved and whose elements or entries were
+    /// not read.
+    pub undecoded_containers: usize,
+    /// Pools whose decoded prefix is shorter than their element count.
+    pub truncated_pools: usize,
     pub roots: usize,
     pub texts: usize,
     pub depth: usize,
@@ -76,6 +83,9 @@ pub fn counts(document: &Document) -> Counts {
                 counts.element_blocks += 1;
                 counts.elements += *total as usize;
                 counts.elements_decoded += entries.len();
+                if entries.len() < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::Words {
                 width,
@@ -84,15 +94,35 @@ pub fn counts(document: &Document) -> Counts {
                 ..
             } => {
                 counts.element_blocks += 1;
+                counts.opaque_pools += 1;
                 counts.elements += *total as usize;
-                counts.elements_decoded += crate::pso::element_total(bytes, *width);
+                let decoded = crate::pso::element_total(bytes, *width);
+                counts.elements_decoded += decoded;
+                if decoded < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::ArrayHeaders { total, headers, .. } => {
                 counts.element_blocks += 1;
                 counts.elements += *total as usize;
                 counts.elements_decoded += headers.len();
+                if headers.len() < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::Unsupported(_) => counts.unsupported_blocks += 1,
+        }
+        if let Content::Records { records, .. } = &block.content {
+            // The reference total is the decoder's own, so only the container
+            // gaps are taken from the value walk here.
+            let mut unresolved = 0usize;
+            let mut containers = 0usize;
+            for record in records {
+                for field in &record.fields {
+                    crate::pso::count_value_gap(&field.value, &mut unresolved, &mut containers);
+                }
+            }
+            counts.undecoded_containers += containers;
         }
     }
     counts
@@ -278,25 +308,7 @@ pub fn document_json(
             "graphicsPages": document.header.graphics_pages,
             "extraPointer": document.header.extra_pointer,
         },
-        "counts": {
-            "structures": counts.structures,
-            "fields": counts.fields,
-            "enums": counts.enums,
-            "enumValues": counts.enum_values,
-            "blocks": counts.blocks,
-            "structureBlocks": counts.structure_blocks,
-            "poolBlocks": counts.pool_blocks,
-            "elementBlocks": counts.element_blocks,
-            "unsupportedBlocks": counts.unsupported_blocks,
-            "records": counts.records,
-            "recordsDecoded": counts.records_decoded,
-            "elements": counts.elements,
-            "elementsDecoded": counts.elements_decoded,
-            "roots": counts.roots,
-            "texts": counts.texts,
-            "depth": counts.depth,
-            "unresolvedReferences": counts.unresolved_references,
-        },
+        "counts": counts_object(&counts),
         "roots": roots,
         "structures": structures,
         "enums": enums,
@@ -370,6 +382,9 @@ pub fn document_xml(
     attribute(&mut out, "recordsDecoded", counts.records_decoded);
     attribute(&mut out, "elements", counts.elements);
     attribute(&mut out, "elementsDecoded", counts.elements_decoded);
+    attribute(&mut out, "opaquePools", counts.opaque_pools);
+    attribute(&mut out, "undecodedContainers", counts.undecoded_containers);
+    attribute(&mut out, "truncatedPools", counts.truncated_pools);
     attribute(&mut out, "roots", counts.roots);
     attribute(&mut out, "texts", counts.texts);
     attribute(&mut out, "depth", counts.depth);
@@ -619,11 +634,11 @@ pub fn document_xml(
     out
 }
 
-/// A JSON object of nothing but the counts, for a summary.
-pub fn counts_json(document: &Document) -> Json {
-    let counts = counts(document);
+/// The count object one document states, and the only place those counts are
+/// written. A summary and the document both read it, so a count cannot appear
+/// in one and be missing from the other.
+fn counts_object(counts: &Counts) -> Json {
     json!({
-        "format": "0drp",
         "structures": counts.structures,
         "fields": counts.fields,
         "enums": counts.enums,
@@ -637,11 +652,20 @@ pub fn counts_json(document: &Document) -> Json {
         "recordsDecoded": counts.records_decoded,
         "elements": counts.elements,
         "elementsDecoded": counts.elements_decoded,
+        "opaquePools": counts.opaque_pools,
+        "undecodedContainers": counts.undecoded_containers,
+        "truncatedPools": counts.truncated_pools,
         "roots": counts.roots,
         "texts": counts.texts,
         "depth": counts.depth,
         "unresolvedReferences": counts.unresolved_references,
     })
+}
+
+/// A JSON object of nothing but the counts, for a summary.
+pub fn counts_json(document: &Document) -> Json {
+    let counts = counts(document);
+    counts_object(&counts)
 }
 
 /// The unresolved values of a block, by type code, for a survey of what the

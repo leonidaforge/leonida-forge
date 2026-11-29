@@ -23,9 +23,7 @@ use clap::Subcommand;
 use lforge_binary::pe::ExecutableView;
 use lforge_core::metadata::{self, Document};
 use lforge_rage9::odrp::Document as OdrpDocument;
-use lforge_rage9::psin::pso::{
-    ArrayElements, Content, PoolEntry, PoolKind, Record, Resolution, Value,
-};
+use lforge_rage9::psin::pso::{ArrayElements, Content, PoolEntry, PoolKind, Record, Value};
 use lforge_rage9::rpf::names::{
     Limits as StringLimits, StringTable, extract_identifiers, extract_strings,
 };
@@ -423,6 +421,10 @@ struct FormatStorage {
     /// Arrays and maps whose element or entry type is not decoded: their span
     /// resolved, so the block was reached, but the elements were not read.
     undecoded_containers: u64,
+    /// Pools whose element values are kept as bytes.
+    opaque_pools: u64,
+    /// Pools whose decoded prefix is shorter than their element count.
+    truncated_pools: u64,
     truncated_documents: u64,
     unsupported_types: BTreeMap<u32, UnsupportedType>,
     unknown_fields: BTreeMap<u32, u64>,
@@ -459,23 +461,23 @@ impl StorageReport {
                 for block in &inner.blocks {
                     format.note_block(block.id, block.len, &block.content, reference);
                 }
-                let mut unresolved = 0;
-                let mut undecoded = 0;
-                for block in &inner.blocks {
-                    if let Content::Records { records, .. } = &block.content {
-                        for record in records {
-                            count_unresolved_record(record, &mut unresolved, &mut undecoded);
-                        }
-                    }
-                }
-                format.unresolved += unresolved;
-                format.undecoded_containers += undecoded;
+                // The counts the document states, not a second walk of the
+                // same values: a report and a document cannot disagree.
+                let counts = lforge_core::pso::counts(inner);
+                format.unresolved += counts.unresolved_references as u64;
+                format.undecoded_containers += counts.undecoded_containers as u64;
+                format.opaque_pools += counts.opaque_pools as u64;
+                format.truncated_pools += counts.truncated_pools as u64;
             }
             Document::Odrp(inner) => {
                 for block in &inner.blocks {
                     format.note_block(block.id, block.len, &block.content, reference);
                 }
-                format.unresolved += u64::from(inner.unresolved_references);
+                let counts = lforge_core::odrp::counts(inner);
+                format.unresolved += u64::from(counts.unresolved_references);
+                format.undecoded_containers += counts.undecoded_containers as u64;
+                format.opaque_pools += counts.opaque_pools as u64;
+                format.truncated_pools += counts.truncated_pools as u64;
                 if inner.truncated {
                     format.truncated_documents += 1;
                 }
@@ -523,63 +525,6 @@ impl FormatStorage {
     }
 }
 
-fn count_unresolved_record(record: &Record, unresolved: &mut u64, undecoded: &mut u64) {
-    for value in &record.fields {
-        count_unresolved_value(&value.value, unresolved, undecoded);
-    }
-}
-
-fn count_unresolved_value(value: &Value, unresolved: &mut u64, undecoded: &mut u64) {
-    match value {
-        Value::Reference(reference) => {
-            if reference.target.is_none() && reference.fault.is_some() {
-                *unresolved += 1;
-            }
-        }
-        Value::Text(text) => {
-            if matches!(text.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
-            }
-        }
-        Value::Array(array) => {
-            if matches!(array.span.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
-            }
-            match &array.elements {
-                Ok(ArrayElements::Reference { links }) => {
-                    for link in links {
-                        if link.target.is_none() && link.fault.is_some() {
-                            *unresolved += 1;
-                        }
-                    }
-                }
-                Ok(ArrayElements::Records { records }) => {
-                    for record in records {
-                        count_unresolved_record(record, unresolved, undecoded);
-                    }
-                }
-                Err(_) => *undecoded += 1,
-                _ => {}
-            }
-        }
-        Value::Map(map) => {
-            if matches!(map.span.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
-            }
-            match &map.entries {
-                Ok((_, records)) => {
-                    for record in records {
-                        count_unresolved_record(record, unresolved, undecoded);
-                    }
-                }
-                Err(_) => *undecoded += 1,
-            }
-        }
-        Value::Structure(record) => count_unresolved_record(record, unresolved, undecoded),
-        _ => {}
-    }
-}
-
 fn storage_json(storage: &StorageReport) -> Json {
     let formats: serde_json::Map<String, Json> = storage
         .formats
@@ -624,6 +569,8 @@ fn storage_json(storage: &StorageReport) -> Json {
                     "unsupportedBlocks": data.unsupported,
                     "unresolvedReferences": data.unresolved,
                     "undecodedContainers": data.undecoded_containers,
+                    "opaquePools": data.opaque_pools,
+                    "truncatedPools": data.truncated_pools,
                     "truncatedDocuments": data.truncated_documents,
                     "unsupportedTypes": unsupported,
                     "unknownFieldTypes": unknown,

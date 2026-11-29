@@ -15,7 +15,7 @@ use lforge_rage9::psin::pso::{
     Reference, ReferenceFault, Resolution, Scalar, Structure, Target, Value, WidthEvidence,
 };
 use lforge_rage9::schema::{Candidate, Catalog, Resolution as NameResolution};
-use serde_json::{Map, Value as Json, json};
+use serde_json::{Value as Json, json};
 
 /// What the document holds, for a summary line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -33,6 +33,15 @@ pub struct Counts {
     /// Elements of a block typed by a field code, and how many were read.
     pub elements: usize,
     pub elements_decoded: usize,
+    /// Pools whose bytes are kept and whose element values are not read.
+    pub opaque_pools: usize,
+    /// Arrays and maps whose span resolved and whose elements or entries were
+    /// not read: the block was reached, the value was not.
+    pub undecoded_containers: usize,
+    /// References and text values that bind nowhere.
+    pub unresolved_references: usize,
+    /// Pools whose decoded prefix is shorter than their element count.
+    pub truncated_pools: usize,
     pub unsupported_blocks: usize,
     /// `Some(false)` when the copied resource header disagrees with the tables.
     pub header_matches: Option<bool>,
@@ -72,6 +81,9 @@ pub fn counts(document: &Document) -> Counts {
                 counts.pool_blocks += 1;
                 counts.elements += *total as usize;
                 counts.elements_decoded += entries.len();
+                if entries.len() < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::Words {
                 width,
@@ -80,18 +92,106 @@ pub fn counts(document: &Document) -> Counts {
                 ..
             } => {
                 counts.pool_blocks += 1;
+                counts.opaque_pools += 1;
                 counts.elements += *total as usize;
-                counts.elements_decoded += element_total(bytes, *width);
+                let decoded = element_total(bytes, *width);
+                counts.elements_decoded += decoded;
+                if decoded < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::ArrayHeaders { total, headers, .. } => {
                 counts.pool_blocks += 1;
                 counts.elements += *total as usize;
                 counts.elements_decoded += headers.len();
+                if headers.len() < *total as usize {
+                    counts.truncated_pools += 1;
+                }
             }
             Content::Unsupported(_) => counts.unsupported_blocks += 1,
         }
+        if let Content::Records { records, .. } = &block.content {
+            for record in records {
+                count_value_gaps(record, &mut counts);
+            }
+        }
     }
     counts
+}
+
+/// Counts the values a decoded record holds that were reached but not read.
+///
+/// A value whose type has no established meaning is not counted here: its bytes
+/// are accounted for. A container whose span resolved and whose elements could
+/// not be read, and a reference that binds nowhere, are.
+pub(crate) fn count_value_gaps(record: &Record, counts: &mut Counts) {
+    let mut unresolved = counts.unresolved_references;
+    let mut containers = counts.undecoded_containers;
+    for value in &record.fields {
+        count_value_gap(&value.value, &mut unresolved, &mut containers);
+    }
+    counts.unresolved_references = unresolved;
+    counts.undecoded_containers = containers;
+}
+
+/// The value gaps of one value, into counters the caller owns.
+pub(crate) fn count_value_gap(value: &Value, unresolved: &mut usize, containers: &mut usize) {
+    match value {
+        Value::Reference(reference) => {
+            if reference.target.is_none() && reference.fault.is_some() {
+                *unresolved += 1;
+            }
+        }
+        Value::Text(text) => {
+            if matches!(text.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+        }
+        Value::Array(array) => {
+            if matches!(array.span.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+            match &array.elements {
+                Ok(ArrayElements::Reference { links }) => {
+                    for link in links {
+                        if link.target.is_none() && link.fault.is_some() {
+                            *unresolved += 1;
+                        }
+                    }
+                }
+                Ok(ArrayElements::Records { records }) => {
+                    for record in records {
+                        for field in &record.fields {
+                            count_value_gap(&field.value, unresolved, containers);
+                        }
+                    }
+                }
+                Err(_) => *containers += 1,
+                _ => {}
+            }
+        }
+        Value::Map(map) => {
+            if matches!(map.span.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+            match &map.entries {
+                Ok((_, records)) => {
+                    for record in records {
+                        for field in &record.fields {
+                            count_value_gap(&field.value, unresolved, containers);
+                        }
+                    }
+                }
+                Err(_) => *containers += 1,
+            }
+        }
+        Value::Structure(record) => {
+            for field in &record.fields {
+                count_value_gap(&field.value, unresolved, containers);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn hash32(value: u32) -> String {
@@ -849,22 +949,7 @@ pub fn document_json(document: &Document, names: &Catalog, sample: usize) -> Jso
             "blocks": header.blocks,
             "countsMatch": document.header_matches(),
         })),
-        "counts": {
-            "structures": counts.structures,
-            "fields": counts.fields,
-            "enums": counts.enums,
-            "enumValues": counts.enum_values,
-            "blocks": counts.blocks,
-            "structureBlocks": counts.structure_blocks,
-            "poolBlocks": counts.pool_blocks,
-            "unsupportedBlocks": counts.unsupported_blocks,
-            "records": counts.records,
-            "recordsDecoded": counts.records_decoded,
-            "elements": counts.elements,
-            "elementsDecoded": counts.elements_decoded,
-            "roots": counts.roots,
-            "distinctRootStructures": roots.len(),
-        },
+        "counts": counts_object(&counts, roots.len()),
         "rootStructures": roots,
         "structures": structures,
         "enums": enums,
@@ -1300,7 +1385,18 @@ pub fn document_xml(
     attribute(&mut out, "enums", counts.enums);
     attribute(&mut out, "blocks", counts.blocks);
     attribute(&mut out, "records", counts.records);
+    attribute(&mut out, "recordsDecoded", counts.records_decoded);
+    attribute(&mut out, "poolBlocks", counts.pool_blocks);
     attribute(&mut out, "elements", counts.elements);
+    attribute(&mut out, "elementsDecoded", counts.elements_decoded);
+    attribute(&mut out, "opaquePools", counts.opaque_pools);
+    attribute(&mut out, "undecodedContainers", counts.undecoded_containers);
+    attribute(
+        &mut out,
+        "unresolvedReferences",
+        counts.unresolved_references,
+    );
+    attribute(&mut out, "truncatedPools", counts.truncated_pools);
     out.push_str(">\n");
     if !source.is_empty() {
         open(&mut out, "source", 1);
@@ -1517,20 +1613,37 @@ pub fn document_xml(
     out
 }
 
+/// The count object one document states, and the only place those counts are
+/// written. A summary and the document both read it, so a count cannot appear
+/// in one and be missing from the other.
+pub(crate) fn counts_object(counts: &Counts, distinct_roots: usize) -> Json {
+    json!({
+        "structures": counts.structures,
+        "fields": counts.fields,
+        "enums": counts.enums,
+        "enumValues": counts.enum_values,
+        "blocks": counts.blocks,
+        "structureBlocks": counts.structure_blocks,
+        "poolBlocks": counts.pool_blocks,
+        "unsupportedBlocks": counts.unsupported_blocks,
+        "records": counts.records,
+        "recordsDecoded": counts.records_decoded,
+        "elements": counts.elements,
+        "elementsDecoded": counts.elements_decoded,
+        "opaquePools": counts.opaque_pools,
+        "undecodedContainers": counts.undecoded_containers,
+        "unresolvedReferences": counts.unresolved_references,
+        "truncatedPools": counts.truncated_pools,
+        "roots": counts.roots,
+        "distinctRootStructures": distinct_roots,
+        "headerMatches": counts.header_matches,
+    })
+}
+
 /// A JSON object of nothing but the counts, for a summary.
 pub fn counts_json(document: &Document) -> Json {
     let counts = counts(document);
-    let mut object = Map::new();
-    object.insert("structures".into(), json!(counts.structures));
-    object.insert("fields".into(), json!(counts.fields));
-    object.insert("enums".into(), json!(counts.enums));
-    object.insert("blocks".into(), json!(counts.blocks));
-    object.insert("records".into(), json!(counts.records));
-    object.insert("recordsDecoded".into(), json!(counts.records_decoded));
-    object.insert("roots".into(), json!(counts.roots));
-    object.insert("unsupportedBlocks".into(), json!(counts.unsupported_blocks));
-    object.insert("headerMatches".into(), json!(counts.header_matches));
-    Json::Object(object)
+    counts_object(&counts, document.roots().len())
 }
 
 #[cfg(test)]

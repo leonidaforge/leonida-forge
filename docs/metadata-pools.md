@@ -43,7 +43,7 @@ the block as `widthEvidence`:
 | `0x44` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
 | `0x52` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
 | `0x4d` | 4 | `divisor` | the field table assigns eight bytes and four stored blocks are not divisible by eight |
-| `0x4f` | 8 | `divisor` | the field table states eight bytes only for qualifier `5`, and every stored pool carries qualifier `0` |
+| `0x4f` | 8 | `divisor` | the field table states eight bytes for qualifier `5` and sixteen for `0f`; every stored pool carries qualifier `0`, so neither entry applies and the length decides |
 | `0x31` | 16 | `divisor` | every stored block divides by sixteen; the element is two floats followed by eight bytes that are zero in every observed element, and what those eight bytes hold is not established |
 | `0x17` | 8 | `divisor` | not in the field table; 326 stored blocks divide by eight and not all by sixteen, and one block examined holds 8-byte values |
 | `0x42` | 8 | `divisor` | the reference width the resource form states, taken as the pool's |
@@ -69,6 +69,29 @@ pool cannot be read two ways. Everything it accepts is checked per block:
 
 The offset is read in 64 bits and the product is checked, so a large count or a
 high offset cannot wrap into a binding span.
+
+### The pool layout is not the field layout
+
+An array header in a pool is `{u32 count, u32 capacity, u64 reference}` — 16 bytes,
+read by `array_headers`. An array field of the same type word `0x5c` inside a
+record is `{u16 length, u16 capacity, u64 reference, u32 tail}`, read by `read_span`.
+The two are different descriptions of different things: one is a pool element the
+container stores for its own bookkeeping, the other is a value in a record. The
+verified grade covers the pool element only. It says nothing about the field
+layout, and the field layout was not changed here.
+
+The population shows why that separation matters. In
+`data.rpf!0x98531060A2A91C59.rpf!0x803E392C.zmt` all 3,861 array fields are type
+`0x5C` and not one of them decodes under the field layout: 2,917 state a length
+whose capacity word is zero, and 943 name an element descriptor type the schema
+does not decode. The document is `decoded` — every block was read to its full
+extent — and states `undecodedContainers: 3884` and `unresolvedReferences: 2921`
+beside that verdict. The same is true of the pool block of the same resource,
+which reads 2,895 headers tiling the `0x01` byte pool: the two readings are of
+different data and both are reported.
+
+Reading array *elements* is a separate assignment. Nothing here decodes an array
+element or a map entry, and the counters above say so rather than imply otherwise.
 
 A block that fails any of these keeps its bytes and states why, as
 `Content::Words` plus a document issue — never silently as a word pool. Equality of
@@ -103,10 +126,24 @@ the counts state what was read:
 | `elements` / `elementsDecoded` | pool elements the blocks hold, and the ones read |
 | `valueKind: "not established"` | the element boundaries are known and the values are not |
 | `widthEvidence: "divisor"` | the element width rests on divisibility alone |
+| `opaquePools` | blocks whose element values are kept as bytes and not read |
+| `truncatedPools` | pool blocks whose decoded prefix is shorter than their element count |
+| `undecodedContainers` | arrays and maps whose span resolved and whose elements or entries were not read |
+| `unresolvedReferences` | references, text values and container spans that bind nowhere |
 
 A `Words` block, an undecoded array element and a budget-omitted prefix are
 therefore visible as such and never counted as interpreted values. What a value
 *means* is never claimed by any of them.
+
+The last four count what was reached and not read, so a document can be `decoded`
+— every block read to its full extent — and still state that 3,884 of its
+containers hold element types the schema does not decode. Folding that into
+`status` would make a structural verdict depend on how much of the *field* schema
+is established, and would hide the pools behind it; the counters keep the two
+apart. One builder writes them per form (`pso::counts_object`,
+`odrp::counts_object`), so the document JSON, the summary line, the XML and
+`--storage` cannot disagree about a count. The XML states them in the resource
+form's root `<meta>` attributes and in the container form's `<counts>` element.
 
 ## CLI
 
@@ -122,7 +159,9 @@ lforge debug archive inspect <archive> --row <n> --exe <exe> --sample <n> \
 `--storage` adds `storage` to the inventory document: per format, the block kinds,
 the unsupported blocks grouped by type word with every length and reason they were
 stored with, the field type words no width is established for, unresolved
-references and containers whose element type is not decoded.
+references, containers whose element type is not decoded, and the opaque and
+truncated pool counts. It reads those numbers from the document counts rather than
+walking the values a second time.
 
 `--block-table` lists every block of one document with its storage class and no
 records, so a document of 192,488 records can be examined block by block. Without
@@ -188,6 +227,45 @@ not listed.
 The one `PSIN` block that remains is a `0x30` block of 64 bytes, stored once in the
 whole population. A single length admits every divisor it has, so no width is
 established for it.
+
+The rows account for every resource the walk recognized:
+
+| Count | Value |
+| ----- | ----: |
+| Rows in every archive, entered recursively | 23,075 |
+| `0DRP` rows | 15,768 |
+| `RBF0` rows | 1,462 |
+| `PSIN` rows | 2,573 |
+| Recognized metadata resources, all three signatures | 19,803 |
+| `PSIN` containers the walk does not open (`PMAP`) | 56 |
+| Documents decoded or partial | 19,747 |
+
+19,803 − 56 = 19,747, and 19,747 = 2,517 `PSIN` + 1,462 `RBF0` + 15,768 `0DRP`. The
+earlier figure of 19,675 decoded came from the same walk before pool decoding; the
+difference is the 72 partial documents that turned into decoded ones.
+
+The completeness counters over the same population, per format:
+
+| | `PSIN` | `0DRP` |
+| - | -----: | -----: |
+| `undecodedContainers` | 169,313 | 4,745 |
+| `unresolvedReferences` | 71,030 | 0 |
+| `opaquePools` | 44 | 3 |
+| `truncatedPools` | 0 | 0 |
+
+No pool in either form was cut short: every pool that was read was read whole.
+
+Two resources in numbers, whole document:
+
+| | `0x803E392C.zmt` | `0x4709429E5EA758D5` (`0DRP`) |
+| - | ---------------: | ---------------------------: |
+| Status | `decoded` | `decoded` |
+| Records | 2,055 | 192,488 |
+| Pool elements | 12,637 | 98,920 |
+| `opaquePools` | 1 | 3 |
+| `undecodedContainers` | 3,884 | 4,745 |
+| `unresolvedReferences` | 2,921 | 0 |
+| `truncatedPools` | 0 | 0 |
 
 A bounded scan of `packs.rpf` — 30,000 rows, 40 nested archives, truncated by the
 row budget — found two further types, and the same reading settles one of them:

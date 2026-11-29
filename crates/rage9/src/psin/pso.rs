@@ -139,21 +139,25 @@ pub fn type_width(code: u16, upper: u16) -> Option<u32> {
 ///
 /// - [`WidthEvidence::Verified`]: an array's headers tile the pool at this
 ///   stride, or the element layout was checked field by field. `0x01` is tiled
-///   by 2,895 headers at a stride of one byte; `0x5c` is the header layout every
-///   one of its 3,412 stored elements states consistently.
+///   by 2,895 headers of one container form resource at a stride of one byte;
+///   `0x5c` is the header layout every one of its 3,412 stored elements states
+///   consistently.
 /// - [`WidthEvidence::FieldWidth`]: the field type table assigns the same code
 ///   this width, and every stored block length divides by it.
 /// - [`WidthEvidence::Divisor`]: the field table assigns the same code another
 ///   width or none, so the width is only the divisor of every stored length.
-///   `0x4d` is 4 here and 8 in a record; `0x31`, `0x17`, `0x42`, `0x4f` and
-///   `0x52` carry no field width this table accepts.
+///   `0x4d` is 4 here and 8 in a record; `0x31`, `0x17` and `0x42` carry no
+///   field width this table accepts, and `0x4f` is read only where the field
+///   table would read it.
 ///
 /// A block whose length is not a whole number of elements is not read as that
-/// pool, so a wrong entry cannot misread a block it does not divide. It can
-/// still read one it does divide with the wrong element count, which is why the
-/// evidence travels with the width.
+/// pool. That does not make a wrong entry safe: a wrong width can divide every
+/// stored length and still report the wrong element count, which is why the
+/// evidence is reported beside the width and why a pool whose value is not read
+/// keeps its bytes.
 pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
     let code = (id & 0xffff) as u16;
+    let upper = (id >> 16) as u16;
     let (width, evidence) = match code {
         // Tiled by the array headers of the container form at a one-byte stride.
         TYPE_BOOL => (1, WidthEvidence::Verified),
@@ -165,15 +169,22 @@ pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
         // The record form stores 8-byte elements of this code and the pool form
         // stores 4: four of the twelve stored blocks are not divisible by 8.
         TYPE_HASH64 => (4, WidthEvidence::Divisor),
-        // The record form states 8 bytes only for qualifier 5; the stored pools
-        // carry qualifier 0, so only the divisor of their lengths is evidence.
-        TYPE_ID64 => (8, WidthEvidence::Divisor),
+        // The field table states a width only for two qualifiers; the stored
+        // pools carry qualifier 0, where only the divisor of their lengths is
+        // evidence.
+        TYPE_ID64 => match upper {
+            0x0f => (16, WidthEvidence::FieldWidth),
+            0x05 => (8, WidthEvidence::FieldWidth),
+            0 => (8, WidthEvidence::Divisor),
+            _ => return None,
+        },
         // Two floats, then eight bytes that are zero in every observed element.
         // The 16 bytes are the element; what the trailing eight are is not
         // established.
         0x31 => (16, WidthEvidence::Divisor),
-        // Not in the field table. 327 stored blocks divide by 8 and not by 16
-        // (15,960 bytes is not), and the block examined holds 8-byte values.
+        // Not in the field table. 326 blocks in the scanned rows of packs.rpf
+        // and one in data.rpf divide by 8 and not by 16 (15,960 bytes is not),
+        // and the block examined holds 8-byte values.
         0x17 => (8, WidthEvidence::Divisor),
         // The reference width the record form states, taken as the pool's.
         0x42 => (8, WidthEvidence::Divisor),
@@ -219,21 +230,51 @@ impl WidthEvidence {
     }
 }
 
-/// A block's type and length, so a reference into it can be checked.
+/// A block's type and length, and the stride its own type establishes, so a
+/// reference into it can be checked. `stride` is `None` when the block's type
+/// fixes no element width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockSpan {
     pub id: u32,
     pub len: u32,
+    pub stride: Option<u32>,
 }
+
+/// Why a block was not read as a pool of its type's elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolRefusal {
+    /// The type establishes no element width at all.
+    NoWidth,
+    /// The width is established and the block is not a whole number of
+    /// elements: the width is contradicted by this block.
+    NotWholeElements { width: u32, len: usize },
+    /// The element count does not fit the reported `u32`.
+    TooManyElements,
+}
+
+impl fmt::Display for PoolRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PoolRefusal::NoWidth => f.write_str("the type establishes no element width"),
+            PoolRefusal::NotWholeElements { width, len } => write!(
+                f,
+                "the block's {len} bytes are not whole {width}-byte elements, which contradicts the width"
+            ),
+            PoolRefusal::TooManyElements => {
+                f.write_str("the element count overflows a 32-bit count")
+            }
+        }
+    }
+}
+
+/// A block's content, the number of elements it holds, and — when a header pool
+/// could not be read as headers — why, so the caller can report the demotion
+/// instead of hiding it.
+pub type PoolRead = (Content, u32, Option<String>);
 
 /// Reads a block whose type establishes an element width.
 ///
-/// Returns the content, the number of elements the block holds, and — when a
-/// header pool could not be read as headers — why, so the caller can report the
-/// demotion instead of hiding it. `None` when the type has no established width
-/// or the bytes are not a whole number of elements.
-///
-/// `block` answers a block number's type and length. An array header's
+/// `block` answers a block number's type, length and stride. An array header's
 /// reference has to state a span that fits inside the block it names: an offset
 /// alone is not enough, because `count` elements of the target's stride may run
 /// past its end.
@@ -242,28 +283,40 @@ pub fn element_pool(
     bytes: &[u8],
     limit: usize,
     block: &dyn Fn(u32) -> Option<BlockSpan>,
-) -> Option<(Content, u32, Option<String>)> {
+) -> Result<PoolRead, PoolRefusal> {
     let code = (id & 0xffff) as u16;
     let upper = (id >> 16) as u16;
-    let width = pool_element_width(id)?;
+    let width = pool_element_width(id).ok_or(PoolRefusal::NoWidth)?;
     let stride = width.width as usize;
-    if stride == 0 || !bytes.len().is_multiple_of(stride) {
-        return None;
+    if stride == 0 {
+        return Err(PoolRefusal::NoWidth);
     }
-    let total = u32::try_from(bytes.len() / stride).ok()?;
+    if !bytes.len().is_multiple_of(stride) {
+        return Err(PoolRefusal::NotWholeElements {
+            width: width.width,
+            len: bytes.len(),
+        });
+    }
+    let total = u32::try_from(bytes.len() / stride).map_err(|_| PoolRefusal::TooManyElements)?;
     let count = (total as usize).min(limit);
     let decoded = &bytes[..count * stride];
     let mut note = None;
     let content = if code == TYPE_ARRAY_LENGTH_FIRST {
         // A header pool that cannot be read as headers is kept as stored, and
         // the reason travels back so the caller can report it.
-        let headers = array_headers(decoded).filter(|headers| match headers_bind(headers, block) {
-            Ok(()) => true,
+        let headers = match array_headers(decoded) {
+            Ok(headers) => match headers_bind(&headers, block) {
+                Ok(()) => Some(headers),
+                Err(reason) => {
+                    note = Some(reason);
+                    None
+                }
+            },
             Err(reason) => {
                 note = Some(reason);
-                false
+                None
             }
-        });
+        };
         match headers {
             Some(headers) => Content::ArrayHeaders {
                 code,
@@ -296,7 +349,7 @@ pub fn element_pool(
             bytes: decoded.to_vec(),
         }
     };
-    Some((content, total, note))
+    Ok((content, total, note))
 }
 
 /// How many elements a block's content decoded.
@@ -319,6 +372,10 @@ pub fn element_count(content: &Content) -> usize {
 
 /// Reads every element as a scalar, or none of them. A one-byte pool whose
 /// bytes are all zero or one is a boolean pool; anything else is a byte pool.
+///
+/// Only a code whose scalar reader reads exactly the pool's width is attempted,
+/// so a pool width and a value reader cannot disagree: `0x4d` is a four-byte
+/// pool and its scalar reader is eight bytes, so it is kept as stored.
 fn element_scalars(bytes: &[u8], code: u16, upper: u16, width: u32) -> Option<Vec<Scalar>> {
     if code == TYPE_BOOL {
         return Some(if bytes.iter().all(|byte| *byte <= 1) {
@@ -327,10 +384,18 @@ fn element_scalars(bytes: &[u8], code: u16, upper: u16, width: u32) -> Option<Ve
             bytes.iter().map(|byte| Scalar::U8(*byte)).collect()
         });
     }
-    let width = width as usize;
-    if width == 0 {
+    let scalar_width = match code {
+        TYPE_U8 => 1,
+        TYPE_U32 | TYPE_F32 => 4,
+        TYPE_U64 => 8,
+        TYPE_VEC3_12 => 12,
+        TYPE_VEC4 => 16,
+        _ => return None,
+    };
+    if scalar_width != width || width == 0 {
         return None;
     }
+    let width = width as usize;
     let mut entries = Vec::with_capacity(bytes.len() / width);
     for chunk in bytes.chunks_exact(width) {
         entries.push(read_scalar(chunk, 0, code, upper)?);
@@ -338,28 +403,39 @@ fn element_scalars(bytes: &[u8], code: u16, upper: u16, width: u32) -> Option<Ve
     Some(entries)
 }
 
-/// The array headers a block holds, or `None` when an element does not read as
-/// one. Every observed header states the same count and capacity, and a null
-/// reference only ever accompanies a zero count; a block that disagrees is not
-/// read this way.
+/// The array headers a block holds, or why an element does not read as one.
 ///
-/// Equality of the two length words is a property of every observed header, not
-/// a proven invariant: a block is demoted for it, and the demotion is reported,
-/// rather than the block being called malformed.
-fn array_headers(bytes: &[u8]) -> Option<Vec<ArrayHeader>> {
+/// Every observed header states the same count and capacity, and a null
+/// reference only ever accompanies a zero count. Equality of the two length
+/// words is a property of every observed header, not a proven invariant, so a
+/// block that disagrees is demoted and the demotion is reported rather than the
+/// block being called malformed.
+fn array_headers(bytes: &[u8]) -> Result<Vec<ArrayHeader>, String> {
     if !bytes.len().is_multiple_of(16) {
-        return None;
+        return Err(format!(
+            "the block's {} bytes are not whole 16-byte headers",
+            bytes.len()
+        ));
     }
     let mut headers = Vec::with_capacity(bytes.len() / 16);
-    for chunk in bytes.as_chunks::<16>().0 {
-        let count = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
-        let capacity = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
-        let reference = u64::from_le_bytes(chunk[8..16].try_into().ok()?);
-        if count != capacity || count > MAX_HEADER_ELEMENTS {
-            return None;
+    for (index, chunk) in bytes.as_chunks::<16>().0.iter().enumerate() {
+        let count = u32::from_le_bytes(chunk[0..4].try_into().expect("4 bytes"));
+        let capacity = u32::from_le_bytes(chunk[4..8].try_into().expect("4 bytes"));
+        let reference = u64::from_le_bytes(chunk[8..16].try_into().expect("8 bytes"));
+        if count != capacity {
+            return Err(format!(
+                "header {index} states count {count} and capacity {capacity}"
+            ));
+        }
+        if count > MAX_HEADER_ELEMENTS {
+            return Err(format!(
+                "header {index} states {count} elements, more than {MAX_HEADER_ELEMENTS}"
+            ));
         }
         if reference == 0 && count != 0 {
-            return None;
+            return Err(format!(
+                "header {index} states {count} elements and names no reference"
+            ));
         }
         headers.push(ArrayHeader {
             count,
@@ -367,7 +443,7 @@ fn array_headers(bytes: &[u8]) -> Option<Vec<ArrayHeader>> {
             reference,
         });
     }
-    Some(headers)
+    Ok(headers)
 }
 
 /// The element width a block's own type establishes, so a span into that block
@@ -382,16 +458,21 @@ fn block_element_width(id: u32) -> Option<u32> {
 
 /// Whether every header states a span that fits inside the block it names.
 ///
-/// The offset is read in 64 bits and the product is checked, so a large count or
-/// a reference with a high offset cannot wrap into a binding one.
+/// The span must end inside the block, start on an element boundary of the
+/// target's stride, and the product of the count and the stride is checked, so
+/// a large count or a reference with a high offset cannot wrap into a binding
+/// one.
 fn headers_bind(
     headers: &[ArrayHeader],
     block: &dyn Fn(u32) -> Option<BlockSpan>,
 ) -> Result<(), String> {
-    for header in headers {
+    for (index, header) in headers.iter().enumerate() {
         if header.reference == 0 {
             if header.count != 0 {
-                return Err("a null reference states a non-zero count".to_string());
+                return Err(format!(
+                    "header {index} names no reference and states {} elements",
+                    header.count
+                ));
             }
             continue;
         }
@@ -399,20 +480,25 @@ fn headers_bind(
         let offset = header.reference >> 20;
         let Some(span) = block(number) else {
             return Err(format!(
-                "the reference names block {number}, which the block table does not hold"
+                "header {index} names block {number}, which the block table does not hold"
             ));
         };
         if offset > u64::from(span.len) {
             return Err(format!(
-                "the reference's offset {offset} is past block {number}'s {} bytes",
+                "header {index} starts at {offset}, past block {number}'s {} bytes",
                 span.len
             ));
         }
-        let Some(stride) = block_element_width(span.id) else {
+        let Some(stride) = span.stride.filter(|stride| *stride > 0) else {
             return Err(format!(
-                "block {number}'s element width is not established, so the span cannot be checked"
+                "header {index} names block {number}, whose element width is not established"
             ));
         };
+        if !offset.is_multiple_of(u64::from(stride)) {
+            return Err(format!(
+                "header {index} starts at {offset}, which is not a multiple of block {number}'s {stride}-byte elements"
+            ));
+        }
         let end = u64::from(header.count)
             .checked_mul(u64::from(stride))
             .and_then(|bytes| bytes.checked_add(offset));
@@ -420,11 +506,13 @@ fn headers_bind(
             Some(end) if end <= u64::from(span.len) => {}
             Some(end) => {
                 return Err(format!(
-                    "{} elements of {stride} bytes at offset {offset} need {end} bytes of block {number}, which holds {}",
+                    "header {index} states {} elements of {stride} bytes at {offset}, which need {end} bytes of block {number}; it holds {}",
                     header.count, span.len
                 ));
             }
-            None => return Err("the span overflows a 64-bit offset".to_string()),
+            None => {
+                return Err(format!("header {index}'s span overflows a 64-bit offset"));
+            }
         }
     }
     Ok(())
@@ -1333,6 +1421,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         contents.push(read_block(
             payload,
             &document,
+            block.index,
             block.id,
             block.offset,
             block.len,
@@ -1579,6 +1668,7 @@ impl Budget {
 fn read_block(
     payload: &[u8],
     document: &Document,
+    index: u32,
     id: u32,
     offset: u32,
     len: u32,
@@ -1590,13 +1680,13 @@ fn read_block(
         .ok_or_else(|| malformed(format!("the block at {offset:#x} runs past the payload")))?;
     if let Some(structure) = document.structure(id) {
         if structure.size == 0 {
-            return Ok(Content::Unsupported(
-                "the structure's record size is zero".into(),
-            ));
+            return Ok(Content::Unsupported(format!(
+                "block {index} ({id:#010x}): the structure's record size is zero"
+            )));
         }
         if !len.is_multiple_of(structure.size) {
             return Ok(Content::Unsupported(format!(
-                "the block's {len} bytes are not a whole number of {} byte records",
+                "block {index} of type {id:#010x}: the block's {len} bytes are not a whole number of {} byte records",
                 structure.size
             )));
         }
@@ -1605,7 +1695,7 @@ fn read_block(
         budget.spend(decoded as usize)?;
         if decoded < total {
             budget.note_truncated(format!(
-                "block {id:#010x} holds {total} records; the first {decoded} were decoded"
+                "block {index} holds {total} records; the first {decoded} were decoded"
             ));
         }
         let mut records = Vec::with_capacity(decoded as usize);
@@ -1632,36 +1722,40 @@ fn read_block(
         // A block typed by a code whose element width is established: the same
         // reading the resource form uses, so a pool is not lost because the
         // container stores it rather than the resource.
-        let block = |number: u32| {
+        let span = |number: u32| {
             document.block(number).map(|block| BlockSpan {
                 id: block.id,
                 len: block.len,
+                stride: block_element_width(block.id)
+                    .or_else(|| document.structure(block.id).map(|structure| structure.size)),
             })
         };
         // The budget is what is left, so a pool is cut by the budget and says
         // so rather than failing the whole container. The per-pool element
         // limit still applies on its own.
         let left = budget.remaining().min(budget.limits.elements);
-        if let Some((content, total, note)) = element_pool(id, bytes, left, &block) {
-            let decoded = element_count(&content);
-            budget.spend(decoded)?;
-            if let Some(note) = note {
-                budget.note_truncated(format!("block {id:#010x} was kept as stored: {note}"));
+        match element_pool(id, bytes, left, &span) {
+            Ok((content, total, note)) => {
+                let decoded = element_count(&content);
+                budget.spend(decoded)?;
+                if let Some(note) = note {
+                    budget.note_truncated(format!(
+                        "block {index} ({id:#010x}) was kept as stored: {note}"
+                    ));
+                }
+                if decoded < total as usize {
+                    budget.note_truncated(format!(
+                        "block {index} holds {total} elements; the first {decoded} were decoded"
+                    ));
+                }
+                return Ok(content);
             }
-            if decoded < total as usize {
-                budget.note_truncated(format!(
-                    "block {id:#010x} holds {total} elements; the first {decoded} were decoded"
-                ));
+            Err(refusal) => {
+                return Ok(Content::Unsupported(format!(
+                    "block {index} of type {id:#010x}: {refusal}"
+                )));
             }
-            return Ok(content);
         }
-        return Ok(Content::Unsupported(match pool_element_width(id) {
-            Some(width) => format!(
-                "the block's {} bytes are not whole {}-byte elements of the type {id:#010x}",
-                len, width.width
-            ),
-            None => format!("no structure and no known pool has the type {id:#010x}"),
-        }));
     };
     reader_pool(bytes, kind, budget).map(|(total, entries)| Content::Pool {
         kind,

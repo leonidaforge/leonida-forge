@@ -150,6 +150,107 @@ fn the_counts_match_the_document() {
     assert_eq!(counts.header_matches, Some(true));
 }
 
+/// A document holding one pool whose element values are not read and one array
+/// whose elements could not be read: the two ways a value is reached and not
+/// read. The bytes are kept and the counts say what was not read.
+fn gap_document() -> Document {
+    let structure = Structure {
+        name: 0x1111_1111,
+        signature: 0,
+        flags: 0x300,
+        size: 4,
+        fields: vec![field(0xaaaa_0001, 0, 0x5c, 0)],
+    };
+    let span = lforge_rage9::psin::pso::Span {
+        word: 0,
+        resolution: lforge_rage9::psin::pso::Resolution::Null,
+        count: 3,
+        capacity: 0,
+        tail: 0,
+    };
+    let records = vec![record(
+        64,
+        vec![(
+            structure.fields[0],
+            Value::Array(lforge_rage9::psin::pso::ArrayValue {
+                span,
+                descriptor: 0,
+                elements: Err("the element descriptor's type 0x54f is not decoded".to_string()),
+            }),
+        )],
+    )];
+    Document {
+        structures: vec![structure],
+        enums: Vec::new(),
+        blocks: vec![
+            Block {
+                index: 1,
+                id: 0x1111_1111,
+                offset: 64,
+                len: 4,
+                content: Content::Records {
+                    structure: 0x1111_1111,
+                    stride: 4,
+                    total: 1,
+                    records,
+                },
+            },
+            Block {
+                index: 2,
+                id: 0x52,
+                offset: 68,
+                len: 16,
+                content: Content::Words {
+                    code: 0x52,
+                    width: 16,
+                    evidence: lforge_rage9::psin::pso::WidthEvidence::FieldWidth,
+                    total: 1,
+                    bytes: vec![0; 16],
+                },
+            },
+        ],
+        header: None,
+        issues: Vec::new(),
+    }
+}
+
+#[test]
+fn a_value_that_was_reached_and_not_read_is_counted_in_both_views() {
+    let document = gap_document();
+    let counts = counts(&document);
+    assert_eq!(counts.opaque_pools, 1);
+    assert_eq!(counts.undecoded_containers, 1);
+    assert_eq!(counts.unresolved_references, 0);
+
+    let summary = counts_json(&document);
+    let view = document_json(&document, &Catalog::new(), 0);
+    for key in [
+        "opaquePools",
+        "undecodedContainers",
+        "unresolvedReferences",
+        "truncatedPools",
+    ] {
+        assert!(summary.get(key).is_some(), "the summary states {key}");
+        assert_eq!(
+            summary.get(key),
+            view["counts"].get(key),
+            "the document and the summary state the same {key}"
+        );
+    }
+    assert_eq!(view["counts"]["opaquePools"], 1);
+    assert_eq!(view["counts"]["undecodedContainers"], 1);
+}
+
+#[test]
+fn the_xml_view_states_the_unread_counts_too() {
+    let xml = document_xml(&gap_document(), &Catalog::new(), 0, &[]);
+    let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
+    let meta = parsed.root_element();
+    assert_eq!(meta.attribute("opaquePools"), Some("1"));
+    assert_eq!(meta.attribute("undecodedContainers"), Some("1"));
+    assert_eq!(meta.attribute("truncatedPools"), Some("0"));
+}
+
 #[test]
 fn the_json_view_carries_every_decoded_fact() {
     let names = Catalog::new();

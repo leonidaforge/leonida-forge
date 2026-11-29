@@ -951,3 +951,108 @@ fn a_budget_that_refuses_a_read_is_not_charged_for_it() {
         document.issues
     );
 }
+
+// ---------------------------------------------------- review corrections
+
+#[test]
+fn the_documented_header_bytes_read_as_that_header() {
+    // The bytes are the first element of data.rpf!0xAFD1D892.zmt block 94, as
+    // the format notes state them: count 50, capacity 50, block 75 at 11,792.
+    let bytes = [
+        0x32, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x00, 0x4b, 0x00, 0x00, 0xe1, 0x02, 0x00, 0x00,
+        0x00,
+    ];
+    let headers = array_headers(&bytes).expect("one header");
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].count, 50);
+    assert_eq!(headers[0].capacity, 50);
+    assert_eq!((headers[0].reference & 0xf_ffff) as u32, 75);
+    assert_eq!(headers[0].reference >> 20, 11_792);
+}
+
+#[test]
+fn a_header_pool_over_a_records_block_binds() {
+    // The stride of a records block is its structure's record size, so a header
+    // naming a whole number of its records is a header this decoder can check.
+    let payload = Builder::new()
+        .structure(ROOT, 8, vec![field(0x1111_0001, 0, TYPE_U32, 0)])
+        .block(ROOT, vec![0u8; 8])
+        .block(0x5c, headers(1, 1, 1, 0))
+        .build();
+    let Content::ArrayHeaders { headers, .. } = second(&payload) else {
+        panic!("not read as array headers");
+    };
+    assert_eq!(headers.len(), 1);
+    assert_eq!(headers[0].count, 1);
+}
+
+#[test]
+fn a_header_off_an_element_boundary_is_kept_as_stored_and_says_why() {
+    // Offset 1 is not a multiple of the four-byte elements of block 1.
+    let payload = Builder::new()
+        .block(0x15, vec![0u8; 8])
+        .block(0x5c, headers(1, 1, 1, 1))
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    assert!(matches!(document.blocks[1].content, Content::Words { .. }));
+    let issue = document
+        .issues
+        .iter()
+        .find(|issue| issue.contains("kept as stored"))
+        .expect("the demotion is reported");
+    assert!(issue.contains("block 2"), "{issue}");
+    assert!(issue.contains("not a multiple"), "{issue}");
+}
+
+#[test]
+fn a_header_pool_with_unequal_counts_is_kept_as_stored_and_says_why() {
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(3, 4, 1, 0))
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    assert!(matches!(document.blocks[1].content, Content::Words { .. }));
+    let issue = document
+        .issues
+        .iter()
+        .find(|issue| issue.contains("kept as stored"))
+        .expect("the demotion is reported");
+    assert!(issue.contains("count 3 and capacity 4"), "{issue}");
+}
+
+#[test]
+fn a_pool_refusal_names_the_block_it_refused() {
+    let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
+    let Content::Unsupported(reason) = content(&payload) else {
+        panic!("not unsupported");
+    };
+    assert!(reason.contains("block 1"), "{reason}");
+    assert!(reason.contains("not whole 16-byte elements"), "{reason}");
+}
+
+#[test]
+fn the_0x4f_pool_width_follows_the_qualifier_the_field_table_states() {
+    // The field table states 16 bytes for qualifier 0x0f and 8 for 0x05.
+    assert_eq!(pool_element_width(0x000f_004f).map(|w| w.width), Some(16));
+    assert_eq!(pool_element_width(0x0005_004f).map(|w| w.width), Some(8));
+    // Qualifier 0 is where only the divisor of the stored lengths is evidence.
+    assert_eq!(pool_element_width(0x004f).map(|w| w.width), Some(8));
+    let payload = Builder::new().block(0x000f_004f, vec![0u8; 32]).build();
+    let Content::Words { width, total, .. } = content(&payload) else {
+        panic!("not kept as stored");
+    };
+    assert_eq!(width, 16);
+    assert_eq!(total, 2);
+}
+
+#[test]
+fn a_pool_whose_value_reader_is_wider_than_its_width_is_kept_as_stored() {
+    // 0x4d is a four-byte pool and its scalar reader is eight bytes, so the
+    // value is not read rather than being read at the wrong width.
+    let payload = Builder::new().block(0x4d, vec![0u8; 8]).build();
+    let Content::Words { width, total, .. } = content(&payload) else {
+        panic!("not kept as stored");
+    };
+    assert_eq!(width, 4);
+    assert_eq!(total, 2);
+}
