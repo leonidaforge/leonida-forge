@@ -300,12 +300,12 @@ Per category after:
 
 | Category | Named distinct | Share | Named occurrences | Share |
 | -------- | -------------: | ----: | ----------------: | ----: |
-| field | 794 of 31,553 | 2.52% | 98,076 of 413,284 | 23.73% |
-| enumeration member | 956 of 24,387 | 3.92% | 13,412 of 332,298 | 4.04% |
-| structure | 63 of 7,497 | 0.84% | 108 of 84,002 | 0.13% |
-| structure reference | 7 of 2,516 | 0.28% | 7 of 49,017 | 0.01% |
-| enumeration | 1 of 1,402 | 0.07% | 2 of 19,838 | 0.01% |
-| enumeration reference | 1 of 1,349 | 0.07% | 2 of 34,891 | 0.01% |
+| field | 794 of 31,553 | 2.52% | 97,296 of 413,284 | 23.54% |
+| enumeration member | 956 of 24,387 | 3.92% | 19,478 of 332,298 | 5.86% |
+| structure | 63 of 7,497 | 0.84% | 191 of 84,002 | 0.23% |
+| structure reference | 7 of 2,516 | 0.28% | 11 of 49,017 | 0.02% |
+| enumeration | 1 of 1,402 | 0.07% | 1 of 19,838 | 0.01% |
+| enumeration reference | 1 of 1,349 | 0.07% | 1 of 34,891 | 0.00% |
 
 Peak working set 510 MiB for the build and about 470 MiB for the inventory; the
 build takes about 32 seconds of processor time. The inventory file is 15.4 MiB;
