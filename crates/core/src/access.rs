@@ -238,6 +238,10 @@ pub struct NameTableSource {
 /// The local name tables of one archive and the built-in ones. A local table
 /// is an explicit name file, or `<archive>.names.txt` next to the archive when
 /// none is given.
+///
+/// A metadata name file declares its own hash domain and is not an archive name
+/// table, so it is kept apart in [`NameTables::schema`] and never merged into
+/// [`NameTables::table`].
 #[derive(Debug, Clone)]
 pub struct NameTables {
     /// Local entries first, then the built-in ones.
@@ -247,6 +251,8 @@ pub struct NameTables {
     pub sources: Vec<NameTableSource>,
     pub sidecar: bool,
     pub builtin: Builtin,
+    /// Metadata name files read from the same arguments, in the order given.
+    pub schema: Vec<(PathBuf, lforge_rage9::schema::Catalog)>,
 }
 
 fn sidecar_path(archive: &Path) -> PathBuf {
@@ -291,8 +297,35 @@ pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables,
     };
     let mut table = StringTable::default();
     let mut sources = Vec::new();
+    let mut schema = Vec::new();
     for path in paths {
         let (bytes, truncated) = read_bounded(&path)?;
+        if lforge_rage9::schema::catalog::is_catalog(&bytes) {
+            if truncated {
+                return Err(format!(
+                    "{} is larger than the metadata name file limit",
+                    path.display()
+                ));
+            }
+            let catalog = lforge_rage9::schema::Catalog::parse(&bytes)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            let verified = catalog
+                .status_counts()
+                .get(&lforge_rage9::schema::Status::Verified)
+                .copied()
+                .unwrap_or(0);
+            sources.push(NameTableSource {
+                path: path.clone(),
+                kind: "schema_names",
+                namespace: Some("metadata32"),
+                entries: catalog.candidates(),
+                verified,
+                // Nothing is merged into the archive name table.
+                added: 0,
+            });
+            schema.push((path, catalog));
+            continue;
+        }
         if is_lut(&bytes) {
             if sidecar {
                 return Err(format!(
@@ -343,6 +376,7 @@ pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables,
         sources,
         sidecar,
         builtin,
+        schema,
     })
 }
 
@@ -1981,5 +2015,38 @@ mod tests {
         assert!(matches_component(&first, "shared", Some(1)));
         assert!(!matches_component(&first, "shared", Some(2)));
         assert!(matches_component(&second, "shared", Some(2)));
+    }
+    /// A metadata name file declares its own domain, so it must never become an
+    /// archive name table whose entries are read as paths.
+    #[test]
+    fn a_metadata_name_file_is_kept_out_of_the_archive_table() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("schema-names.txt");
+        std::fs::write(
+            &path,
+            "# leonida-forge-schema-names: 1\n# domain: metadata32\n\
+             0x0C928991\tPosition\tdictionary\n",
+        )
+        .expect("the name file");
+        // `files` is explicit, so the archive path is only a label.
+        let tables =
+            load_name_tables(std::path::Path::new("none.rpf"), &[path]).expect("a name file");
+        // The built-in LUTs still merge in; the local part stays empty.
+        assert_eq!(tables.local, 0);
+        assert_eq!(tables.schema.len(), 1);
+        assert_eq!(tables.schema[0].1.len(), 1);
+        assert_eq!(tables.sources[0].kind, "schema_names");
+        assert_eq!(tables.sources[0].namespace, Some("metadata32"));
+    }
+
+    #[test]
+    fn a_name_list_is_still_an_archive_table() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("paths.txt");
+        std::fs::write(&path, "data/effects/vfxglassinfo.zmt\n").expect("the name list");
+        let tables =
+            load_name_tables(std::path::Path::new("none.rpf"), &[path]).expect("a name list");
+        assert_eq!(tables.local, 1);
+        assert!(tables.schema.is_empty());
     }
 }

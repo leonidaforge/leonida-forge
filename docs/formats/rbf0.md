@@ -98,8 +98,9 @@ four real payloads. A limit that real documents exceed is a bug in the limit.
 - `summary()` — a one-line statement of what the document holds.
 - `counts_json()` — counts in a shape both formats share.
 - `document_json(names, sample)` — the whole document.
-- `document_xml(source)` — the whole document, with provenance.
-- `schema()` — `leonida-forge.psin-document/1` or
+- `document_xml(source)` — the whole document, with provenance. An `RBF0`
+  document stores its own names, so the shared name catalog is not passed.
+- `schema()` — `leonida-forge.psin-document/2` or
   `leonida-forge.rbf0-document/1`.
 
 The PSIN representation is unchanged: its hashes stay the identity and a name

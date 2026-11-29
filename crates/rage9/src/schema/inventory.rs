@@ -1,0 +1,634 @@
+//! The identifiers a set of decoded metadata documents actually stores.
+//!
+//! Only positions the decoder establishes as name-bearing are collected:
+//!
+//! | Category | Position |
+//! | -------- | -------- |
+//! | [`Category::Structure`] | `LSCH` structure name |
+//! | [`Category::Field`] | `LSCH` field name, the `0x100` element descriptor excluded |
+//! | [`Category::Enumeration`] | `LENM` enumeration name |
+//! | [`Category::EnumMember`] | `LENM` member name |
+//! | [`Category::StructureReference`] | a field's auxiliary word, when the field's type is a structure and that structure is defined by the same document |
+//! | [`Category::EnumerationReference`] | the same for an enumeration |
+//!
+//! Everything else stays out. A structure signature word, an enumeration
+//! signature word, a `Hash32` pool element, a type code, an array element count
+//! and a descriptor index are all 32-bit words, and none of them is known to
+//! be a name hash. A candidate name is never allowed to promote one of them
+//! into the inventory: the inventory is what the decoder establishes, not what
+//! a hash match suggests.
+//!
+//! Generated helper structures are numbered from `0x100` rather than hashed,
+//! so they are counted but not collected; [`Inventory::generated`] reports how
+//! many were seen.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::psin::pso::{AuxiliaryKind, Enumeration, Field, Structure};
+
+/// The most distinct identifiers one inventory holds.
+pub const MAX_IDENTIFIERS: usize = 1 << 20;
+/// The most resources one inventory names.
+pub const MAX_RESOURCES: usize = 1 << 18;
+/// The most documents one identifier records.
+pub const MAX_RESOURCES_PER_IDENTIFIER: usize = 4;
+/// The most owning structures one identifier records.
+pub const MAX_OWNERS: usize = 4;
+/// The low end of the range generated helper structures are numbered from.
+pub const GENERATED_LOW: u32 = 0x100;
+/// The high end of the range generated helper structures are numbered from.
+/// Measured on the decoded population; see `docs/metadata-names.md`.
+pub const GENERATED_HIGH: u32 = 0x1000;
+
+/// Whether a name is a generated helper ordinal rather than a hash.
+pub fn generated(name: u32) -> bool {
+    (GENERATED_LOW..GENERATED_HIGH).contains(&name)
+}
+
+/// What kind of schema position an identifier occupies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Category {
+    Structure,
+    Field,
+    Enumeration,
+    EnumMember,
+    StructureReference,
+    EnumerationReference,
+}
+
+impl Category {
+    /// Every category, in report order.
+    pub const ALL: [Category; 6] = [
+        Category::Structure,
+        Category::Field,
+        Category::Enumeration,
+        Category::EnumMember,
+        Category::StructureReference,
+        Category::EnumerationReference,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Category::Structure => "structure",
+            Category::Field => "field",
+            Category::Enumeration => "enumeration",
+            Category::EnumMember => "enum-member",
+            Category::StructureReference => "structure-reference",
+            Category::EnumerationReference => "enumeration-reference",
+        }
+    }
+
+    /// The category a document *defines*; a reference points at a definition
+    /// elsewhere in the same document.
+    pub fn is_definition(self) -> bool {
+        matches!(
+            self,
+            Category::Structure | Category::Field | Category::Enumeration | Category::EnumMember
+        )
+    }
+}
+
+/// One resource a document was decoded from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Resource {
+    /// The archive's label, `/`-separated, with the rows it was reached
+    /// through.
+    pub archive: String,
+    /// The row inside that archive.
+    pub row: u32,
+    /// What the payload decoded as: `pso`, `rbf0` or `0drp`.
+    pub format: &'static str,
+}
+
+/// One distinct identifier and what the corpus showed of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identifier {
+    pub hash: u32,
+    pub occurrences: u64,
+    pub categories: BTreeMap<Category, u64>,
+    /// Owning structure or enumeration name hashes, in first-seen order.
+    pub owners: Vec<u32>,
+    /// Indices into [`Inventory::resources`], in first-seen order.
+    pub resources: Vec<u32>,
+}
+
+impl Identifier {
+    /// The categories this identifier was seen in.
+    pub fn category_list(&self) -> Vec<Category> {
+        self.categories.keys().copied().collect()
+    }
+}
+
+/// The names a table defines exactly once. A name defined twice resolves
+/// nowhere, so it is not a reference target either.
+fn unique_names(names: impl Iterator<Item = u32>) -> HashSet<u32> {
+    let mut seen: HashMap<u32, usize> = HashMap::new();
+    for name in names {
+        if generated(name) {
+            continue;
+        }
+        *seen.entry(name).or_default() += 1;
+    }
+    seen.into_iter()
+        .filter_map(|(name, count)| (count == 1).then_some(name))
+        .collect()
+}
+
+/// The identifiers a corpus of decoded documents stores.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Inventory {
+    identifiers: BTreeMap<u32, Identifier>,
+    resources: Vec<Resource>,
+    /// Position of each resource, so a corpus of tens of thousands of
+    /// documents does not cost a linear scan per row.
+    positions: HashMap<Resource, u32>,
+    occurrences: u64,
+    generated: u64,
+    generated_min: Option<u32>,
+    generated_max: Option<u32>,
+    documents: u64,
+    truncated: bool,
+}
+
+impl Inventory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The documents collected so far.
+    pub fn documents(&self) -> u64 {
+        self.documents
+    }
+
+    /// The distinct identifiers.
+    pub fn len(&self) -> usize {
+        self.identifiers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.identifiers.is_empty()
+    }
+
+    /// Every occurrence of every identifier.
+    pub fn occurrences(&self) -> u64 {
+        self.occurrences
+    }
+
+    /// Generated helper structures seen, which are not identifiers.
+    pub fn generated(&self) -> u64 {
+        self.generated
+    }
+
+    /// The lowest and highest generated helper name seen, so the range the
+    /// corpus uses is measured rather than assumed.
+    pub fn generated_range(&self) -> Option<(u32, u32)> {
+        Some((self.generated_min?, self.generated_max?))
+    }
+
+    /// The lowest identifier hash collected. A value at or below the generated
+    /// range would mean the range is wrong.
+    pub fn lowest_hash(&self) -> Option<u32> {
+        self.identifiers.keys().next().copied()
+    }
+
+    /// Whether a read limit cut the inventory short.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// The resources the corpus named.
+    pub fn resources(&self) -> &[Resource] {
+        &self.resources
+    }
+
+    /// Identifiers in hash order, which is the order every report uses.
+    pub fn identifiers(&self) -> impl Iterator<Item = &Identifier> {
+        self.identifiers.values()
+    }
+
+    pub fn get(&self, hash: u32) -> Option<&Identifier> {
+        self.identifiers.get(&hash)
+    }
+
+    pub fn contains(&self, hash: u32) -> bool {
+        self.identifiers.contains_key(&hash)
+    }
+
+    /// Identifiers and occurrences per category. An identifier seen in more
+    /// than one category counts in each, so the categories do not sum to
+    /// [`Inventory::len`].
+    pub fn by_category(&self) -> BTreeMap<Category, (usize, u64)> {
+        let mut totals: BTreeMap<Category, (usize, u64)> = BTreeMap::new();
+        for identifier in self.identifiers.values() {
+            for (category, count) in &identifier.categories {
+                let entry = totals.entry(*category).or_default();
+                entry.0 += 1;
+                entry.1 += count;
+            }
+        }
+        totals
+    }
+
+    /// Restores what a stored inventory was built from. The identifiers are
+    /// added with [`Inventory::insert`]; this records the corpus they came from
+    /// so a reloaded inventory reports the same figures as the run that wrote
+    /// it.
+    ///
+    /// The resource index is rebuilt rather than adopted, so a restored
+    /// inventory never reports an index that points at a resource it no longer
+    /// holds.
+    pub fn restore(&mut self, documents: u64, resources: Vec<Resource>) {
+        self.documents = documents;
+        self.resources.clear();
+        self.positions.clear();
+        for resource in resources {
+            if self.resources.len() >= MAX_RESOURCES {
+                self.truncated = true;
+                break;
+            }
+            if self.positions.contains_key(&resource) {
+                continue;
+            }
+            self.positions
+                .insert(resource.clone(), self.resources.len() as u32);
+            self.resources.push(resource);
+        }
+    }
+
+    /// Restores the figures a stored inventory recorded for the names the
+    /// container generates, and whether its own pass was cut short.
+    pub fn restore_totals(&mut self, generated: u64, range: Option<(u32, u32)>, truncated: bool) {
+        self.generated = generated;
+        self.generated_min = range.map(|(low, _)| low);
+        self.generated_max = range.map(|(_, high)| high);
+        self.truncated |= truncated;
+    }
+
+    /// Records a resource and returns its index for [`Inventory::collect`].
+    /// `None` means the corpus is full: the identifier is still counted, but it
+    /// is not attributed to a resource it never came from.
+    pub fn note_resource(&mut self, resource: Resource) -> Option<u32> {
+        if let Some(index) = self.positions.get(&resource) {
+            return Some(*index);
+        }
+        if self.resources.len() >= MAX_RESOURCES {
+            self.truncated = true;
+            return None;
+        }
+        self.resources.push(resource.clone());
+        let index = (self.resources.len() - 1) as u32;
+        self.positions.insert(resource, index);
+        Some(index)
+    }
+
+    /// Collects every identifier a pair of schema tables stores.
+    ///
+    /// `structures` and `enums` are the tables of one document, which is why a
+    /// reference only counts when its target is defined by the same document.
+    pub fn collect(
+        &mut self,
+        structures: &[Structure],
+        enums: &[Enumeration],
+        resource: Option<u32>,
+    ) {
+        self.documents += 1;
+        // The decoder resolves a target with `unique`, so a name a document
+        // defines twice is not one. References follow the same rule.
+        let structure_names = unique_names(structures.iter().map(|structure| structure.name));
+        let enum_names = unique_names(enums.iter().map(|enumeration| enumeration.name));
+        for structure in structures {
+            self.record_definition(structure.name, Category::Structure, None, resource);
+            for field in &structure.fields {
+                self.collect_field(
+                    field,
+                    structure.name,
+                    resource,
+                    &structure_names,
+                    &enum_names,
+                );
+            }
+        }
+        for enumeration in enums {
+            self.record_definition(enumeration.name, Category::Enumeration, None, resource);
+            for value in &enumeration.values {
+                self.record(
+                    value.name,
+                    Category::EnumMember,
+                    Some(enumeration.name),
+                    resource,
+                );
+            }
+        }
+    }
+
+    fn collect_field(
+        &mut self,
+        field: &Field,
+        owner: u32,
+        resource: Option<u32>,
+        structures: &HashSet<u32>,
+        enums: &HashSet<u32>,
+    ) {
+        if !field.is_descriptor() {
+            self.record(field.name, Category::Field, Some(owner), resource);
+        }
+        match field.auxiliary_kind() {
+            AuxiliaryKind::Structure if structures.contains(&field.auxiliary) => self.record(
+                field.auxiliary,
+                Category::StructureReference,
+                Some(owner),
+                resource,
+            ),
+            AuxiliaryKind::Enumeration if enums.contains(&field.auxiliary) => self.record(
+                field.auxiliary,
+                Category::EnumerationReference,
+                Some(owner),
+                resource,
+            ),
+            _ => {}
+        }
+    }
+
+    /// Records an identifier that was loaded from a stored inventory rather
+    /// than decoded. The occurrences are added, not replaced.
+    pub fn insert(&mut self, hash: u32, category: Category, occurrences: u64) {
+        self.record_count(hash, category, None, None, occurrences);
+    }
+
+    /// Restores one identifier from a stored inventory: its counts per
+    /// category, the structures that own it and the resources it appeared in.
+    /// A reloaded inventory therefore reports and filters exactly like the one
+    /// the run wrote.
+    pub fn restore_identifier(
+        &mut self,
+        hash: u32,
+        categories: &[(Category, u64)],
+        owners: &[u32],
+        resources: &[u32],
+    ) {
+        if categories.is_empty() {
+            return;
+        }
+        for (category, occurrences) in categories {
+            self.record_count(hash, *category, None, None, *occurrences);
+        }
+        let Some(entry) = self.identifiers.get_mut(&hash) else {
+            return;
+        };
+        for owner in owners.iter().take(MAX_OWNERS) {
+            if !entry.owners.contains(owner) {
+                entry.owners.push(*owner);
+            }
+        }
+        for resource in resources.iter().take(MAX_RESOURCES_PER_IDENTIFIER) {
+            if !entry.resources.contains(resource) {
+                entry.resources.push(*resource);
+            }
+        }
+    }
+
+    fn record_definition(
+        &mut self,
+        hash: u32,
+        category: Category,
+        owner: Option<u32>,
+        resource: Option<u32>,
+    ) {
+        if generated(hash) {
+            self.generated += 1;
+            self.generated_min = Some(self.generated_min.map_or(hash, |low| low.min(hash)));
+            self.generated_max = Some(self.generated_max.map_or(hash, |high| high.max(hash)));
+            return;
+        }
+        self.record(hash, category, owner, resource);
+    }
+
+    fn record(&mut self, hash: u32, category: Category, owner: Option<u32>, resource: Option<u32>) {
+        self.record_count(hash, category, owner, resource, 1);
+    }
+
+    fn record_count(
+        &mut self,
+        hash: u32,
+        category: Category,
+        owner: Option<u32>,
+        resource: Option<u32>,
+        count: u64,
+    ) {
+        if !self.identifiers.contains_key(&hash) && self.identifiers.len() >= MAX_IDENTIFIERS {
+            self.truncated = true;
+            return;
+        }
+        let entry = self.identifiers.entry(hash).or_insert_with(|| Identifier {
+            hash,
+            occurrences: 0,
+            categories: BTreeMap::new(),
+            owners: Vec::new(),
+            resources: Vec::new(),
+        });
+        entry.occurrences += count;
+        *entry.categories.entry(category).or_default() += count;
+        if let Some(owner) = owner
+            && !entry.owners.contains(&owner)
+            && entry.owners.len() < MAX_OWNERS
+        {
+            entry.owners.push(owner);
+        }
+        if let Some(resource) = resource
+            && !entry.resources.contains(&resource)
+            && entry.resources.len() < MAX_RESOURCES_PER_IDENTIFIER
+        {
+            entry.resources.push(resource);
+        }
+        self.occurrences += count;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::psin::pso::{EnumValue, Field};
+
+    fn field(name: u32, type_word: u32, auxiliary: u32) -> Field {
+        Field {
+            name,
+            offset: 0,
+            type_word,
+            auxiliary,
+        }
+    }
+
+    fn structure(name: u32, fields: Vec<Field>) -> Structure {
+        Structure {
+            name,
+            signature: 0,
+            flags: 0x200,
+            size: 4,
+            fields,
+        }
+    }
+
+    fn enumeration(name: u32, members: &[u32]) -> Enumeration {
+        Enumeration {
+            name,
+            signature: 0,
+            values: members
+                .iter()
+                .map(|member| EnumValue {
+                    value: 1,
+                    name: *member,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn collects_the_established_name_positions() {
+        let mut inventory = Inventory::new();
+        let structures = vec![structure(
+            0xAAAA_AAAA,
+            vec![
+                field(0x6098_a50e, 0x0015, 0),
+                field(0x100, 0x0005, 0xBBBB_BBBB),
+            ],
+        )];
+        let enums = vec![enumeration(0xCCCC_CCCC, &[0xDDDD_DDDD])];
+        let resource = inventory.note_resource(Resource {
+            archive: "data.rpf".to_string(),
+            row: 7,
+            format: "psin",
+        });
+        inventory.collect(&structures, &enums, resource);
+        assert_eq!(inventory.documents(), 1);
+        assert!(inventory.contains(0xAAAA_AAAA));
+        assert!(inventory.contains(0x6098_a50e));
+        assert!(inventory.contains(0xCCCC_CCCC));
+        assert!(inventory.contains(0xDDDD_DDDD));
+        // The descriptor marker is not an identifier of its own.
+        assert!(!inventory.contains(0x100));
+    }
+
+    #[test]
+    fn a_reference_counts_only_when_it_binds_in_the_same_document() {
+        let mut inventory = Inventory::new();
+        let structures = vec![
+            structure(0xAAAA_AAAA, vec![field(0x1111_1111, 0x0005, 0xBBBB_BBBB)]),
+            structure(0xBBBB_BBBB, Vec::new()),
+        ];
+        inventory.collect(&structures, &[], None);
+        // The embedded structure is defined, so the auxiliary word is a name.
+        assert_eq!(
+            inventory
+                .get(0xBBBB_BBBB)
+                .unwrap()
+                .categories
+                .get(&Category::Structure),
+            Some(&1)
+        );
+        assert_eq!(
+            inventory
+                .get(0xBBBB_BBBB)
+                .unwrap()
+                .categories
+                .get(&Category::StructureReference),
+            Some(&1)
+        );
+
+        let mut dangling = Inventory::new();
+        dangling.collect(
+            &[structure(
+                0xAAAA_AAAA,
+                vec![field(0x1111_1111, 0x0005, 0xEEEE_EEEE)],
+            )],
+            &[],
+            None,
+        );
+        assert!(!dangling.contains(0xEEEE_EEEE));
+    }
+
+    #[test]
+    fn an_array_count_and_a_descriptor_index_are_not_hashes() {
+        let mut inventory = Inventory::new();
+        inventory.collect(
+            &[structure(
+                0xAAAA_AAAA,
+                vec![
+                    field(0x1111_1111, 0x0050, 4),
+                    field(0x2222_2222, 0x0052, 0x0001_0002),
+                ],
+            )],
+            &[],
+            None,
+        );
+        assert!(!inventory.contains(4));
+        assert!(!inventory.contains(0x0001_0002));
+        assert_eq!(inventory.get(0x1111_1111).unwrap().occurrences, 1);
+    }
+
+    #[test]
+    fn generated_helper_structures_are_counted_not_collected() {
+        let mut inventory = Inventory::new();
+        inventory.collect(&[structure(0x100, Vec::new())], &[], None);
+        assert_eq!(inventory.len(), 0);
+        assert_eq!(inventory.generated(), 1);
+        assert!(generated(0x100));
+        assert!(!generated(0x1000));
+        assert!(!generated(0x0C92_8991));
+    }
+
+    #[test]
+    fn an_identifier_seen_twice_counts_twice_and_keeps_one_owner() {
+        let mut inventory = Inventory::new();
+        inventory.collect(
+            &[
+                structure(0xAAAA_AAAA, vec![field(0x6098_a50e, 0x0015, 0)]),
+                structure(0xAAAA_AAAA, vec![field(0x6098_a50e, 0x0015, 0)]),
+            ],
+            &[],
+            None,
+        );
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.occurrences, 2);
+        assert_eq!(identifier.owners, [0xAAAA_AAAA]);
+        // The two structure definitions are occurrences of the structure name.
+        assert_eq!(inventory.get(0xAAAA_AAAA).unwrap().occurrences, 2);
+        assert_eq!(inventory.occurrences(), 4);
+    }
+
+    #[test]
+    fn the_identifier_order_is_the_hash_order() {
+        let mut inventory = Inventory::new();
+        inventory.insert(0xFFFF_FFFF, Category::Field, 1);
+        inventory.insert(0x0000_0001, Category::Structure, 1);
+        let order: Vec<u32> = inventory.identifiers().map(|id| id.hash).collect();
+        assert_eq!(order, [0x0000_0001, 0xFFFF_FFFF]);
+    }
+
+    fn resource(row: u32) -> Resource {
+        Resource {
+            archive: "data.rpf".to_string(),
+            row,
+            format: "pso",
+        }
+    }
+
+    #[test]
+    fn restoring_a_corpus_rebuilds_the_index_it_replaces() {
+        let mut inventory = Inventory::new();
+        assert_eq!(inventory.note_resource(resource(1)), Some(0));
+        inventory.restore(1, vec![resource(2)]);
+        // The index must not still point at the resource the restore dropped.
+        assert_eq!(inventory.note_resource(resource(1)), Some(1));
+        assert_eq!(inventory.note_resource(resource(2)), Some(0));
+        assert_eq!(inventory.resources().len(), 2);
+    }
+
+    #[test]
+    fn a_restored_corpus_keeps_the_totals_it_was_written_with() {
+        let mut inventory = Inventory::new();
+        inventory.restore_totals(34_004, Some((0x100, 0x120)), true);
+        assert_eq!(inventory.generated(), 34_004);
+        assert_eq!(inventory.generated_range(), Some((0x100, 0x120)));
+        assert!(inventory.truncated());
+    }
+}

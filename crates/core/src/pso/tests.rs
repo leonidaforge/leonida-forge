@@ -7,6 +7,7 @@ use lforge_rage9::psin::pso::{
     Structure, Value,
 };
 use lforge_rage9::rpf::names::StringTable;
+use lforge_rage9::schema::Catalog;
 
 fn field(name: u32, offset: u32, type_word: u32, auxiliary: u32) -> Field {
     Field {
@@ -151,7 +152,7 @@ fn the_counts_match_the_document() {
 
 #[test]
 fn the_json_view_carries_every_decoded_fact() {
-    let names = Names::empty();
+    let names = Catalog::new();
     let value = document_json(&document(), &names, usize::MAX);
     assert_eq!(value["status"], "decoded");
     assert_eq!(value["counts"]["records"], 2);
@@ -169,7 +170,7 @@ fn the_json_view_carries_every_decoded_fact() {
 
 #[test]
 fn a_sampled_json_view_keeps_the_counts_but_not_the_records() {
-    let names = Names::empty();
+    let names = Catalog::new();
     let value = document_json(&document(), &names, 0);
     assert_eq!(value["counts"]["records"], 2);
     assert_eq!(value["blocks"][0]["decoded"], 2);
@@ -188,7 +189,7 @@ fn the_xml_view_is_well_formed_and_carries_the_same_facts() {
         ("archive", "example.rpf".to_string()),
         ("row", "7".to_string()),
     ];
-    let text = document_xml(&document(), usize::MAX, &source);
+    let text = document_xml(&document(), &Catalog::new(), usize::MAX, &source);
     let parsed = roxmltree::Document::parse(&text).expect("the XML parses");
     let root = parsed.root_element();
     assert_eq!(root.tag_name().name(), "meta");
@@ -248,11 +249,11 @@ fn the_xml_view_is_well_formed_and_carries_the_same_facts() {
 fn an_unsupported_block_is_named_in_both_views() {
     let mut document = document();
     document.blocks[0].content = Content::Unsupported("no structure".into());
-    let value = document_json(&document, &Names::empty(), usize::MAX);
+    let value = document_json(&document, &Catalog::new(), usize::MAX);
     assert_eq!(value["blocks"][0]["kind"], "unsupported");
     assert_eq!(value["blocks"][0]["reason"], "no structure");
     assert_eq!(value["status"], "partial");
-    let text = document_xml(&document, usize::MAX, &[]);
+    let text = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
     let parsed = roxmltree::Document::parse(&text).expect("the XML parses");
     let block = parsed
         .root_element()
@@ -271,8 +272,8 @@ fn a_resolved_name_is_an_attribute_beside_the_hash() {
         provenance: lforge_rage9::rpf::names::Provenance::UserMapping,
         declared: None,
     });
-    let names = Names::from_table(&table);
-    let hash = lforge_rage9::psin::pso::names::metadata_hash(b"fRainbow");
+    let names = Catalog::from_table(&table);
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
     let mut document = document();
     document.structures[0].fields[0].name = hash;
     let value = document_json(&document, &names, usize::MAX);
@@ -297,7 +298,7 @@ fn a_character_xml_cannot_carry_is_spelled_out() {
 fn a_number_json_cannot_carry_keeps_its_reading() {
     use lforge_rage9::psin::pso::Scalar;
 
-    let names = Names::empty();
+    let names = Catalog::new();
     let nan = scalar_json(&Scalar::F32(f32::NAN), &names);
     assert!(nan["value"].is_null());
     assert_eq!(nan["valueText"], "NaN");
@@ -306,4 +307,73 @@ fn a_number_json_cannot_carry_keeps_its_reading() {
     let finite = scalar_json(&Scalar::F32(1.5), &names);
     assert_eq!(finite["value"], 1.5);
     assert!(finite.get("valueText").is_none());
+}
+
+#[test]
+fn a_unique_candidate_is_a_candidate_and_not_a_verified_identity() {
+    let mut names = Catalog::new();
+    names.insert("fRainbow", lforge_rage9::schema::Source::Dictionary);
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
+    let candidates = named(&names, hash);
+    assert_eq!(candidates["status"], "unique");
+    assert_eq!(candidates["name"], "fRainbow");
+    assert_eq!(candidates["verified"], false);
+    assert_eq!(candidates["sources"][0], "dictionary");
+    assert_eq!(
+        named(&names, 0x1234_5678),
+        json!({ "status": "unresolved" })
+    );
+}
+
+#[test]
+fn every_candidate_of_an_ambiguous_hash_is_written() {
+    // A constructed collision: `aqaa` and `elue` are the same 32-bit hash, so
+    // the document must present both and call neither the answer.
+    let mut names = Catalog::new();
+    names.insert("aqaa", lforge_rage9::schema::Source::Dictionary);
+    names.insert("elue", lforge_rage9::schema::Source::Executable);
+    let candidates = named(&names, 0x18be_d31f);
+    assert_eq!(candidates["status"], "ambiguous");
+    assert_eq!(candidates["names"].as_array().map(Vec::len), Some(2));
+    assert_eq!(candidates["candidates"].as_array().map(Vec::len), Some(2));
+    assert!(candidates.get("name").is_none());
+}
+
+#[test]
+fn a_verified_identity_states_its_basis() {
+    let mut names = Catalog::new();
+    assert!(names.insert_adjudicated(
+        0x0c92_8991,
+        "Position",
+        "the field order matches the documented previous generation"
+    ));
+    let candidates = named(&names, 0x0c92_8991);
+    assert_eq!(candidates["status"], "verified");
+    assert_eq!(candidates["verified"], true);
+    assert_eq!(
+        candidates["basis"],
+        "the field order matches the documented previous generation"
+    );
+}
+
+#[test]
+fn the_xml_names_a_hash_beside_it_and_keeps_the_hash_as_the_name() {
+    let mut names = Catalog::new();
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
+    names.insert("fRainbow", lforge_rage9::schema::Source::Dictionary);
+    let mut document = document();
+    document.structures[0].fields[0].name = hash;
+    let text = document_xml(&document, &names, usize::MAX, &[]);
+    let parsed = roxmltree::Document::parse(&text).expect("well-formed XML");
+    let field = parsed
+        .descendants()
+        .find(|node| node.has_tag_name("field"))
+        .expect("a field element");
+    assert_eq!(
+        field.attribute("name"),
+        Some(format!("0x{hash:08X}").as_str())
+    );
+    assert_eq!(field.attribute("nameStatus"), Some("unique"));
+    assert_eq!(field.attribute("resolvedName"), Some("fRainbow"));
+    assert_eq!(field.attribute("nameSources"), Some("dictionary"));
 }

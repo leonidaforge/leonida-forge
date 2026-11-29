@@ -16,9 +16,9 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_rage9::gfx;
-use lforge_rage9::psin::pso::names::Names;
 use lforge_rage9::rbf0;
 use lforge_rage9::rds5::{self, Container, Storage};
+use lforge_rage9::schema::Catalog;
 use lforge_rage9::{adat, edup, kb2, psin};
 use serde_json::{Map, Value, json};
 
@@ -294,7 +294,7 @@ pub fn inspect_with_names<R: Read + Seek>(
     source: &mut R,
     len: u64,
     options: &Options,
-    names: Option<&Names>,
+    names: Option<&Catalog>,
     cancel: &AtomicBool,
 ) -> Result<Report, String> {
     let signature =
@@ -1057,7 +1057,7 @@ fn psin_structure<R: Read + Seek>(
     source: &mut R,
     len: u64,
     options: &Options,
-    names: Option<&Names>,
+    names: Option<&Catalog>,
     cancel: &AtomicBool,
 ) -> (Value, Option<Summary>, Option<Failure>) {
     let bytes = match read_bounded(source, len, cancel) {
@@ -1078,7 +1078,7 @@ fn psin_structure<R: Read + Seek>(
             let sample = options.sample.clamp(1, MAX_SAMPLE);
             // The instance data of the `LSCH` family decodes into typed
             // structures. The other families stop at the framing.
-            let empty = Names::empty();
+            let empty = Catalog::new();
             let names = names.unwrap_or(&empty);
             let (metadata, decoded) = match psin::pso::decode(&bytes) {
                 Ok(document) => {

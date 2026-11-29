@@ -68,38 +68,73 @@ pub struct Variant {
     pub kind: VariantKind,
 }
 
+/// What a run of printable characters has to look like to be kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// A path or file name: at least one `.`, `/` or `\`.
+    Path,
+    /// A schema identifier: one bare word, no separator, starting with a
+    /// letter or an underscore. A metadata identifier is hashed as written and
+    /// carries no path syntax, so a path-shaped filter cannot see one.
+    Identifier,
+}
+
 /// Extracts candidate path-like strings from `bytes`.
 pub fn extract_strings(bytes: &[u8], limits: Limits) -> Vec<String> {
+    extract(bytes, limits, Shape::Path)
+}
+
+/// Extracts identifier-shaped strings from `bytes`: the same scanners, a
+/// different acceptance rule. Used for metadata schema names, which are bare
+/// words such as `CTuningFile` or `fMass`.
+pub fn extract_identifiers(bytes: &[u8], limits: Limits) -> Vec<String> {
+    extract(bytes, limits, Shape::Identifier)
+}
+
+fn extract(bytes: &[u8], limits: Limits, shape: Shape) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    scan_utf8(bytes, limits, &mut seen, &mut out);
-    scan_utf16le(bytes, limits, &mut seen, &mut out);
+    scan_utf8(bytes, limits, shape, &mut seen, &mut out);
+    scan_utf16le(bytes, limits, shape, &mut seen, &mut out);
     out
 }
 
 fn push_candidate(
     candidate: &str,
     limits: Limits,
+    shape: Shape,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
     let trimmed = candidate.trim_matches([' ', '\t']);
-    push_one(trimmed, limits, seen, out);
-    if trimmed.contains(' ') {
+    push_one(trimmed, limits, shape, seen, out);
+    // A path may sit inside a longer run; an identifier is one word, so
+    // splitting it could only invent text that was not there.
+    if shape == Shape::Path && trimmed.contains(' ') {
         for token in trimmed.split_whitespace() {
-            push_one(token, limits, seen, out);
+            push_one(token, limits, shape, seen, out);
         }
     }
 }
 
-fn push_one(candidate: &str, limits: Limits, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn push_one(
+    candidate: &str,
+    limits: Limits,
+    shape: Shape,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
     if out.len() >= limits.max_strings {
         return;
     }
     if candidate.len() < limits.min_len || candidate.len() > limits.max_len {
         return;
     }
-    if checked_name(candidate).is_none() || !looks_like_name(candidate) {
+    let shaped = match shape {
+        Shape::Path => looks_like_name(candidate),
+        Shape::Identifier => looks_like_identifier(candidate),
+    };
+    if checked_name(candidate).is_none() || !shaped {
         return;
     }
     if seen.insert(candidate.to_string()) {
@@ -107,7 +142,13 @@ fn push_one(candidate: &str, limits: Limits, seen: &mut HashSet<String>, out: &m
     }
 }
 
-fn scan_utf8(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn scan_utf8(
+    bytes: &[u8],
+    limits: Limits,
+    shape: Shape,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
     let mut current = String::new();
     let mut overflowed = false;
     let mut i = 0;
@@ -128,7 +169,7 @@ fn scan_utf8(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &mut
             }
             Some((_, len)) => {
                 if !overflowed && !current.is_empty() {
-                    push_candidate(&current, limits, seen, out);
+                    push_candidate(&current, limits, shape, seen, out);
                 }
                 current.clear();
                 overflowed = false;
@@ -136,7 +177,7 @@ fn scan_utf8(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &mut
             }
             None => {
                 if !overflowed && !current.is_empty() {
-                    push_candidate(&current, limits, seen, out);
+                    push_candidate(&current, limits, shape, seen, out);
                 }
                 current.clear();
                 overflowed = false;
@@ -145,11 +186,17 @@ fn scan_utf8(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &mut
         }
     }
     if !overflowed && !current.is_empty() {
-        push_candidate(&current, limits, seen, out);
+        push_candidate(&current, limits, shape, seen, out);
     }
 }
 
-fn scan_utf16le(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+fn scan_utf16le(
+    bytes: &[u8],
+    limits: Limits,
+    shape: Shape,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<String>,
+) {
     let mut current = String::new();
     let mut overflowed = false;
     let mut i = 0;
@@ -170,7 +217,7 @@ fn scan_utf16le(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &
             i += 2;
         } else {
             if !overflowed && !current.is_empty() {
-                push_candidate(&current, limits, seen, out);
+                push_candidate(&current, limits, shape, seen, out);
             }
             current.clear();
             overflowed = false;
@@ -178,7 +225,7 @@ fn scan_utf16le(bytes: &[u8], limits: Limits, seen: &mut HashSet<String>, out: &
         }
     }
     if !overflowed && !current.is_empty() {
-        push_candidate(&current, limits, seen, out);
+        push_candidate(&current, limits, shape, seen, out);
     }
 }
 
@@ -225,6 +272,24 @@ fn is_name_char(character: char) -> bool {
                 | '#'
                 | '!'
         )
+}
+
+/// Whether `text` is shaped like a metadata schema identifier: one word of
+/// ASCII letters, digits and underscores, starting with a letter or `_`.
+///
+/// The measured keywords (`Key`, `Item`, `Position`, `Flags`, `CMloRoomDef`)
+/// and the decoded helper names all fit. A run that is only digits is refused,
+/// and so is anything with a separator, because no observed identifier has one.
+pub fn looks_like_identifier(text: &str) -> bool {
+    let mut characters = text.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    text.chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '_')
 }
 
 fn looks_like_name(text: &str) -> bool {

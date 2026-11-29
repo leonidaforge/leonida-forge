@@ -169,14 +169,16 @@ guessing a split. The CLI builds the split from the row's chunk table with
 A `0DRP` document adds to the API surface:
 
 - `format()` — `0drp`.
-- `schema()` — `leonida-forge.odrp-document/1`.
+- `schema()` — `leonida-forge.odrp-document/2`.
 - `summary()` — structures, blocks, records, texts and depth.
 - `status()`, `counts_json()`, `document_json(names, sample)`,
-  `document_xml(source)`.
+  `document_xml(names, sample, source)`.
 
-The JSON keeps a block's type word as a hash with `typeCandidates` beside it,
-states each block's segment and offset, and lists the roots with the records
-each holds. The XML carries the same values with `source` provenance.
+The JSON keeps a block's type word as a hash, states each block's segment and
+offset, and lists the roots with the records each holds. A block's type word is
+not resolved as an identifier: only a records block's structure name is, and it
+is reported as `structureCandidates`. The XML carries the same values with
+`source` provenance.
 
 Three serialization rules apply to values of either form, because the writers
 are shared:

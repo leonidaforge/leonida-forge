@@ -176,6 +176,10 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inventory the identifiers a decoded metadata document stores and build
+    /// the candidate names for them
+    #[command(subcommand)]
+    Metadata(crate::metadata_names::Command),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +202,7 @@ impl FromStr for SourceKind {
 
 pub fn run(command: Command) -> Result<(), String> {
     match command {
+        Command::Metadata(command) => crate::metadata_names::run(command),
         Command::Index {
             directory,
             executable,
@@ -1262,14 +1267,14 @@ fn source_id(source: &SourceRecord) -> String {
     }
 }
 
-fn skip_section(name: &str) -> bool {
+pub(crate) fn skip_section(name: &str) -> bool {
     matches!(
         name.trim(),
         ".reloc" | ".pdata" | ".debug" | ".tls" | ".bss" | ".gfids" | ".00cfg"
     )
 }
 
-fn sensitive_candidate(text: &str) -> bool {
+pub(crate) fn sensitive_candidate(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
     if bytes.len() >= 3

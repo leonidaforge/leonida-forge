@@ -26,7 +26,8 @@ pub mod table;
 
 pub use builtin::Builtin;
 pub use harvest::{
-    Limits, Variant, VariantKind, candidate_variants, extract_strings, hash_variant,
+    Limits, Variant, VariantKind, candidate_variants, extract_identifiers, extract_strings,
+    hash_variant,
 };
 pub use index::{HashIndex, Occurrence};
 pub use lut::{Lut, LutEntry, LutError};

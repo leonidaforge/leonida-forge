@@ -9,12 +9,12 @@
 
 use std::collections::HashSet;
 
-use lforge_rage9::psin::pso::names::Names;
 use lforge_rage9::psin::pso::{
     ArrayElements, Block, Content, Document, Field, FieldValue, PoolEntry, Record, Reference,
     Scalar, Value,
 };
 use lforge_rage9::rbf0 as rbf;
+use lforge_rage9::schema::{Catalog, Resolution};
 
 /// The most rows a view builds. A very large container reports the limit
 /// instead of exhausting memory.
@@ -144,12 +144,35 @@ fn hash64(value: u64) -> String {
     format!("0x{value:016X}")
 }
 
-/// The name the index offers beside a hash, or nothing.
-fn name_of(names: &Names, hash: u32) -> String {
-    match names.lookup(hash) {
-        [] => String::new(),
-        [only] => format!("  \u{00B7}  {only}"),
-        [first, rest @ ..] => format!("  \u{00B7}  {first} (+{})", rest.len()),
+/// The name the catalog offers beside a hash, or nothing.
+///
+/// A unique candidate is shown as it is; an ambiguous hash says so, so nobody
+/// reads the first spelling as the answer; a verified identity says so too, so
+/// an established name is never confused with a preimage that merely hashes
+/// the same.
+fn name_of(names: &Catalog, hash: u32) -> String {
+    match names.resolve(hash) {
+        Resolution::Unresolved => String::new(),
+        Resolution::Unique(candidate) => format!("  \u{00B7}  {}", candidate.text),
+        Resolution::Verified {
+            candidate,
+            alternatives,
+        } => {
+            if alternatives == 0 {
+                format!("  \u{00B7}  {} (verified)", candidate.text)
+            } else {
+                // An established identity with a competing preimage says both.
+                format!(
+                    "  \u{00B7}  {} (verified, +{alternatives} other)",
+                    candidate.text
+                )
+            }
+        }
+        // Several texts reproduce the hash. Leading with one of them would
+        // read as the answer, so the row says only that it is ambiguous.
+        Resolution::Ambiguous(candidates) => {
+            format!("  \u{00B7}  ambiguous ({} candidates)", candidates.len())
+        }
     }
 }
 
@@ -212,18 +235,22 @@ fn reference_text(reference: &Reference) -> (String, Tone) {
 }
 
 /// The detail text of one field value.
-fn value_text(value: &Value, names: &Names) -> (String, Tone) {
+fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
     match value {
         Value::Scalar(scalar) => {
             let text = scalar_text(scalar);
             match scalar {
-                Scalar::Hash32(inner) => match names.lookup(*inner) {
-                    [] => (format!("hash32 {text}"), Tone::Muted),
-                    _ => (
-                        format!("hash32 {text}{}", name_of(names, *inner)),
-                        Tone::Accent,
-                    ),
-                },
+                Scalar::Hash32(inner) => {
+                    // A stored value hash is not a schema identifier; the row
+                    // reports what text, if any, reproduces it.
+                    match names.resolve(*inner) {
+                        Resolution::Unresolved => (format!("hash32 {text}"), Tone::Muted),
+                        _ => (
+                            format!("hash32 {text}{}", name_of(names, *inner)),
+                            Tone::Accent,
+                        ),
+                    }
+                }
                 _ => (format!("{} {text}", scalar.type_name()), Tone::Normal),
             }
         }
@@ -368,7 +395,7 @@ fn bound(links: &[Reference]) -> usize {
         .count()
 }
 
-fn sample_hashes(values: &[u32], names: &Names) -> String {
+fn sample_hashes(values: &[u32], names: &Catalog) -> String {
     if values.is_empty() {
         return "none".to_string();
     }
@@ -384,7 +411,7 @@ fn sample_hashes(values: &[u32], names: &Names) -> String {
     }
 }
 
-fn field_label(field: &Field, names: &Names) -> String {
+fn field_label(field: &Field, names: &Catalog) -> String {
     let mut label = hash32(field.name);
     let name = name_of(names, field.name);
     if !name.is_empty() {
@@ -394,18 +421,18 @@ fn field_label(field: &Field, names: &Names) -> String {
 }
 
 struct Walker<'a> {
-    names: &'a Names,
+    names: &'a Catalog,
     rows: Vec<Row>,
     truncated: bool,
     max_rows: usize,
 }
 
 impl<'a> Walker<'a> {
-    fn new(names: &'a Names) -> Self {
+    fn new(names: &'a Catalog) -> Self {
         Self::with_max_rows(names, MAX_ROWS)
     }
 
-    fn with_max_rows(names: &'a Names, max_rows: usize) -> Self {
+    fn with_max_rows(names: &'a Catalog, max_rows: usize) -> Self {
         Self {
             names,
             rows: Vec::new(),
@@ -879,7 +906,7 @@ impl<'a> Walker<'a> {
 }
 
 /// Builds the rows of one decoded document.
-pub fn build(document: &Document, names: &Names) -> Tree {
+pub fn build(document: &Document, names: &Catalog) -> Tree {
     let records = document.record_count();
     let mut walker = Walker::new(names);
     walker.group(
@@ -929,11 +956,8 @@ pub fn build(document: &Document, names: &Names) -> Tree {
             });
         }
     }
-    let status = if document.header_matches() == Some(false) || !issues.is_empty() {
-        "partial"
-    } else {
-        "decoded"
-    };
+    // The document states its own status; the tree adds no second opinion.
+    let status = document.status();
     let summary = match document.header {
         Some(header) => format!(
             "{} structures  \u{00B7}  {} blocks  \u{00B7}  {} records  \u{00B7}  {} roots",
@@ -964,7 +988,7 @@ pub fn build(document: &Document, names: &Names) -> Tree {
 /// with its segment and offset, the root blocks no reference reaches, and the
 /// decoder's notes. A block expands to its records; a record expands to its
 /// fields; a text value shows the string its reference names.
-pub fn build_odrp(document: &lforge_rage9::odrp::Document, names: &Names) -> Tree {
+pub fn build_odrp(document: &lforge_rage9::odrp::Document, names: &Catalog) -> Tree {
     build_odrp_with(document, names, MAX_ROWS)
 }
 
@@ -972,7 +996,7 @@ pub fn build_odrp(document: &lforge_rage9::odrp::Document, names: &Names) -> Tre
 /// without building a document large enough to hit the real one.
 fn build_odrp_with(
     document: &lforge_rage9::odrp::Document,
-    names: &Names,
+    names: &Catalog,
     max_rows: usize,
 ) -> Tree {
     let mut walker = Walker::with_max_rows(names, max_rows);

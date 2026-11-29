@@ -40,10 +40,6 @@ use std::fmt;
 
 use super::{Error as FramingError, Family, Section, parse as parse_framing};
 
-pub use names::Names;
-
-pub mod names;
-
 /// A structure record is this many bytes.
 const STRUCTURE_LEN: usize = 32;
 /// A field record is this many bytes.
@@ -272,9 +268,45 @@ pub struct Field {
     pub auxiliary: u32,
 }
 
+/// What a field's auxiliary word holds. The value is only a name hash for the
+/// two name-bearing kinds, and only the decoder can say which kind a field has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxiliaryKind {
+    /// The name hash of the embedded structure the field stores.
+    Structure,
+    /// The name hash of the enumeration the field's value indexes.
+    Enumeration,
+    /// A pair of descriptor indices, low half for the key and high for the
+    /// value. Not a hash.
+    DescriptorIndices,
+    /// A literal element count. Not a hash.
+    Count,
+    /// No established meaning for this type. Not a hash.
+    Unused,
+}
+
 impl Field {
     pub fn code(&self) -> u16 {
         self.type_word as u16
+    }
+
+    /// What the auxiliary word holds, for the field's established type.
+    ///
+    /// Only an array or map *descriptor* field uses its auxiliary word for
+    /// descriptor indices; a stored array or map names its element descriptor
+    /// in the type word's qualifier, which is [`Field::upper`], and leaves the
+    /// auxiliary word unread.
+    pub fn auxiliary_kind(&self) -> AuxiliaryKind {
+        match self.code() {
+            TYPE_STRUCTURE => AuxiliaryKind::Structure,
+            TYPE_ENUM8 | TYPE_ENUM32 | TYPE_BITSET => AuxiliaryKind::Enumeration,
+            TYPE_INLINE_ARRAY => AuxiliaryKind::Count,
+            TYPE_ARRAY | TYPE_ARRAY_LENGTH_FIRST => AuxiliaryKind::Unused,
+            TYPE_MAP | TYPE_MAP_LENGTH_FIRST if self.is_descriptor() => {
+                AuxiliaryKind::DescriptorIndices
+            }
+            _ => AuxiliaryKind::Unused,
+        }
     }
 
     pub fn upper(&self) -> u16 {
@@ -796,6 +828,36 @@ impl Document {
                 && usize::from(header.enums) == self.enums.len()
                 && usize::from(header.blocks) == self.blocks.len(),
         )
+    }
+
+    /// `decoded` when every record was read and nothing was left unsupported or
+    /// unexplained; `partial` otherwise.
+    ///
+    /// One rule, stated here, so a view cannot claim more than the document
+    /// holds.
+    pub fn status(&self) -> &'static str {
+        let mut records = 0usize;
+        let mut decoded = 0usize;
+        let mut unsupported = 0usize;
+        for block in &self.blocks {
+            match &block.content {
+                Content::Records {
+                    total,
+                    records: held,
+                    ..
+                } => {
+                    records += *total as usize;
+                    decoded += held.len();
+                }
+                Content::Unsupported(_) => unsupported += 1,
+                _ => {}
+            }
+        }
+        let whole = decoded == records
+            && unsupported == 0
+            && self.header_matches() != Some(false)
+            && self.issues.is_empty();
+        if whole { "decoded" } else { "partial" }
     }
 
     fn block(&self, number: u32) -> Option<&Block> {

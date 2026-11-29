@@ -21,10 +21,10 @@ use lforge_core::archive::Format;
 use lforge_core::inspect as recognition;
 use lforge_core::resource::{EntryId, Locator, ResourcePath};
 use lforge_core::zip as zip_archive;
-use lforge_rage9::psin::pso::names::Names;
 use lforge_rage9::rpf::metadata::transform::Algorithm;
 use lforge_rage9::rpf::metadata::{Entry, Payload};
 use lforge_rage9::rpf::names::Types;
+use lforge_rage9::schema::Catalog;
 use serde_json::{Map, Value, json};
 
 use crate::native::{self, Alternates};
@@ -57,7 +57,7 @@ pub struct Options {
     /// archive's own `<archive>.names.txt` when it exists.
     pub names: Vec<PathBuf>,
     /// The index built from `names`, and from the built-in tables.
-    pub metadata_names: Option<Names>,
+    pub metadata_names: Option<Catalog>,
     /// Where the decoded metadata document is written.
     pub metadata_output: Option<PathBuf>,
     /// Write the metadata document as XML instead of JSON.
@@ -105,11 +105,16 @@ pub fn archive(
     options: &Options,
 ) -> Result<(), String> {
     let mut options = options.clone();
-    // Metadata names come from the archive's table or the ones given.
-    if let Ok(tables) = crate::native::load_name_tables(file, &options.names)
-        && !tables.table.entries().is_empty()
-    {
-        options.metadata_names = Some(Names::from_table(&tables.table));
+    // Metadata names come from the archive's table or the ones given. A
+    // metadata name file declares its own hash domain, so it is merged into
+    // the metadata catalog instead of the archive name table.
+    let tables = crate::native::load_name_tables(file, &options.names)?;
+    let mut catalog = Catalog::from_table(&tables.table);
+    for (_, schema) in &tables.schema {
+        catalog.merge(schema.clone());
+    }
+    if !catalog.is_empty() {
+        options.metadata_names = Some(catalog);
     }
     let row = selection.row.or_else(|| {
         (enters.is_empty() && selection.row.is_none() && selection.zip.is_none()).then_some(0)
@@ -663,7 +668,7 @@ fn write_metadata(
     };
     let document = lforge_core::metadata::decode_with_split(&bytes, split)
         .map_err(|err| format!("row {row} holds no metadata document this build decodes: {err}"))?;
-    let empty = Names::empty();
+    let empty = Catalog::new();
     let names = options.metadata_names.as_ref().unwrap_or(&empty);
     let sample = if options.blocks {
         usize::MAX
@@ -718,7 +723,7 @@ fn write_metadata(
     crate::output::ensure_not_input(output, &[origin, read])?;
     let written = crate::output::write_file(output, options.overwrite, |writer| {
         if options.metadata_xml {
-            let text = document.document_xml(sample, &source);
+            let text = document.document_xml(names, sample, &source);
             writer
                 .write_all(text.as_bytes())
                 .map_err(|err| crate::output::write_error(output, err))?;

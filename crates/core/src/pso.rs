@@ -10,11 +10,11 @@
 //! full. Every other block is still described: its type, extent, record count
 //! and decoded count. Pass [`usize::MAX`] to write every block.
 
-use lforge_rage9::psin::pso::names::Names;
 use lforge_rage9::psin::pso::{
     ArrayElements, Content, Document, EnumValueMatch, Field, PoolEntry, Record, Reference,
     ReferenceFault, Resolution, Scalar, Structure, Target, Value,
 };
+use lforge_rage9::schema::{Candidate, Catalog, Resolution as NameResolution};
 use serde_json::{Map, Value as Json, json};
 
 /// What the document holds, for a summary line.
@@ -91,12 +91,70 @@ pub(crate) fn bytes_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
-/// The candidates a hash index offers, as a document of its own.
-pub(crate) fn named(names: &Names, hash: u32) -> Json {
-    match names.lookup(hash) {
-        [] => json!({ "status": "unresolved" }),
-        [only] => json!({ "status": "resolved", "name": only }),
-        several => json!({ "status": "ambiguous", "names": several }),
+/// One candidate text as a document of its own: the spelling, the sources that
+/// offered it and whether any source independently established it.
+pub(crate) fn candidate_json(candidate: &Candidate) -> Json {
+    let sources: Vec<&str> = candidate
+        .sources
+        .iter()
+        .map(|source| source.name())
+        .collect();
+    let mut value = json!({
+        "name": candidate.text,
+        "sources": sources,
+        "verified": candidate.verified(),
+    });
+    if let Some(basis) = &candidate.basis {
+        value["basis"] = json!(basis);
+    }
+    value
+}
+
+/// The candidates a catalog offers for a hash, as a document of its own.
+///
+/// The four states stay apart: `unresolved`, `unique`, `ambiguous` and
+/// `verified`. A `unique` candidate reproduces the hash; it is not a confirmed
+/// original identifier. Only `verified` carries an adjudicated basis. This is
+/// a version 2 document: version 1 reported `resolved` and could not tell a
+/// unique preimage from an established identity.
+pub(crate) fn named(names: &Catalog, hash: u32) -> Json {
+    match names.resolve(hash) {
+        NameResolution::Unresolved => json!({ "status": "unresolved" }),
+        NameResolution::Unique(candidate) => json!({
+            "status": "unique",
+            "name": candidate.text,
+            "sources": candidate.sources.iter().map(|source| source.name()).collect::<Vec<&str>>(),
+            "verified": false,
+        }),
+        NameResolution::Verified {
+            candidate,
+            alternatives,
+        } => {
+            let mut value = json!({
+                "status": "verified",
+                "name": candidate.text,
+                "sources": candidate.sources.iter().map(|source| source.name()).collect::<Vec<&str>>(),
+                "verified": true,
+                "basis": candidate.basis,
+                "alternatives": alternatives,
+            });
+            if alternatives > 0 {
+                // An established identity never hides a competing preimage.
+                value["candidates"] = json!(
+                    names
+                        .lookup(hash)
+                        .iter()
+                        .map(candidate_json)
+                        .collect::<Vec<Json>>()
+                );
+            }
+            value
+        }
+        NameResolution::Ambiguous(candidates) => json!({
+            "status": "ambiguous",
+            "names": candidates.iter().map(|candidate| candidate.text.as_str()).collect::<Vec<&str>>(),
+            "candidates": candidates.iter().map(candidate_json).collect::<Vec<Json>>(),
+        }),
     }
 }
 
@@ -147,7 +205,7 @@ pub(crate) fn field_json(field: &Field) -> Json {
     })
 }
 
-pub(crate) fn structure_json(structure: &Structure, names: &Names) -> Json {
+pub(crate) fn structure_json(structure: &Structure, names: &Catalog) -> Json {
     json!({
         "name": hash32(structure.name),
         "nameCandidates": named(names, structure.name),
@@ -163,7 +221,7 @@ pub(crate) fn structure_json(structure: &Structure, names: &Names) -> Json {
     })
 }
 
-pub(crate) fn target_json(target: &Target, names: &Names) -> Json {
+pub(crate) fn target_json(target: &Target, names: &Catalog) -> Json {
     json!({
         "block": target.block,
         "record": target.record,
@@ -181,7 +239,7 @@ pub(crate) fn fault_text(fault: ReferenceFault) -> &'static str {
     }
 }
 
-pub(crate) fn reference_json(reference: &Reference, names: &Names) -> Json {
+pub(crate) fn reference_json(reference: &Reference, names: &Catalog) -> Json {
     if reference.is_null() {
         return json!({ "word": hash64(0), "null": true });
     }
@@ -216,7 +274,7 @@ pub(crate) fn resolution_json(resolution: Resolution, word: u64) -> Json {
     }
 }
 
-pub(crate) fn enum_json(value: &EnumValueMatch, names: &Names) -> Json {
+pub(crate) fn enum_json(value: &EnumValueMatch, names: &Catalog) -> Json {
     json!({
         "kind": "enum",
         "value": value.value,
@@ -231,7 +289,7 @@ pub(crate) fn enum_json(value: &EnumValueMatch, names: &Names) -> Json {
     })
 }
 
-pub(crate) fn scalar_json(scalar: &Scalar, names: &Names) -> Json {
+pub(crate) fn scalar_json(scalar: &Scalar, names: &Catalog) -> Json {
     let mut value = json!({
         "kind": "scalar",
         "type": scalar.type_name(),
@@ -300,7 +358,7 @@ pub(crate) fn scalar_text(scalar: &Scalar) -> String {
     }
 }
 
-pub(crate) fn array_json(elements: &Result<ArrayElements, String>, names: &Names) -> Json {
+pub(crate) fn array_json(elements: &Result<ArrayElements, String>, names: &Catalog) -> Json {
     match elements {
         Err(reason) => json!({ "error": reason }),
         Ok(ArrayElements::Structure {
@@ -351,7 +409,7 @@ pub(crate) fn array_json(elements: &Result<ArrayElements, String>, names: &Names
     }
 }
 
-pub(crate) fn value_json(value: &Value, names: &Names) -> Json {
+pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
     match value {
         Value::Scalar(scalar) => scalar_json(scalar, names),
         Value::Enum(inner) => enum_json(inner, names),
@@ -447,7 +505,7 @@ pub(crate) fn value_json(value: &Value, names: &Names) -> Json {
     }
 }
 
-pub(crate) fn record_json(record: &Record, names: &Names) -> Json {
+pub(crate) fn record_json(record: &Record, names: &Catalog) -> Json {
     json!({
         "offset": record.offset,
         "structure": hash32(record.structure),
@@ -461,7 +519,7 @@ pub(crate) fn record_json(record: &Record, names: &Names) -> Json {
     })
 }
 
-pub(crate) fn entries_json(entries: &[PoolEntry], names: &Names) -> Vec<Json> {
+pub(crate) fn entries_json(entries: &[PoolEntry], names: &Catalog) -> Vec<Json> {
     entries
         .iter()
         .map(|entry| match entry {
@@ -479,11 +537,13 @@ pub(crate) fn entries_json(entries: &[PoolEntry], names: &Names) -> Vec<Json> {
         .collect()
 }
 
-fn block_json(block: &lforge_rage9::psin::pso::Block, names: &Names, full: bool) -> Json {
+fn block_json(block: &lforge_rage9::psin::pso::Block, names: &Catalog, full: bool) -> Json {
+    // A block's type word names a structure only for a records block, and that
+    // name is already reported as `structureCandidates`. A pool kind and a
+    // bare type code are not schema identifiers, so nothing here resolves them.
     let mut document = json!({
         "index": block.index,
         "type": hash32(block.id),
-        "typeCandidates": named(names, block.id),
         "offset": block.offset,
         "length": block.len,
     });
@@ -551,7 +611,7 @@ fn block_json(block: &lforge_rage9::psin::pso::Block, names: &Names, full: bool)
 }
 
 /// The decoded container as a JSON document.
-pub fn document_json(document: &Document, names: &Names, sample: usize) -> Json {
+pub fn document_json(document: &Document, names: &Catalog, sample: usize) -> Json {
     let counts = counts(document);
     let complete = counts.records_decoded == counts.records
         && counts.unsupported_blocks == 0
@@ -634,6 +694,48 @@ pub fn document_json(document: &Document, names: &Names, sample: usize) -> Json 
             "array and map length and capacity are reported separately, as stored",
         ],
     })
+}
+
+/// The name attributes of one element. The stored hash stays the `name`
+/// attribute; a candidate is added beside it, so a reader can always tell the
+/// identity from the evidence. An ambiguous hash carries its count only: XML
+/// has no array and a joined list could not be split again.
+pub(crate) fn name_attributes(out: &mut String, names: &Catalog, hash: u32) {
+    match names.resolve(hash) {
+        NameResolution::Unresolved => {}
+        NameResolution::Unique(candidate) => {
+            attribute(out, "nameStatus", "unique");
+            attribute(out, "resolvedName", &candidate.text);
+            attribute(out, "nameSources", source_list(candidate));
+        }
+        NameResolution::Verified {
+            candidate,
+            alternatives,
+        } => {
+            attribute(out, "nameStatus", "verified");
+            attribute(out, "resolvedName", &candidate.text);
+            attribute(out, "nameSources", source_list(candidate));
+            if let Some(basis) = &candidate.basis {
+                attribute(out, "nameBasis", basis);
+            }
+            if alternatives > 0 {
+                attribute(out, "nameAlternatives", alternatives);
+            }
+        }
+        NameResolution::Ambiguous(candidates) => {
+            attribute(out, "nameStatus", "ambiguous");
+            attribute(out, "nameCount", candidates.len());
+        }
+    }
+}
+
+fn source_list(candidate: &Candidate) -> String {
+    candidate
+        .sources
+        .iter()
+        .map(|source| source.name())
+        .collect::<Vec<&str>>()
+        .join(",")
 }
 
 pub(crate) fn escape(text: &str) -> String {
@@ -719,7 +821,7 @@ pub(crate) fn array_attributes(document: &mut String, array: &lforge_rage9::psin
     }
 }
 
-pub(crate) fn value_xml(out: &mut String, value: &Value, depth: usize) {
+pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth: usize) {
     match value {
         Value::Scalar(scalar) => {
             open(out, "value", depth);
@@ -776,7 +878,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, depth: usize) {
                 open(out, "field", depth + 1);
                 field_attributes(out, &field_value.field);
                 out.push_str(">\n");
-                value_xml(out, &field_value.value, depth + 2);
+                value_xml(out, &field_value.value, names, depth + 2);
                 close(out, "field", depth + 1);
             }
             close(out, "value", depth);
@@ -851,7 +953,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, depth: usize) {
                 }
                 Ok(ArrayElements::Records { records }) => {
                     for record in records {
-                        record_xml(out, record, depth + 1);
+                        record_xml(out, record, names, depth + 1);
                     }
                 }
                 Ok(ArrayElements::Scalars { code, values }) => {
@@ -890,7 +992,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, depth: usize) {
                             open(out, "field", depth + 2);
                             field_attributes(out, &field_value.field);
                             out.push_str(">\n");
-                            value_xml(out, &field_value.value, depth + 3);
+                            value_xml(out, &field_value.value, names, depth + 3);
                             close(out, "field", depth + 2);
                         }
                         close(out, "record", depth + 1);
@@ -965,7 +1067,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, depth: usize) {
     }
 }
 
-pub(crate) fn record_xml(out: &mut String, record: &Record, depth: usize) {
+pub(crate) fn record_xml(out: &mut String, record: &Record, names: &Catalog, depth: usize) {
     open(out, "record", depth);
     attribute(out, "offset", record.offset);
     attribute(out, "structure", hash32(record.structure));
@@ -973,11 +1075,15 @@ pub(crate) fn record_xml(out: &mut String, record: &Record, depth: usize) {
     for field_value in &record.fields {
         open(out, "field", depth + 1);
         field_attributes(out, &field_value.field);
+        // The JSON view of the same instance field states the name state, so
+        // the XML view states it too rather than leaving the reader to match
+        // the hash against the declaration section.
+        name_attributes(out, names, field_value.field.name);
         if let Some(extent) = field_value.extent {
             attribute(out, "extent", extent);
         }
         out.push_str(">\n");
-        value_xml(out, &field_value.value, depth + 2);
+        value_xml(out, &field_value.value, names, depth + 2);
         close(out, "field", depth + 1);
     }
     close(out, "record", depth);
@@ -987,8 +1093,15 @@ pub(crate) fn record_xml(out: &mut String, record: &Record, depth: usize) {
 ///
 /// Every element name is a fixed word from this module; the schema's own names
 /// are attributes, because they are hashes and not always valid element names.
-/// `source` becomes a `source` element holding where the bytes came from.
-pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)]) -> String {
+/// The stored hash stays the `name` attribute; a candidate the catalog offers
+/// is added beside it. `source` becomes a `source` element holding where the
+/// bytes came from.
+pub fn document_xml(
+    document: &Document,
+    names: &Catalog,
+    sample: usize,
+    source: &[(&str, String)],
+) -> String {
     let counts = counts(document);
     let complete = counts.records_decoded == counts.records
         && counts.unsupported_blocks == 0
@@ -1033,6 +1146,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
     for structure in &document.structures {
         open(&mut out, "structure", 1);
         attribute(&mut out, "name", hash32(structure.name));
+        name_attributes(&mut out, names, structure.name);
         attribute(&mut out, "signature", hash32(structure.signature));
         attribute(&mut out, "flags", hash32(structure.flags));
         attribute(&mut out, "size", structure.size);
@@ -1040,6 +1154,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
         for field in &structure.fields {
             open(&mut out, "field", 2);
             field_attributes(&mut out, field);
+            name_attributes(&mut out, names, field.name);
             if let Some(extent) = structure.extent(field) {
                 attribute(&mut out, "extent", extent);
             }
@@ -1051,12 +1166,14 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
     for enumeration in &document.enums {
         open(&mut out, "enum", 1);
         attribute(&mut out, "name", hash32(enumeration.name));
+        name_attributes(&mut out, names, enumeration.name);
         attribute(&mut out, "signature", hash32(enumeration.signature));
         out.push_str(">\n");
         for value in &enumeration.values {
             open(&mut out, "member", 2);
             attribute(&mut out, "value", value.value);
             attribute(&mut out, "name", hash32(value.name));
+            name_attributes(&mut out, names, value.name);
             out.push_str("/>\n");
         }
         close(&mut out, "enum", 1);
@@ -1083,7 +1200,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
                 if index < sample && !records.is_empty() {
                     out.push_str(">\n");
                     for record in records {
-                        record_xml(&mut out, record, 2);
+                        record_xml(&mut out, record, names, 2);
                     }
                     close(&mut out, "block", 1);
                 } else {

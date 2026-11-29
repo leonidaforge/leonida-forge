@@ -1,9 +1,11 @@
 //! Row building from a decoded container. No window is needed.
 
+use lforge_rage9::schema::Catalog;
+
 use super::*;
 
-fn names(lines: &str) -> Names {
-    Names::from_table(&lforge_rage9::rpf::names::StringTable::parse(
+fn names(lines: &str) -> Catalog {
+    Catalog::from_table(&lforge_rage9::rpf::names::StringTable::parse(
         lines.as_bytes(),
         false,
     ))
@@ -82,7 +84,7 @@ fn document() -> Document {
 
 #[test]
 fn the_rows_are_a_pre_order_walk() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let labels: Vec<&str> = tree.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(labels[0], "schema");
     assert!(labels[1].starts_with("structure 0x11111111"));
@@ -99,7 +101,7 @@ fn the_rows_are_a_pre_order_walk() {
 
 #[test]
 fn collapsing_a_group_hides_the_rows_under_it() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let mut collapsed = HashSet::new();
     let all = tree.visible(&collapsed, "");
     assert_eq!(all.len(), tree.rows.len());
@@ -111,7 +113,7 @@ fn collapsing_a_group_hides_the_rows_under_it() {
 
 #[test]
 fn a_collapsed_record_hides_its_fields() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let mut collapsed = HashSet::new();
     collapsed.insert(6);
     let shown = tree.visible(&collapsed, "");
@@ -121,7 +123,7 @@ fn a_collapsed_record_hides_its_fields() {
 
 #[test]
 fn a_filter_keeps_the_matching_rows_and_their_ancestors() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let shown = tree.visible(&HashSet::new(), "1.5");
     // The record's value row, and the groups, block and record that hold it.
     assert_eq!(shown, vec![4, 5, 6, 7]);
@@ -129,7 +131,7 @@ fn a_filter_keeps_the_matching_rows_and_their_ancestors() {
 
 #[test]
 fn a_filter_reaches_into_a_collapsed_group() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let mut collapsed = HashSet::new();
     collapsed.insert(0);
     assert_eq!(tree.visible(&collapsed, "1.5"), vec![4, 5, 6, 7]);
@@ -137,7 +139,7 @@ fn a_filter_reaches_into_a_collapsed_group() {
 
 #[test]
 fn a_filter_matches_case_insensitively() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     assert_eq!(
         tree.visible(&HashSet::new(), "0xdeadbeef").len(),
         tree.visible(&HashSet::new(), "0xDEADBEEF").len()
@@ -146,7 +148,7 @@ fn a_filter_matches_case_insensitively() {
 
 #[test]
 fn a_resolved_name_is_shown_beside_the_hash() {
-    let hash = lforge_rage9::psin::pso::names::metadata_hash(b"fRainbow");
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
     let mut document = document();
     // Name the collection's second field with a hash the table reproduces.
     document.structures[0].fields[1].name = hash;
@@ -167,7 +169,7 @@ fn a_resolved_name_is_shown_beside_the_hash() {
 
 #[test]
 fn the_parent_of_a_row_is_the_nearest_shallower_one() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     assert_eq!(tree.parent(2), Some(1));
     assert_eq!(tree.parent(1), Some(0));
     assert_eq!(tree.parent(0), None);
@@ -178,7 +180,7 @@ fn the_parent_of_a_row_is_the_nearest_shallower_one() {
 fn an_unsupported_block_is_a_warning() {
     let mut document = document();
     document.blocks[0].content = Content::Unsupported("no structure".into());
-    let tree = build(&document, &Names::empty());
+    let tree = build(&document, &Catalog::new());
     let row = tree
         .rows
         .iter()
@@ -200,7 +202,7 @@ fn an_unresolved_field_keeps_its_bytes_in_the_detail() {
         auxiliary: 0,
         raw: vec![0x78, 0x56, 0x34, 0x12],
     };
-    let tree = build(&document, &Names::empty());
+    let tree = build(&document, &Catalog::new());
     let row = tree
         .rows
         .iter()
@@ -218,7 +220,7 @@ fn issues_are_reported_as_rows() {
     document
         .issues
         .push("the alignment padding after block 1 is not zero".to_string());
-    let tree = build(&document, &Names::empty());
+    let tree = build(&document, &Catalog::new());
     assert_eq!(tree.status, "partial");
     assert_eq!(tree.issues.len(), 1);
     assert!(
@@ -510,7 +512,7 @@ fn rbf0_attributes_values_and_text_are_visible_rows() {
 
 #[test]
 fn a_fresh_psin_viewer_shows_every_row() {
-    let tree = build(&document(), &Names::empty());
+    let tree = build(&document(), &Catalog::new());
     let labels = initial_rows(&tree);
     assert_eq!(labels.len(), tree.rows.len());
     assert_eq!(labels[0], "schema");
@@ -679,7 +681,7 @@ fn resource_document() -> lforge_rage9::odrp::Document {
 
 #[test]
 fn a_resource_document_has_visible_rows_and_its_text() {
-    let tree = build_odrp(&resource_document(), &Names::empty());
+    let tree = build_odrp(&resource_document(), &Catalog::new());
     assert!(!tree.rows.is_empty());
     let labels: Vec<&str> = tree.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(labels[0], "header");
@@ -697,7 +699,7 @@ fn a_resource_document_has_visible_rows_and_its_text() {
 
 #[test]
 fn a_resource_block_names_its_segment_and_offset() {
-    let tree = build_odrp(&resource_document(), &Names::empty());
+    let tree = build_odrp(&resource_document(), &Catalog::new());
     let block = tree
         .rows
         .iter()
@@ -708,10 +710,152 @@ fn a_resource_block_names_its_segment_and_offset() {
 
 #[test]
 fn a_resource_row_cap_is_reported_as_truncation() {
-    let tree = build_odrp_with(&resource_document(), &Names::empty(), 2);
+    let tree = build_odrp_with(&resource_document(), &Catalog::new(), 2);
     assert!(
         tree.truncated,
         "the status bar must say the rows are capped"
     );
     assert_eq!(tree.rows.len(), 2);
+}
+
+/// A document whose first field is named by `hash`.
+fn document_named(hash: u32) -> Document {
+    let mut document = document();
+    document.structures[0].fields[0].name = hash;
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].field.name = hash;
+    document
+}
+
+#[test]
+fn an_ambiguous_hash_names_no_spelling_and_gives_its_count() {
+    // A constructed collision: both spellings are the same identifier hash.
+    let hash = lforge_rage9::schema::identifier_hash(b"aqaa");
+    assert_eq!(hash, lforge_rage9::schema::identifier_hash(b"elue"));
+    let mut catalog = Catalog::new();
+    catalog.insert("aqaa", lforge_rage9::schema::Source::Dictionary);
+    catalog.insert("elue", lforge_rage9::schema::Source::Executable);
+    let tree = build(&document_named(hash), &catalog);
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.starts_with(&format!("0x{hash:08X}")))
+        .expect("the field row");
+    assert!(row.label.contains("ambiguous"), "{}", row.label);
+    assert!(row.label.contains("2 candidates"), "{}", row.label);
+    // Neither spelling may lead the row: that would read as the answer.
+    assert!(!row.label.contains("aqaa"), "{}", row.label);
+    assert!(!row.label.contains("elue"), "{}", row.label);
+}
+
+#[test]
+fn a_verified_identity_is_marked_apart_from_a_candidate() {
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
+    let mut catalog = Catalog::new();
+    assert!(catalog.insert_adjudicated(
+        hash,
+        "fRainbow",
+        "the layout matches the documented order"
+    ));
+    let tree = build(&document_named(hash), &catalog);
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.starts_with(&format!("0x{hash:08X}")))
+        .expect("the field row");
+    assert!(row.label.contains("fRainbow (verified)"), "{}", row.label);
+
+    let candidates = names("fRainbow\n");
+    let tree = build(&document_named(hash), &candidates);
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.starts_with(&format!("0x{hash:08X}")))
+        .expect("the field row");
+    assert!(!row.label.contains("verified"), "{}", row.label);
+}
+
+#[test]
+fn the_filter_finds_a_row_by_a_candidate_name() {
+    let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
+    let tree = build(&document_named(hash), &names("fRainbow\n"));
+    let shown = tree.visible(&HashSet::new(), "frainbow");
+    assert!(shown.len() >= 2, "{shown:?}");
+    assert!(
+        shown
+            .iter()
+            .any(|index| tree.rows[*index].label.contains(&format!("0x{hash:08X}")))
+    );
+}
+
+#[test]
+fn an_unresolved_field_shows_the_hash_and_no_name() {
+    let tree = build(&document_named(0x0bad_0001), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.contains("0x0BAD0001"))
+        .expect("the field row");
+    assert_eq!(row.label, "0x0BAD0001");
+}
+
+/// The rows a real payload produces, against a real name file.
+///
+/// Ignored by default: it needs a decoded metadata payload and, optionally, a
+/// schema name file. Set `LF_TEST_METADATA_FILE`, `LF_TEST_SCHEMA_NAMES` and
+/// `LF_TEST_EXPECT_NAMED` (the fewest named rows the document must show), then
+/// run `cargo test -p lforge-desktop rows_carry_the_name_state -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn rows_carry_the_name_state_of_a_real_document() {
+    let path = std::env::var("LF_TEST_METADATA_FILE")
+        .expect("set LF_TEST_METADATA_FILE to a decoded metadata payload");
+    let bytes = std::fs::read(&path).expect("the payload");
+    let document = lforge_core::metadata::decode_with_split(&bytes, None).expect("a document");
+    let mut catalog = Catalog::new();
+    if let Ok(names) = std::env::var("LF_TEST_SCHEMA_NAMES") {
+        catalog.merge(Catalog::read(std::path::Path::new(&names)).expect("a name file"));
+    }
+    let (tree, hashes) = match &document {
+        lforge_core::metadata::Document::Pso(inner) => (build(inner, &catalog), true),
+        lforge_core::metadata::Document::Odrp(inner) => (build_odrp(inner, &catalog), true),
+        lforge_core::metadata::Document::Rbf0(inner) => (build_rbf0(inner), false),
+    };
+    let named = tree
+        .rows
+        .iter()
+        .filter(|row| row.label.contains('\u{00B7}'))
+        .count();
+    println!(
+        "{} rows, status {tree_status}, {named} rows showing a name",
+        tree.rows.len(),
+        tree_status = tree.status
+    );
+    for row in tree.rows.iter().take(20) {
+        println!("{}{}  |  {}", "  ".repeat(row.depth), row.label, row.detail);
+    }
+    assert!(!tree.rows.is_empty(), "the document produced no rows");
+    assert_eq!(
+        tree.status,
+        document.status(),
+        "the tree and the document disagree on the decode status"
+    );
+    if hashes {
+        // The stored hash is the identity, so a decoded schema document shows
+        // at least one row that begins with it.
+        assert!(
+            tree.rows.iter().any(|row| row.label.starts_with("0x")),
+            "no row carries a stored hash"
+        );
+    }
+    if let Ok(expected) = std::env::var("LF_TEST_EXPECT_NAMED") {
+        let expected: usize = expected.parse().expect("a number");
+        assert!(
+            named >= expected,
+            "the viewer showed {named} named rows, fewer than the {expected} expected"
+        );
+    }
 }

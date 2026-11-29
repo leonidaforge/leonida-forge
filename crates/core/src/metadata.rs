@@ -13,9 +13,9 @@
 
 use lforge_rage9::odrp;
 use lforge_rage9::psin::pso::Limits;
-use lforge_rage9::psin::pso::names::Names;
 use lforge_rage9::rbf0;
 use lforge_rage9::rpf::resource::PageSplit;
+use lforge_rage9::schema::Catalog;
 use serde_json::{Value as Json, json};
 
 use crate::pso;
@@ -25,9 +25,14 @@ pub use lforge_rage9::psin::pso::Document as PsoDocument;
 pub use lforge_rage9::rbf0::Document as Rbf0Document;
 
 /// The schema of the JSON document each format writes.
-pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/1";
+///
+/// Version 2 states four name states — `unresolved`, `unique`, `ambiguous` and
+/// `verified` — and carries each candidate's sources. Version 1 reported
+/// `resolved`, which could not tell a unique preimage from an established
+/// identity.
+pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/2";
 pub const RBF0_SCHEMA: &str = "leonida-forge.rbf0-document/1";
-pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/1";
+pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/2";
 
 /// A decoded metadata document.
 #[derive(Debug, Clone, PartialEq)]
@@ -151,13 +156,7 @@ impl Document {
     /// `decoded`, `partial` or `failed`.
     pub fn status(&self) -> &'static str {
         match self {
-            Document::Pso(document) => {
-                let counts = pso::counts(document);
-                let whole = counts.records_decoded == counts.records
-                    && counts.unsupported_blocks == 0
-                    && counts.header_matches != Some(false);
-                if whole { "decoded" } else { "partial" }
-            }
+            Document::Pso(document) => document.status(),
             Document::Rbf0(document) => document.status(),
             Document::Odrp(document) => document.status(),
         }
@@ -190,9 +189,10 @@ impl Document {
     }
 
     /// The document as JSON. `names` resolves hashes for a `PSIN` container
-    /// and is unused by an `RBF0` document, which stores its own names.
-    /// `sample` bounds the records written for a `PSIN` container.
-    pub fn document_json(&self, names: &Names, sample: usize) -> Json {
+    /// or a `0DRP` resource and is unused by an `RBF0` document, which stores
+    /// its own names. `sample` bounds the records written for a `PSIN`
+    /// container.
+    pub fn document_json(&self, names: &Catalog, sample: usize) -> Json {
         match self {
             Document::Pso(document) => pso::document_json(document, names, sample),
             Document::Rbf0(document) => crate::rbf0::document_json(document),
@@ -201,13 +201,19 @@ impl Document {
     }
 
     /// The document as XML, with `source` naming where the bytes came from.
+    /// `names` adds a candidate beside each stored hash, never in place of it.
     /// `sample` bounds the records written for a `PSIN` container; an `RBF0`
     /// document is a tree and is always written whole.
-    pub fn document_xml(&self, sample: usize, source: &[(&str, String)]) -> String {
+    pub fn document_xml(
+        &self,
+        names: &Catalog,
+        sample: usize,
+        source: &[(&str, String)],
+    ) -> String {
         match self {
-            Document::Pso(document) => pso::document_xml(document, sample, source),
+            Document::Pso(document) => pso::document_xml(document, names, sample, source),
             Document::Rbf0(document) => crate::rbf0::document_xml(document, source),
-            Document::Odrp(document) => crate::odrp::document_xml(document, sample, source),
+            Document::Odrp(document) => crate::odrp::document_xml(document, names, sample, source),
         }
     }
 
@@ -340,9 +346,9 @@ mod tests {
     #[test]
     fn a_generated_document_is_a_document_of_its_own_format() {
         let document = decode(&rbf0_payload()).expect("an RBF0 document");
-        let json = document.document_json(&Names::empty(), 0);
+        let json = document.document_json(&Catalog::new(), 0);
         assert_eq!(json["format"], "rbf0");
-        let xml = document.document_xml(0, &[("row", "0".to_string())]);
+        let xml = document.document_xml(&Catalog::new(), 0, &[("row", "0".to_string())]);
         assert!(xml.contains(r#"generator="leonida-forge""#));
     }
 }

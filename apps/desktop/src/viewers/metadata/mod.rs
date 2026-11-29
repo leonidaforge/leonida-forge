@@ -22,8 +22,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 use lforge_core::resource::ResourcePath;
-use lforge_rage9::psin::pso::names::Names;
-use lforge_rage9::rpf::names::{Builtin, StringTable};
+use lforge_rage9::schema::Catalog;
 
 use crate::files::Access;
 use crate::ui;
@@ -600,22 +599,36 @@ fn decode(path: &Path, access: &Access) -> Result<(tree::Tree, String), String> 
         lforge_core::metadata::decode_with_split(&bytes, split).map_err(|err| err.to_string())?;
     let names = names_for(path);
     match &document {
-        lforge_core::metadata::Document::Pso(document) => Ok((
-            tree::build(document, &names),
-            format!("{} hashes named", names.len()),
-        )),
+        lforge_core::metadata::Document::Pso(document) => {
+            let mut tree = tree::build(document, &names.0);
+            note_naming(&mut tree, names.1);
+            Ok((tree, named_line(&names.0)))
+        }
         lforge_core::metadata::Document::Rbf0(document) => Ok((
             tree::build_rbf0(document),
             format!("{} names in the document", document.names.len()),
         )),
-        lforge_core::metadata::Document::Odrp(document) => Ok((
-            tree::build_odrp(document, &names),
-            format!(
-                "{} hashes named  \u{00B7}  {} text values",
-                names.len(),
-                document.text_count()
-            ),
-        )),
+        lforge_core::metadata::Document::Odrp(document) => {
+            let mut tree = tree::build_odrp(document, &names.0);
+            note_naming(&mut tree, names.1);
+            Ok((
+                tree,
+                format!(
+                    "{}  \u{00B7}  {} text values",
+                    named_line(&names.0),
+                    document.text_count()
+                ),
+            ))
+        }
+    }
+}
+
+/// A name table that could not be read is reported with the row list, because
+/// an archive with no names and an archive whose names failed to load look the
+/// same otherwise.
+fn note_naming(tree: &mut tree::Tree, naming: Option<String>) {
+    if let Some(note) = naming {
+        tree.issues.push(note);
     }
 }
 
@@ -632,24 +645,51 @@ fn identity(path: &Path, resource: Option<&ResourcePath>) -> String {
     }
 }
 
-/// The name table of the archive holding `path`, then the built-in tables.
-fn names_for(path: &Path) -> Names {
-    let mut table = StringTable::default();
-    if let Some((archive, _)) = crate::files::split_location(path) {
-        let mut name = archive.file_name().unwrap_or_default().to_os_string();
-        name.push(".names.txt");
-        let file = archive.with_file_name(name);
-        if file.is_file()
-            && let Ok(bytes) = std::fs::read(&file)
-        {
-            table.merge(StringTable::parse(&bytes, false));
+/// What the status bar says about naming: how many hashes have a candidate,
+/// and how many of those are ambiguous or independently established.
+fn named_line(names: &Catalog) -> String {
+    let counts = names.status_counts();
+    let ambiguous = counts
+        .get(&lforge_rage9::schema::Status::Ambiguous)
+        .copied()
+        .unwrap_or(0);
+    let verified = counts
+        .get(&lforge_rage9::schema::Status::Verified)
+        .copied()
+        .unwrap_or(0);
+    format!(
+        "{} hashes named  \u{00B7}  {} ambiguous  \u{00B7}  {} verified",
+        names.len(),
+        ambiguous,
+        verified
+    )
+}
+
+/// The name tables of the archive holding `path`, read by the same loader the
+/// CLI uses: a `--name-file`-style sidecar, a metadata name file beside the
+/// archive, then the built-in tables. The second value is what the loader said
+/// when it refused a file, so the viewer can report it.
+fn names_for(path: &Path) -> (Catalog, Option<String>) {
+    let mut catalog = Catalog::new();
+    let Some((archive, _)) = crate::files::split_location(path) else {
+        return (catalog, None);
+    };
+    let tables = match lforge_core::access::load_name_tables(archive, &[]) {
+        Ok(tables) => tables,
+        Err(err) => {
+            return (
+                catalog,
+                Some(format!(
+                    "the name tables beside the archive were not read: {err}"
+                )),
+            );
         }
+    };
+    catalog.merge(Catalog::from_table(&tables.table));
+    for (_, schema) in tables.schema {
+        catalog.merge(schema);
     }
-    table.merge(Builtin::beside_executable().table().clone());
-    if table.entries().is_empty() {
-        return Names::empty();
-    }
-    Names::from_table(&table)
+    (catalog, None)
 }
 
 #[cfg(test)]

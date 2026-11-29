@@ -12,8 +12,9 @@ use lforge_rage9::resource::Segment;
 use serde_json::{Value as Json, json};
 
 use crate::pso::{
-    attribute, bytes_hex, close, entries_json, fault_text, hash32, hash64, named, open,
-    record_json, record_xml, resolution_json, scalar_json, scalar_text, structure_json, type_name,
+    attribute, bytes_hex, close, entries_json, fault_text, hash32, hash64, name_attributes, named,
+    open, record_json, record_xml, resolution_json, scalar_json, scalar_text, structure_json,
+    type_name,
 };
 
 /// What the document holds.
@@ -85,11 +86,10 @@ fn segment_name(segment: Segment) -> &'static str {
     }
 }
 
-fn block_json(block: &Block, names: &lforge_rage9::psin::pso::names::Names, full: bool) -> Json {
+fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) -> Json {
     let mut document = json!({
         "index": block.index,
         "type": hash32(block.id),
-        "typeCandidates": named(names, block.id),
         "segment": segment_name(block.segment),
         "offset": block.offset,
         "length": block.len,
@@ -161,7 +161,7 @@ fn block_json(block: &Block, names: &lforge_rage9::psin::pso::names::Names, full
 /// stays the identity and the name is added beside it.
 pub fn document_json(
     document: &Document,
-    names: &lforge_rage9::psin::pso::names::Names,
+    names: &lforge_rage9::schema::Catalog,
     sample: usize,
 ) -> Json {
     let counts = counts(document);
@@ -203,8 +203,7 @@ pub fn document_json(
             Some(json!({
                 "block": block.index,
                 "type": hash32(block.id),
-                "typeCandidates": named(names, block.id),
-                "records": match &block.content {
+                        "records": match &block.content {
                     Content::Records { records, .. } => records.len(),
                     _ => 0,
                 },
@@ -263,7 +262,14 @@ pub fn document_json(
 }
 
 /// The decoded resource as XML, with `source` naming where the bytes came from.
-pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)]) -> String {
+/// The stored hash stays the `name` attribute; a candidate the catalog offers
+/// is added beside it.
+pub fn document_xml(
+    document: &Document,
+    names: &lforge_rage9::schema::Catalog,
+    sample: usize,
+    source: &[(&str, String)],
+) -> String {
     let counts = counts(document);
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -342,6 +348,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
         for structure in &document.structures {
             open(&mut out, "structure", 2);
             attribute(&mut out, "name", hash32(structure.name));
+            name_attributes(&mut out, names, structure.name);
             attribute(&mut out, "signature", hash32(structure.signature));
             attribute(&mut out, "flags", hash32(structure.flags));
             attribute(&mut out, "size", structure.size);
@@ -349,6 +356,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
             for field in &structure.fields {
                 open(&mut out, "field", 3);
                 attribute(&mut out, "name", hash32(field.name));
+                name_attributes(&mut out, names, field.name);
                 attribute(&mut out, "offset", field.offset);
                 attribute(&mut out, "type", format!("0x{:04X}", field.code()));
                 if let Some(name) = type_name(field.code(), field.upper()) {
@@ -370,12 +378,14 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
         for enumeration in &document.enums {
             open(&mut out, "enum", 2);
             attribute(&mut out, "name", hash32(enumeration.name));
+            name_attributes(&mut out, names, enumeration.name);
             attribute(&mut out, "signature", hash32(enumeration.signature));
             out.push_str(">\n");
             for value in &enumeration.values {
                 open(&mut out, "member", 3);
                 attribute(&mut out, "value", value.value);
                 attribute(&mut out, "name", hash32(value.name));
+                name_attributes(&mut out, names, value.name);
                 out.push_str("/>\n");
             }
             close(&mut out, "enum", 2);
@@ -410,7 +420,7 @@ pub fn document_xml(document: &Document, sample: usize, source: &[(&str, String)
                     if index < sample && !records.is_empty() {
                         out.push_str(">\n");
                         for record in records {
-                            record_xml(&mut out, record, 3);
+                            record_xml(&mut out, record, names, 3);
                         }
                         close(&mut out, "block", 2);
                     } else {
