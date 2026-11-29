@@ -629,8 +629,9 @@ technical fallback; nothing here needs them or a extracted file.
 | Game root | `D:\GTA VI`, read only |
 
 The binary was built from the revision above. The documentation commit that
-follows it changes no code, so rebuilding from the branch head reproduces the
-same artefact.
+follows it changes no code. The hash identifies that build: rebuilding the same
+source produces the same behaviour, and the build was not checked for byte
+reproducibility because the linker embeds its own metadata.
 
 ### The standalone viewer
 
