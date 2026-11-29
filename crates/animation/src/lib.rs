@@ -41,6 +41,12 @@
 #[cfg(test)]
 mod tests;
 
+mod playback;
+mod session;
+
+pub use playback::{MAX_SPEED, MIN_SPEED, PlaybackController, PlaybackState};
+pub use session::{AnimationSession, SessionSummary};
+
 use glam::{Quat, Vec3};
 
 use lforge_rage9::clip::{self, Channel as NativeChannel, TrackValues, ValueType};
@@ -110,6 +116,17 @@ pub enum Channel {
     BoneTranslation,
     /// A channel key whose meaning this crate does not establish.
     Other(u32),
+}
+
+impl Channel {
+    /// A short name for a channel, for diagnostics and viewers.
+    pub fn name(self) -> &'static str {
+        match self {
+            Channel::BoneRotation => "bone rotation",
+            Channel::BoneTranslation => "bone translation",
+            Channel::Other(_) => "other",
+        }
+    }
 }
 
 /// The samples of one track.
@@ -725,104 +742,130 @@ impl<'a> Sampler<'a> {
         clip_time: f32,
         policy: SamplePolicy,
     ) -> Result<Sample, SampleError> {
-        if !clip_time.is_finite() {
-            return Err(SampleError::NonFiniteTime);
-        }
-        let duration = self.duration();
-        if duration <= 0.0 {
-            return Err(SampleError::Empty);
-        }
-        let clip_time = match policy.outside {
-            TimeOutside::Reject => {
-                if clip_time < 0.0 {
-                    return Err(SampleError::BeforeStart { time: clip_time });
-                }
-                if clip_time > duration {
-                    return Err(SampleError::PastEnd {
-                        time: clip_time,
-                        duration,
-                    });
-                }
-                clip_time
-            }
-            TimeOutside::Clamp => clip_time.clamp(0.0, duration),
-            TimeOutside::Loop => clip_time.rem_euclid(duration),
-        };
-        let source_time = self.slice.source_time(clip_time);
-        let interval = self.source.interval().ok_or_else(|| {
-            SampleError::Slice(ClipError::EmptySlice {
-                detail: "no sample interval".to_string(),
-            })
-        })?;
-        let position = source_time / interval;
-        let first_sample = *self.range.start();
-        let last_sample = *self.range.end();
-        let (first, second, blend, nearest) = match policy.rule {
-            SampleRule::Stored => {
-                let index = (position.round() as isize)
-                    .clamp(first_sample as isize, last_sample as isize)
-                    as usize;
-                (index, index, 0.0, index)
-            }
-            SampleRule::Smooth => {
-                let floor = (position.floor() as isize)
-                    .clamp(first_sample as isize, last_sample as isize)
-                    as usize;
-                let blend = (position - floor as f32).clamp(0.0, 1.0);
-                let next = (floor + 1).min(last_sample);
-                (floor, next, blend, floor)
-            }
-        };
-
-        let mut pose = Pose::reference(skeleton);
-        let mut affected = Vec::new();
-        let mut unsupported = Vec::new();
-        for (index, track) in self.source.tracks.iter().enumerate() {
-            let Some(bone) = self.binding.bones[index] else {
-                if matches!(track.channel, Channel::Other(_)) {
-                    unsupported.push(track.channel_key);
-                }
-                continue;
-            };
-            let bone_ref = skeleton
-                .bones
-                .get(bone)
-                .ok_or(SampleError::Pose(PoseError::InvalidBone(bone)))?;
-            match (&track.channel, &track.samples) {
-                (Channel::BoneRotation, Samples::Rotations(values)) => {
-                    let rotation = interpolate_rotation(values, first, second, blend)
-                        .ok_or(SampleError::MissingSample { track: index })?;
-                    let bind = bone_ref.local_rotation.normalize();
-                    let delta = bind.inverse() * rotation;
-                    pose.set_rotation(bone, delta).map_err(SampleError::Pose)?;
-                    if !affected.contains(&bone) {
-                        affected.push(bone);
-                    }
-                }
-                (Channel::BoneTranslation, Samples::Translations(values)) => {
-                    let translation = interpolate_translation(values, first, second, blend)
-                        .ok_or(SampleError::MissingSample { track: index })?;
-                    let delta = translation - bone_ref.local_translation;
-                    pose.set_translation(bone, delta)
-                        .map_err(SampleError::Pose)?;
-                    if !affected.contains(&bone) {
-                        affected.push(bone);
-                    }
-                }
-                _ => unsupported.push(track.channel_key),
-            }
-        }
-        affected.sort_unstable();
-        Ok(Sample {
+        sample_bound(
+            self.source,
+            self.slice,
+            &self.range,
+            &self.binding,
+            skeleton,
             clip_time,
-            source_time,
-            source_sample: nearest,
-            pose,
-            affected_bones: affected,
-            unresolved_targets: self.binding.unresolved.clone(),
-            unsupported_channels: unsupported,
-        })
+            policy,
+        )
     }
+}
+
+/// The one sampling implementation.
+///
+/// [`Sampler`] borrows its source animation, and [`crate::AnimationSession`]
+/// owns one; both reach the same code here so the crate has exactly one
+/// sampler rather than one per owner.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_bound(
+    source: &SourceAnimation,
+    slice: ClipSlice,
+    range: &std::ops::RangeInclusive<usize>,
+    binding: &Binding,
+    skeleton: &Skeleton,
+    clip_time: f32,
+    policy: SamplePolicy,
+) -> Result<Sample, SampleError> {
+    if !clip_time.is_finite() {
+        return Err(SampleError::NonFiniteTime);
+    }
+    let duration = slice.duration();
+    if duration <= 0.0 {
+        return Err(SampleError::Empty);
+    }
+    let clip_time = match policy.outside {
+        TimeOutside::Reject => {
+            if clip_time < 0.0 {
+                return Err(SampleError::BeforeStart { time: clip_time });
+            }
+            if clip_time > duration {
+                return Err(SampleError::PastEnd {
+                    time: clip_time,
+                    duration,
+                });
+            }
+            clip_time
+        }
+        TimeOutside::Clamp => clip_time.clamp(0.0, duration),
+        TimeOutside::Loop => clip_time.rem_euclid(duration),
+    };
+    let source_time = slice.source_time(clip_time);
+    let interval = source.interval().ok_or_else(|| {
+        SampleError::Slice(ClipError::EmptySlice {
+            detail: "no sample interval".to_string(),
+        })
+    })?;
+    let position = source_time / interval;
+    let first_sample = *range.start();
+    let last_sample = *range.end();
+    let (first, second, blend, nearest) = match policy.rule {
+        SampleRule::Stored => {
+            let index = (position.round() as isize)
+                .clamp(first_sample as isize, last_sample as isize)
+                as usize;
+            (index, index, 0.0, index)
+        }
+        SampleRule::Smooth => {
+            let floor = (position.floor() as isize)
+                .clamp(first_sample as isize, last_sample as isize)
+                as usize;
+            let blend = (position - floor as f32).clamp(0.0, 1.0);
+            let next = (floor + 1).min(last_sample);
+            (floor, next, blend, floor)
+        }
+    };
+
+    let mut pose = Pose::reference(skeleton);
+    let mut affected = Vec::new();
+    let mut unsupported = Vec::new();
+    for (index, track) in source.tracks.iter().enumerate() {
+        let Some(bone) = binding.bones[index] else {
+            if matches!(track.channel, Channel::Other(_)) {
+                unsupported.push(track.channel_key);
+            }
+            continue;
+        };
+        let bone_ref = skeleton
+            .bones
+            .get(bone)
+            .ok_or(SampleError::Pose(PoseError::InvalidBone(bone)))?;
+        match (&track.channel, &track.samples) {
+            (Channel::BoneRotation, Samples::Rotations(values)) => {
+                let rotation = interpolate_rotation(values, first, second, blend)
+                    .ok_or(SampleError::MissingSample { track: index })?;
+                let bind = bone_ref.local_rotation.normalize();
+                let delta = bind.inverse() * rotation;
+                pose.set_rotation(bone, delta).map_err(SampleError::Pose)?;
+                if !affected.contains(&bone) {
+                    affected.push(bone);
+                }
+            }
+            (Channel::BoneTranslation, Samples::Translations(values)) => {
+                let translation = interpolate_translation(values, first, second, blend)
+                    .ok_or(SampleError::MissingSample { track: index })?;
+                let delta = translation - bone_ref.local_translation;
+                pose.set_translation(bone, delta)
+                    .map_err(SampleError::Pose)?;
+                if !affected.contains(&bone) {
+                    affected.push(bone);
+                }
+            }
+            _ => unsupported.push(track.channel_key),
+        }
+    }
+    affected.sort_unstable();
+    Ok(Sample {
+        clip_time,
+        source_time,
+        source_sample: nearest,
+        pose,
+        affected_bones: affected,
+        unresolved_targets: binding.unresolved.clone(),
+        unsupported_channels: unsupported,
+    })
 }
 
 fn interpolate_rotation(values: &[Quat], first: usize, second: usize, blend: f32) -> Option<Quat> {
