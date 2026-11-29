@@ -11,6 +11,7 @@
 //! the archive's findings are committed. A failed archive keeps its
 //! directory: a rescan replaces it.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -186,13 +187,22 @@ impl<'a> Walker<'a> {
             Ok(format) => format.name(),
             Err(_) => "unknown",
         };
+        // Only a root archive has an identity of its own. A nested archive is
+        // spooled to a temporary file whose modification time changes on every
+        // run, so using it as the identity made every restart delete and re-read
+        // every nested archive it touched.
+        let identity = if depth == 0 {
+            input_identity(path)
+        } else {
+            None
+        };
         let (id, complete) = self.store.ensure_archive(
             logical,
             format_name,
             depth,
             parent_entry,
             depth == 0,
-            input_identity(path),
+            identity,
         )?;
         if complete {
             return Ok(());
@@ -215,7 +225,16 @@ impl<'a> Walker<'a> {
                 return Ok(());
             }
         };
-        self.store.begin_archive(id)?;
+        // An archive left in `scanning` was interrupted mid-read. Re-reading a
+        // large nested archive costs hours, so keep what it stored and skip the
+        // entries that already succeeded. Anything else is read from the start.
+        let interrupted = self.store.archive_status(logical)?.as_deref() == Some(status::SCANNING);
+        let skip = if interrupted {
+            self.store.resume_archive(id)?
+        } else {
+            self.store.begin_archive(id)?;
+            BTreeSet::new()
+        };
         let temp_dir = self.temp_root.join(format!("archive-{id}"));
         if temp_dir.exists() {
             fs::remove_dir_all(&temp_dir)
@@ -224,11 +243,12 @@ impl<'a> Walker<'a> {
         fs::create_dir_all(&temp_dir)
             .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
         let outcome = match format {
-            Format::Rpf9 => self.scan_rpf9(id, path, logical, depth, &temp_dir),
-            Format::Zip => self.scan_zip(id, path, logical, depth, &temp_dir),
+            Format::Rpf9 => self.scan_rpf9(id, path, logical, depth, &temp_dir, &skip),
+            Format::Zip => self.scan_zip(id, path, logical, depth, &temp_dir, &skip),
         };
         match outcome {
-            Ok((entries, bytes, failures)) => {
+            Ok(_) => {
+                let (entries, bytes, failures) = self.store.archive_totals(id)?;
                 let state = if failures > 0 {
                     status::COMPLETE_WITH_FAILURES
                 } else {
@@ -274,6 +294,7 @@ impl<'a> Walker<'a> {
         logical: &str,
         depth: usize,
         temp_dir: &Path,
+        skip: &BTreeSet<i64>,
     ) -> Result<(u64, u64, u64), String> {
         let opened =
             native::open_metadata_cancellable(path, MAX_METADATA, self.executable, self.cancel)?;
@@ -284,6 +305,9 @@ impl<'a> Walker<'a> {
         for entry in &entries {
             if self.cancelled() {
                 return Err("cancelled".to_string());
+            }
+            if skip.contains(&i64::from(entry.row)) {
+                continue;
             }
             if self.progress.entries >= self.limits.max_entries {
                 return Err(format!(
@@ -443,6 +467,7 @@ impl<'a> Walker<'a> {
         logical: &str,
         depth: usize,
         temp_dir: &Path,
+        skip: &BTreeSet<i64>,
     ) -> Result<(u64, u64, u64), String> {
         let mut source =
             Source::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
@@ -462,6 +487,9 @@ impl<'a> Walker<'a> {
         for index in 0..count {
             if self.cancelled() {
                 return Err("cancelled".to_string());
+            }
+            if skip.contains(&(index as i64)) {
+                continue;
             }
             if self.progress.entries >= self.limits.max_entries {
                 return Err(format!(

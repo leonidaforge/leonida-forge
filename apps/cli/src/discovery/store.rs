@@ -11,7 +11,7 @@
 //! an interrupted archive deletes its entries and hashes; candidates are
 //! shared by the whole run and are never deleted by one archive's failure.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -138,6 +138,11 @@ CREATE TABLE IF NOT EXISTS occurrence (
 );
 
 CREATE INDEX IF NOT EXISTS occurrence_entry ON occurrence(entry);
+
+-- A reset deletes an archive's hashes by entry, and the foreign key from
+-- entry checks the same column. Without this index one reset of a large nested
+-- archive scans the whole hash table once per deleted entry.
+CREATE INDEX IF NOT EXISTS hash_entry ON hash(entry);
 
 CREATE TABLE IF NOT EXISTS candidate_key (
     seq       INTEGER PRIMARY KEY,
@@ -437,6 +442,16 @@ const BATCH_BYTES: usize = 8 * 1024 * 1024;
 const BATCH_OCCURRENCES: usize = 60_000;
 const BATCH_HASHES: usize = 8_000;
 
+/// The most the write-ahead log may keep on disk once a checkpoint resets it.
+///
+/// Left to the SQLite default the log is reused at its high-water mark and
+/// never shrinks, so one long stretch of pinned readers leaves a multi-gigabyte
+/// file behind. This caps the file at 256 MiB.
+const JOURNAL_LIMIT: i64 = 256 * 1024 * 1024;
+
+/// How often a checkpoint that found a reader retries before giving up.
+const CHECKPOINT_ATTEMPTS: usize = 3;
+
 impl Store {
     /// Opens or creates the state file and selects a run.
     ///
@@ -475,6 +490,8 @@ impl Store {
             .map_err(|err| format!("cannot set the page cache: {err}"))?;
         conn.pragma_update(None, "wal_autocheckpoint", 4_000)
             .map_err(|err| format!("cannot set the checkpoint interval: {err}"))?;
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_LIMIT)
+            .map_err(|err| format!("cannot set the journal size limit: {err}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| format!("cannot create the state schema: {err}"))?;
         let version: Option<String> = conn
@@ -796,13 +813,15 @@ impl Store {
                 .execute(
                     "UPDATE archive SET root = MAX(root, ?1),
                        input_size = COALESCE(?2, input_size),
-                       input_mtime = COALESCE(?3, input_mtime)
+                       input_mtime = COALESCE(?3, input_mtime),
+                       parent_entry = COALESCE(?5, parent_entry)
                      WHERE id = ?4",
                     params![
                         i64::from(root),
                         input.map(|input| input.size as i64),
                         input.map(|input| input.mtime),
-                        id
+                        id,
+                        parent_entry
                     ],
                 )
                 .map_err(|err| format!("cannot update the archive input: {err}"))?;
@@ -901,6 +920,15 @@ impl Store {
             params![id],
         )
         .map_err(|err| format!("cannot clear hashes: {err}"))?;
+        // A nested archive records the entry that holds it, so the entry
+        // cannot go while that reference stands. The link is restored when the
+        // walk enters the nested archive again.
+        tx.execute(
+            "UPDATE archive SET parent_entry = NULL WHERE parent_entry IN
+               (SELECT id FROM entry WHERE archive = ?1)",
+            params![id],
+        )
+        .map_err(|err| format!("cannot release the nested archives: {err}"))?;
         tx.execute("DELETE FROM entry WHERE archive = ?1", params![id])
             .map_err(|err| format!("cannot clear entries: {err}"))?;
         tx.execute(
@@ -912,6 +940,63 @@ impl Store {
         tx.commit()
             .map_err(|err| format!("cannot commit the archive reset: {err}"))?;
         Ok(())
+    }
+
+    /// Keeps a partly scanned archive and returns the ordinals it already read.
+    ///
+    /// Only an archive left in `scanning` takes this path: that state is what a
+    /// process leaves behind when it stops mid-archive, and re-reading a large
+    /// nested archive costs hours. An archive in any other state is reset.
+    pub fn resume_archive(&mut self, id: i64) -> Result<BTreeSet<i64>, String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("cannot start a transaction: {err}"))?;
+        tx.execute(
+            "UPDATE archive SET status = ?1, reason = NULL, updated_at = ?2 WHERE id = ?3",
+            params![status::SCANNING, now(), id],
+        )
+        .map_err(|err| format!("cannot reopen the archive: {err}"))?;
+        let done = {
+            let mut query = tx
+                .prepare(
+                    "SELECT ordinal FROM entry WHERE archive = ?1 AND status = ?2",
+                )
+                .map_err(|err| format!("cannot prepare the entry lookup: {err}"))?;
+            let rows = query
+                .query_map(params![id, status::SCANNED], |row| row.get::<_, i64>(0))
+                .map_err(|err| format!("cannot read the finished entries: {err}"))?;
+            let mut done = BTreeSet::new();
+            for row in rows {
+                done.insert(row.map_err(|err| format!("cannot read an entry: {err}"))?);
+            }
+            done
+        };
+        tx.commit()
+            .map_err(|err| format!("cannot commit the archive resumption: {err}"))?;
+        Ok(done)
+    }
+
+    /// The entries, decoded bytes and failures the state holds for an archive.
+    ///
+    /// These are read back rather than counted in the scan loop, so a resumed
+    /// archive reports what it actually stored, not what this pass touched.
+    pub fn archive_totals(&self, id: i64) -> Result<(u64, u64, u64), String> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(bytes), 0),
+                        COALESCE(SUM(CASE WHEN status = ?2 THEN 1 ELSE 0 END), 0)
+                 FROM entry WHERE archive = ?1",
+                params![id, status::FAILED],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u64,
+                        row.get::<_, i64>(1)? as u64,
+                        row.get::<_, i64>(2)? as u64,
+                    ))
+                },
+            )
+            .map_err(|err| format!("cannot read the archive totals: {err}"))
     }
 
     pub fn finish_archive(
@@ -1312,7 +1397,36 @@ impl Store {
             .map_err(|err| format!("cannot commit the reconciliation: {err}"))?;
         self.set_watermark("matched_candidate_seq", new_candidates)?;
         self.set_watermark("matched_hash_id", new_hashes)?;
+        self.checkpoint()?;
         Ok((matched_candidates + matched_hashes) as u64)
+    }
+
+    /// Folds the write-ahead log back into the state file and truncates it.
+    ///
+    /// This build writes alone, so a checkpoint has nothing to wait for. A
+    /// checkpoint that still reports `busy` means a reader is pinned on an old
+    /// frame, which would let the log grow without limit; that is reported
+    /// rather than ignored, because on a slow disk it turns into a stall.
+    fn checkpoint(&self) -> Result<(), String> {
+        for attempt in 1..=CHECKPOINT_ATTEMPTS {
+            let (busy, log, moved): (i64, i64, i64) = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|err| format!("cannot checkpoint the state: {err}"))?;
+            if busy == 0 {
+                return Ok(());
+            }
+            if attempt == CHECKPOINT_ATTEMPTS {
+                return Err(format!(
+                    "the state log stayed busy after {CHECKPOINT_ATTEMPTS} checkpoints \
+                     ({log} frames, {moved} moved); a reader is pinning it"
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Ok(())
     }
 
     fn watermark(&self, key: &str) -> Result<i64, String> {

@@ -308,6 +308,82 @@ fn retry_resets_failed_archives_and_entries() {
 }
 
 #[test]
+fn an_interrupted_archive_keeps_the_entries_it_finished() {
+    let mut store = store();
+    let (archive, _) = store
+        .ensure_archive("a.rpf", "test", 0, None, true, None)
+        .unwrap();
+    store.begin_archive(archive).unwrap();
+    for ordinal in 0..3 {
+        let id = store
+            .record_entry(
+                archive,
+                ordinal,
+                "row",
+                None,
+                Some(0),
+                &format!("a.rpf!/row:{ordinal}"),
+                Some(1),
+            )
+            .unwrap();
+        store
+            .finish_entry(id, status::SCANNED, None, None, 1, 0, 0, 10, None)
+            .unwrap();
+    }
+    let failed = store
+        .record_entry(archive, 3, "row", None, Some(0), "a.rpf!/row:3", Some(1))
+        .unwrap();
+    store
+        .finish_entry(
+            failed,
+            status::FAILED,
+            Some("decoding"),
+            Some("bad"),
+            0,
+            0,
+            0,
+            0,
+            None,
+        )
+        .unwrap();
+    let done = store.resume_archive(archive).unwrap();
+    assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+    assert_eq!(store.archive_totals(archive).unwrap(), (4, 30, 1));
+}
+
+#[test]
+fn retrying_an_archive_releases_the_nested_archive_that_points_into_it() {
+    let mut store = store();
+    let parent = store
+        .ensure_archive("a.rpf", "test", 0, None, true, None)
+        .unwrap()
+        .0;
+    store.begin_archive(parent).unwrap();
+    let holder = store
+        .record_entry(parent, 0, "row", None, Some(0), "a.rpf#0", Some(1))
+        .unwrap();
+    let (nested, _) = store
+        .ensure_archive("a.rpf!/row:0", "test", 1, Some(holder), false, None)
+        .unwrap();
+    store
+        .finish_archive(nested, status::COMPLETE, None, 0, 0)
+        .unwrap();
+    store.begin_archive(parent).unwrap();
+    assert_eq!(
+        store.archive_status("a.rpf!/row:0").unwrap().as_deref(),
+        Some(status::COMPLETE)
+    );
+    let holder = store
+        .record_entry(parent, 0, "row", None, Some(0), "a.rpf#0", Some(1))
+        .unwrap();
+    let (again, complete) = store
+        .ensure_archive("a.rpf!/row:0", "test", 1, Some(holder), false, None)
+        .unwrap();
+    assert_eq!(again, nested);
+    assert!(complete);
+}
+
+#[test]
 fn state_survives_reopening_the_file() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("state.sqlite");

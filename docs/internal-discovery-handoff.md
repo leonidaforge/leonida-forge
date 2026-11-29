@@ -63,10 +63,10 @@ payloads (200 MiB) built from the measured mix: one third random binary with
 ASCII runs, one third UTF-16LE animation identifiers, one third XML documents of
 asset paths.
 
-| Corpus | State | Extract | Persist | Flush | Reconcile | Total | Rate |
-| ------ | ----- | ------- | ------- | ----- | --------- | ----- | ---- |
-| 200 MiB | fresh | 4.8 s | 5.9 s | 0.05 s | 0.03 s | 12.2 s | 16.4 MiB/s |
-| 200 MiB | populated | 4.6 s | 4.3 s | 2.5 s | 0.07 s | 11.8 s | 17.0 MiB/s |
+| Corpus  | State     | Extract | Persist | Flush  | Reconcile | Total  | Rate       |
+| ------- | --------- | ------- | ------- | ------ | --------- | ------ | ---------- |
+| 200 MiB | fresh     | 4.8 s   | 5.9 s   | 0.05 s | 0.03 s    | 12.2 s | 16.4 MiB/s |
+| 200 MiB | populated | 4.6 s   | 4.3 s   | 2.5 s  | 0.07 s    | 11.8 s | 17.0 MiB/s |
 
 Before: 521 MiB in 4.8 hours, about 31 KiB/s, on the same class of payloads.
 
