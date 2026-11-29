@@ -568,12 +568,14 @@ impl<'a> Walker<'a> {
             Content::Elements {
                 code,
                 width,
+                evidence,
                 total,
                 entries,
             } => (
                 format!("block {}  \u{00B7}  type 0x{code:04X}", block.index),
                 format!(
-                    "{total} \u{00D7} {width} B elements  \u{00B7}  {} decoded",
+                    "{total} \u{00D7} {width} B elements ({})  \u{00B7}  {} decoded",
+                    evidence.name(),
                     entries.len()
                 ),
                 !entries.is_empty(),
@@ -586,24 +588,28 @@ impl<'a> Walker<'a> {
             Content::Words {
                 code,
                 width,
+                evidence,
                 total,
                 bytes,
             } => (
                 format!("block {}  \u{00B7}  type 0x{code:04X}", block.index),
                 format!(
-                    "{total} \u{00D7} {width} B elements  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    "{total} \u{00D7} {width} B elements ({})  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    evidence.name(),
                     bytes.len() / (*width).max(1) as usize
                 ),
                 !bytes.is_empty(),
             ),
             Content::ArrayHeaders {
                 code,
+                evidence,
                 total,
                 headers,
             } => (
                 format!("block {}  \u{00B7}  array headers", block.index),
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    "type 0x{code:04X} ({})  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    evidence.name(),
                     headers.len()
                 ),
                 !headers.is_empty(),
@@ -657,12 +663,14 @@ impl<'a> Walker<'a> {
             Content::Elements {
                 code,
                 width,
+                evidence,
                 total,
                 entries,
             } => (
                 "elements",
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B  \u{00B7}  {} decoded",
+                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B ({})  \u{00B7}  {} decoded",
+                    evidence.name(),
                     entries.len()
                 ),
             ),
@@ -670,23 +678,27 @@ impl<'a> Walker<'a> {
             Content::Words {
                 code,
                 width,
+                evidence,
                 total,
                 bytes,
             } => (
                 "elements",
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B ({})  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    evidence.name(),
                     bytes.len() / (*width).max(1) as usize
                 ),
             ),
             Content::ArrayHeaders {
                 code,
+                evidence,
                 total,
                 headers,
             } => (
                 "array headers",
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    "type 0x{code:04X} ({})  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    evidence.name(),
                     headers.len()
                 ),
             ),

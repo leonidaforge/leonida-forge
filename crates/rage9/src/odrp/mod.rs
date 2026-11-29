@@ -717,18 +717,38 @@ impl Reader<'_> {
     ///
     /// The reading is the container's: [`crate::psin::pso::element_pool`] reads
     /// the same element widths in both forms, and an array-header pool is only
-    /// read as headers when every reference it states binds.
+    /// read as headers when every reference states a span that fits inside the
+    /// block it names.
     fn read_element_pool(&mut self, id: u32, bytes: &[u8]) -> Option<Content> {
-        let lengths: Vec<u32> = self.blocks.iter().map(|block| block.len).collect();
-        let block_len = |number: u32| {
-            number
-                .checked_sub(1)
-                .and_then(|index| lengths.get(index as usize).copied())
+        let blocks: Vec<(u32, u32)> = self
+            .blocks
+            .iter()
+            .map(|block| (block.id, block.len))
+            .collect();
+        let block = |number: u32| {
+            number.checked_sub(1).and_then(|index| {
+                blocks
+                    .get(index as usize)
+                    .map(|(id, len)| crate::psin::pso::BlockSpan { id: *id, len: *len })
+            })
         };
-        let (content, total) =
-            crate::psin::pso::element_pool(id, bytes, self.limits.elements, &block_len)?;
+        let left = self
+            .limits
+            .nodes
+            .saturating_sub(self.nodes)
+            .min(self.limits.elements);
+        let (content, total, note) = crate::psin::pso::element_pool(id, bytes, left, &block)?;
         let decoded = crate::psin::pso::element_count(&content);
-        if let Some(reason) = self.spend(decoded).err() {
+        if let Some(note) = note {
+            self.truncated = true;
+            self.issues
+                .push(format!("block {id:#010x} was kept as stored: {note}"));
+        }
+        if let Err(reason) = self.spend(decoded) {
+            // The budget refused the read, so the block is not decoded. It is
+            // counted as unsupported: a block that keeps its bytes is not a
+            // block this decoder read.
+            self.unsupported += 1;
             return Some(Content::Unsupported(reason.to_string()));
         }
         if decoded < total as usize {
@@ -1590,16 +1610,18 @@ impl Reader<'_> {
     }
 
     fn spend(&mut self, amount: usize) -> Result<(), Error> {
-        self.nodes = self
+        let next = self
             .nodes
             .checked_add(amount)
             .ok_or_else(|| Error::Limit("the value count overflows".into()))?;
-        if self.nodes > self.limits.nodes {
+        if next > self.limits.nodes {
+            // The budget is not charged for a read it refuses.
             return Err(Error::Limit(format!(
                 "the resource needs more than {} values",
                 self.limits.nodes
             )));
         }
+        self.nodes = next;
         Ok(())
     }
 

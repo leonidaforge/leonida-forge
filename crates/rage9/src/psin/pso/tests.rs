@@ -667,6 +667,7 @@ fn a_boolean_pool_is_read_as_booleans() {
     let Content::Elements {
         code,
         width,
+        evidence,
         total,
         entries,
     } = content(&payload)
@@ -675,6 +676,7 @@ fn a_boolean_pool_is_read_as_booleans() {
     };
     assert_eq!(code, 0x01);
     assert_eq!(width, 1);
+    assert_eq!(evidence, WidthEvidence::Verified);
     assert_eq!(total, 4);
     assert_eq!(
         entries,
@@ -713,6 +715,7 @@ fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
     let Content::Words {
         code,
         width,
+        evidence,
         total,
         bytes: kept,
     } = content(&payload)
@@ -721,6 +724,7 @@ fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
     };
     assert_eq!(code, 0x31);
     assert_eq!(width, 16);
+    assert_eq!(evidence, WidthEvidence::Divisor);
     assert_eq!(total, 2);
     assert_eq!(kept, bytes);
 }
@@ -746,6 +750,7 @@ fn an_array_header_pool_is_read_as_headers() {
         .build();
     let Content::ArrayHeaders {
         code,
+        evidence,
         total,
         headers,
     } = second(&payload)
@@ -753,6 +758,7 @@ fn an_array_header_pool_is_read_as_headers() {
         panic!("not read as array headers");
     };
     assert_eq!(code, 0x5c);
+    assert_eq!(evidence, WidthEvidence::Verified);
     assert_eq!(total, 2);
     assert_eq!(headers.len(), 2);
     assert_eq!(headers[0].count, 3);
@@ -839,4 +845,109 @@ fn a_pool_stops_at_the_element_limit_and_says_so() {
 fn an_unknown_block_type_is_still_unsupported() {
     let payload = Builder::new().block(0x30, vec![0u8; 64]).build();
     assert!(matches!(content(&payload), Content::Unsupported(_)));
+}
+
+#[test]
+fn a_header_whose_span_runs_past_its_block_is_kept_as_stored() {
+    // Eight 1-byte elements at offset 8 need 16 bytes of an 8-byte block: the
+    // offset binds but the span does not, so the block keeps its bytes.
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(8, 8, 1, 8))
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+    let document = decode(&payload).expect("the container decodes");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("need 16 bytes of block 1")),
+        "{:?}",
+        document.issues
+    );
+}
+
+#[test]
+fn a_header_into_a_block_of_no_established_width_is_kept_as_stored() {
+    let payload = Builder::new()
+        .block(0x30, vec![0u8; 64])
+        .block(0x5c, headers(1, 1, 1, 0))
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+    let document = decode(&payload).expect("the container decodes");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("element width is not established")),
+        "{:?}",
+        document.issues
+    );
+}
+
+#[test]
+fn a_header_with_a_high_offset_does_not_bind_through_truncation() {
+    // The offset field is 44 bits; narrowing it to 32 would read this as zero.
+    let mut header = Vec::new();
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&1u32.to_le_bytes());
+    header.extend_from_slice(&((1u64 << 52) | 1).to_le_bytes());
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, header)
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+}
+
+#[test]
+fn an_empty_array_header_pool_holds_no_headers() {
+    let payload = Builder::new().block(0x5c, Vec::new()).build();
+    let Content::ArrayHeaders { total, headers, .. } = content(&payload) else {
+        panic!("not read as array headers");
+    };
+    assert_eq!(total, 0);
+    assert!(headers.is_empty());
+}
+
+#[test]
+fn a_pool_that_does_not_divide_reports_the_length_not_the_type() {
+    let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
+    let Content::Unsupported(reason) = content(&payload) else {
+        panic!("not unsupported");
+    };
+    assert!(reason.contains("not whole 16-byte elements"), "{reason}");
+    assert!(!reason.contains("no known pool"), "{reason}");
+}
+
+#[test]
+fn a_budget_that_refuses_a_read_is_not_charged_for_it() {
+    // Four values are left when the first pool starts, so the first pool keeps
+    // four of its eight elements and the second still decodes.
+    let payload = Builder::new()
+        .block(0x11, vec![7u8; 8])
+        .block(0x11, vec![9u8; 2])
+        .build();
+    let limits = Limits {
+        nodes: 6,
+        elements: 8,
+        ..Limits::default()
+    };
+    let document = decode_with(&payload, limits).expect("the container decodes");
+    let Content::Elements { total, entries, .. } = &document.blocks[0].content else {
+        panic!("the first block is not an element pool");
+    };
+    assert_eq!(*total, 8);
+    assert_eq!(entries.len(), 6);
+    let Content::Elements { entries, .. } = &document.blocks[1].content else {
+        panic!("the second block was refused by a charged budget");
+    };
+    assert_eq!(entries.len(), 0);
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("the first 6 were decoded")),
+        "{:?}",
+        document.issues
+    );
 }

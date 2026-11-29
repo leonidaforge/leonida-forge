@@ -31,6 +31,10 @@ pub struct Counts {
     pub unsupported_blocks: usize,
     pub records: usize,
     pub records_decoded: usize,
+    /// Element blocks, and the elements read from them. An element is not a
+    /// record, so the two totals are stated apart.
+    pub elements: usize,
+    pub elements_decoded: usize,
     pub roots: usize,
     pub texts: usize,
     pub depth: usize,
@@ -70,8 +74,8 @@ pub fn counts(document: &Document) -> Counts {
             Content::Pool { .. } => counts.pool_blocks += 1,
             Content::Elements { total, entries, .. } => {
                 counts.element_blocks += 1;
-                counts.records += *total as usize;
-                counts.records_decoded += entries.len();
+                counts.elements += *total as usize;
+                counts.elements_decoded += entries.len();
             }
             Content::Words {
                 width,
@@ -80,13 +84,13 @@ pub fn counts(document: &Document) -> Counts {
                 ..
             } => {
                 counts.element_blocks += 1;
-                counts.records += *total as usize;
-                counts.records_decoded += crate::pso::element_total(bytes, *width);
+                counts.elements += *total as usize;
+                counts.elements_decoded += crate::pso::element_total(bytes, *width);
             }
             Content::ArrayHeaders { total, headers, .. } => {
                 counts.element_blocks += 1;
-                counts.records += *total as usize;
-                counts.records_decoded += headers.len();
+                counts.elements += *total as usize;
+                counts.elements_decoded += headers.len();
             }
             Content::Unsupported(_) => counts.unsupported_blocks += 1,
         }
@@ -147,12 +151,14 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
         Content::Elements {
             code,
             width,
+            evidence,
             total,
             entries,
         } => {
             document["kind"] = json!("elements");
             document["elementType"] = json!(format!("0x{code:04X}"));
             document["width"] = json!(width);
+            document["widthEvidence"] = json!(evidence.name());
             document["total"] = json!(total);
             document["decoded"] = json!(entries.len());
             if full {
@@ -167,14 +173,35 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
         Content::Words {
             code,
             width,
+            evidence,
             total,
             bytes,
-        } => crate::pso::words_json(&mut document, *code, *width, *total, bytes, full),
+        } => crate::pso::words_json(
+            &mut document,
+            &crate::pso::KeptWords {
+                code: *code,
+                width: *width,
+                evidence: *evidence,
+                total: *total,
+                bytes,
+            },
+            full,
+        ),
         Content::ArrayHeaders {
             code,
+            evidence,
             total,
             headers,
-        } => crate::pso::headers_json(&mut document, *code, *total, headers, full),
+        } => crate::pso::headers_json(
+            &mut document,
+            &crate::pso::KeptHeaders {
+                code: *code,
+                evidence: *evidence,
+                total: *total,
+                headers,
+            },
+            full,
+        ),
         Content::Unsupported(reason) => {
             document["kind"] = json!("unsupported");
             document["reason"] = json!(reason);
@@ -263,6 +290,8 @@ pub fn document_json(
             "unsupportedBlocks": counts.unsupported_blocks,
             "records": counts.records,
             "recordsDecoded": counts.records_decoded,
+            "elements": counts.elements,
+            "elementsDecoded": counts.elements_decoded,
             "roots": counts.roots,
             "texts": counts.texts,
             "depth": counts.depth,
@@ -339,6 +368,8 @@ pub fn document_xml(
     attribute(&mut out, "unsupportedBlocks", counts.unsupported_blocks);
     attribute(&mut out, "records", counts.records);
     attribute(&mut out, "recordsDecoded", counts.records_decoded);
+    attribute(&mut out, "elements", counts.elements);
+    attribute(&mut out, "elementsDecoded", counts.elements_decoded);
     attribute(&mut out, "roots", counts.roots);
     attribute(&mut out, "texts", counts.texts);
     attribute(&mut out, "depth", counts.depth);
@@ -497,6 +528,7 @@ pub fn document_xml(
                 Content::Elements {
                     code,
                     width,
+                    evidence,
                     total,
                     entries,
                 } => {
@@ -505,6 +537,7 @@ pub fn document_xml(
                     // element type is named apart from it.
                     attribute(&mut out, "elementType", format!("0x{code:04X}"));
                     attribute(&mut out, "width", width);
+                    attribute(&mut out, "widthEvidence", evidence.name());
                     attribute(&mut out, "total", total);
                     attribute(&mut out, "decoded", entries.len());
                     if index < sample && !entries.is_empty() {
@@ -523,15 +556,19 @@ pub fn document_xml(
                 Content::Words {
                     code,
                     width,
+                    evidence,
                     total,
                     bytes,
                 } => {
                     if crate::pso::words_xml(
                         &mut out,
-                        *code,
-                        *width,
-                        *total,
-                        bytes,
+                        &crate::pso::KeptWords {
+                            code: *code,
+                            width: *width,
+                            evidence: *evidence,
+                            total: *total,
+                            bytes,
+                        },
                         3,
                         index < sample,
                     ) {
@@ -542,11 +579,21 @@ pub fn document_xml(
                 }
                 Content::ArrayHeaders {
                     code,
+                    evidence,
                     total,
                     headers,
                 } => {
-                    if crate::pso::headers_xml(&mut out, *code, *total, headers, 3, index < sample)
-                    {
+                    if crate::pso::headers_xml(
+                        &mut out,
+                        &crate::pso::KeptHeaders {
+                            code: *code,
+                            evidence: *evidence,
+                            total: *total,
+                            headers,
+                        },
+                        3,
+                        index < sample,
+                    ) {
                         close(&mut out, "block", 2);
                     } else {
                         out.push_str("/>\n");
@@ -588,6 +635,8 @@ pub fn counts_json(document: &Document) -> Json {
         "unsupportedBlocks": counts.unsupported_blocks,
         "records": counts.records,
         "recordsDecoded": counts.records_decoded,
+        "elements": counts.elements,
+        "elementsDecoded": counts.elements_decoded,
         "roots": counts.roots,
         "texts": counts.texts,
         "depth": counts.depth,

@@ -389,6 +389,7 @@ fn pool_document() -> Document {
         content: Content::Words {
             code: 0x31,
             width: 16,
+            evidence: WidthEvidence::Divisor,
             total: 2,
             bytes: vec![0xAB; 32],
         },
@@ -400,6 +401,7 @@ fn pool_document() -> Document {
         len: 16,
         content: Content::ArrayHeaders {
             code: 0x5C,
+            evidence: WidthEvidence::Verified,
             total: 1,
             headers: vec![ArrayHeader {
                 count: 3,
@@ -418,6 +420,7 @@ fn the_pool_shapes_are_reported_with_their_bounds() {
     assert_eq!(words["kind"], "elements");
     assert_eq!(words["elementType"], "0x0031");
     assert_eq!(words["width"], 16);
+    assert_eq!(words["widthEvidence"], "divisor");
     assert_eq!(words["total"], 2);
     assert_eq!(words["decoded"], 2);
     assert_eq!(words["valueKind"], "not established");
