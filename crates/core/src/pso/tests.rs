@@ -60,6 +60,7 @@ fn document() -> Document {
                         code: 0x9f,
                         upper: 0,
                         auxiliary: 0x42,
+                        category: "no_established_width",
                         raw: vec![0x78, 0x56],
                     },
                 ),
@@ -79,6 +80,7 @@ fn document() -> Document {
                         code: 0x9f,
                         upper: 0,
                         auxiliary: 0x42,
+                        category: "no_established_width",
                         raw: Vec::new(),
                     },
                 ),
@@ -130,6 +132,7 @@ fn document() -> Document {
             enums: 1,
             blocks: 2,
         }),
+        truncated: false,
         issues: Vec::new(),
     }
 }
@@ -167,6 +170,7 @@ fn gap_document() -> Document {
         count: 3,
         capacity: 0,
         tail: 0,
+        leading: None,
     };
     let records = vec![record(
         64,
@@ -175,7 +179,10 @@ fn gap_document() -> Document {
             Value::Array(lforge_rage9::psin::pso::ArrayValue {
                 span,
                 descriptor: 0,
-                elements: Err("the element descriptor's type 0x54f is not decoded".to_string()),
+                elements: Err(lforge_rage9::psin::pso::ContainerFault::new(
+                    lforge_rage9::psin::pso::ContainerFaultKind::ElementTypeUndecoded,
+                    "the element descriptor's type 0x54f is not decoded",
+                )),
             }),
         )],
     )];
@@ -210,6 +217,7 @@ fn gap_document() -> Document {
             },
         ],
         header: None,
+        truncated: false,
         issues: Vec::new(),
     }
 }
@@ -349,7 +357,7 @@ fn the_xml_view_is_well_formed_and_carries_the_same_facts() {
 #[test]
 fn an_unsupported_block_is_named_in_both_views() {
     let mut document = document();
-    document.blocks[0].content = Content::Unsupported("no structure".into());
+    document.blocks[0].content = Content::unsupported("not_whole_records", "no structure");
     let value = document_json(&document, &Catalog::new(), usize::MAX);
     assert_eq!(value["blocks"][0]["kind"], "unsupported");
     assert_eq!(value["blocks"][0]["reason"], "no structure");

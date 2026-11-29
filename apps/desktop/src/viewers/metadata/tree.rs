@@ -288,7 +288,7 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
         Value::Array(array) => {
             let head = format!("array[{}]", array.span.count);
             match &array.elements {
-                Err(reason) => (format!("{head}  \u{00B7}  {reason}"), Tone::Warning),
+                Err(fault) => (format!("{head}  \u{00B7}  {fault}"), Tone::Warning),
                 Ok(ArrayElements::Structure {
                     structure,
                     stride,
@@ -331,12 +331,32 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
                     ),
                     Tone::Normal,
                 ),
+                Ok(ArrayElements::Kept {
+                    code,
+                    width,
+                    evidence,
+                    bytes,
+                }) => (
+                    format!(
+                        "{head} of 0x{code:04X} at {width} B ({})  \u{00B7}  {} elements kept, value not established",
+                        evidence.name(),
+                        bytes.len() / (*width).max(1) as usize
+                    ),
+                    Tone::Warning,
+                ),
+                Ok(ArrayElements::Empty { word }) => (
+                    format!(
+                        "{head} and holds nothing  \u{00B7}  element type 0x{:04X}",
+                        word & 0xffff
+                    ),
+                    Tone::Muted,
+                ),
             }
         }
         Value::Map(map) => {
             let head = format!("map[{}]", map.span.count);
             match &map.entries {
-                Err(reason) => (format!("{head}  \u{00B7}  {reason}"), Tone::Warning),
+                Err(fault) => (format!("{head}  \u{00B7}  {fault}"), Tone::Warning),
                 Ok((structure, records)) => (
                     format!(
                         "{head} of entries {}{}  \u{00B7}  {} entries",
@@ -378,9 +398,14 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
             format!("element descriptor  \u{00B7}  type 0x{code:04X} upper {upper}"),
             Tone::Muted,
         ),
-        Value::Unresolved { code, raw, .. } => (
+        Value::Unresolved {
+            code,
+            category,
+            raw,
+            ..
+        } => (
             format!(
-                "type 0x{code:04X} has no established width  \u{00B7}  {}",
+                "type 0x{code:04X} not read ({category})  \u{00B7}  {}",
                 bytes_text(raw)
             ),
             Tone::Warning,
@@ -580,7 +605,7 @@ impl<'a> Walker<'a> {
                 ),
                 !entries.is_empty(),
             ),
-            Content::Unsupported(reason) => (
+            Content::Unsupported { reason, .. } => (
                 format!("block {}  \u{00B7}  unsupported", block.index),
                 reason.clone(),
                 false,
@@ -616,7 +641,7 @@ impl<'a> Walker<'a> {
             ),
         };
         let tone = match &block.content {
-            Content::Unsupported(_) => Tone::Warning,
+            Content::Unsupported { .. } => Tone::Warning,
             _ => Tone::Normal,
         };
         self.push(Row {
@@ -674,7 +699,7 @@ impl<'a> Walker<'a> {
                     entries.len()
                 ),
             ),
-            Content::Unsupported(reason) => ("unsupported", reason.clone()),
+            Content::Unsupported { reason, .. } => ("unsupported", reason.clone()),
             Content::Words {
                 code,
                 width,
@@ -708,7 +733,7 @@ impl<'a> Walker<'a> {
             block.index, block.offset
         );
         let tone = match &block.content {
-            Content::Unsupported(_) => Tone::Warning,
+            Content::Unsupported { .. } => Tone::Warning,
             _ => Tone::Normal,
         };
         let expandable = match &block.content {
@@ -717,7 +742,7 @@ impl<'a> Walker<'a> {
             Content::Elements { entries, .. } => !entries.is_empty(),
             Content::Words { bytes, .. } => !bytes.is_empty(),
             Content::ArrayHeaders { headers, .. } => !headers.is_empty(),
-            Content::Unsupported(_) => false,
+            Content::Unsupported { .. } => false,
         };
         self.push(Row {
             depth: 1,
@@ -805,7 +830,7 @@ impl<'a> Walker<'a> {
                     );
                 }
             }
-            Content::Unsupported(_) => {}
+            Content::Unsupported { .. } => {}
             Content::Words { width, bytes, .. } => {
                 let width = (*width).max(1) as usize;
                 let count = bytes.len() / width;
@@ -990,6 +1015,32 @@ impl<'a> Walker<'a> {
                         });
                     }
                 }
+                Ok(ArrayElements::Empty { .. }) => {}
+                Ok(ArrayElements::Kept { width, bytes, .. }) => {
+                    let width = (*width).max(1) as usize;
+                    for (index, chunk) in bytes.chunks_exact(width).take(MAX_CHILDREN).enumerate() {
+                        let text = bytes_text(chunk);
+                        self.push(Row {
+                            depth: depth + 1,
+                            label: format!("[{index}]"),
+                            copy: text.clone(),
+                            detail: text,
+                            expandable: false,
+                            tone: Tone::Muted,
+                        });
+                    }
+                    if bytes.len() / width > MAX_CHILDREN {
+                        self.group(
+                            depth + 1,
+                            format!(
+                                "\u{2026} {} more elements",
+                                bytes.len() / width - MAX_CHILDREN
+                            ),
+                            String::new(),
+                            false,
+                        );
+                    }
+                }
             },
             Value::Map(map) => {
                 if let Ok((_, records)) = &map.entries {
@@ -1012,6 +1063,8 @@ impl<'a> Walker<'a> {
                 Ok(ArrayElements::Enum32 { values, .. }) => !values.is_empty(),
                 Ok(ArrayElements::Records { records }) => !records.is_empty(),
                 Ok(ArrayElements::Scalars { values, .. }) => !values.is_empty(),
+                Ok(ArrayElements::Kept { bytes, .. }) => !bytes.is_empty(),
+                Ok(ArrayElements::Empty { .. }) => false,
                 Err(_) => false,
             },
             Value::Map(map) => map

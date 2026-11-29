@@ -185,8 +185,10 @@ pub enum Summary {
         sections: usize,
         /// `verified`, `mismatched` or `unsupported`.
         checksum: &'static str,
-        /// What the `LSCH` family decoded, when it decoded.
-        decoded: Option<crate::pso::Counts>,
+        /// What the `LSCH` family decoded, when it decoded. Boxed because the
+        /// counts, with their per-category failure table, are much larger than
+        /// any other summary variant.
+        decoded: Option<Box<crate::pso::Counts>>,
     },
     Edup {
         count: u32,
@@ -1089,7 +1091,7 @@ fn psin_structure<R: Read + Seek>(
                             "status": "decoded",
                             "document": crate::pso::document_json(&document, names, shown),
                         }),
-                        Some(counts),
+                        Some(Box::new(counts)),
                     )
                 }
                 Err(psin::pso::Error::Unsupported { family, first_tag }) => (

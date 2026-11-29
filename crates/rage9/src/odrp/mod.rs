@@ -49,9 +49,10 @@ mod tests;
 use std::collections::HashMap;
 
 use crate::psin::pso::{
-    ArrayElements, ArrayValue, Bitset, Content, EnumValue, EnumValueMatch, Enumeration, Field,
-    FieldValue, Limits, Location, MapValue, PoolEntry, PoolKind, Record, RecordLink, Reference,
-    ReferenceFault, Resolution, Scalar, Span, Structure, Target, TextValue, Value,
+    ArrayElements, ArrayValue, Bitset, ContainerFault, ContainerFaultKind, Content, EnumValue,
+    EnumValueMatch, Enumeration, Field, FieldValue, Limits, Location, MapValue, PoolEntry,
+    PoolKind, Record, RecordLink, Reference, ReferenceFault, Resolution, Scalar, Span, Structure,
+    Target, TextValue, Value,
 };
 use crate::resource::{self, PageMap, Pointer, Segment};
 
@@ -320,6 +321,7 @@ fn decode_with(system: &[u8], graphics: &[u8], limits: &Limits) -> Result<Docume
         structures: Vec::new(),
         enums: Vec::new(),
         blocks: Vec::new(),
+        strides: Vec::new(),
         issues: Vec::new(),
         limits: *limits,
         nodes: 0,
@@ -425,6 +427,11 @@ struct Reader<'a> {
     structures: Vec<Structure>,
     enums: Vec<Enumeration>,
     blocks: Vec<Block>,
+    /// The element stride each block's own type establishes, by block number
+    /// minus one. Built once when the block table is read, so an array-header
+    /// check costs one lookup instead of a rebuild per pool: the strides are a
+    /// function of the block table alone, and the table is bounded.
+    strides: Vec<Option<u32>>,
     issues: Vec<String>,
     limits: Limits,
     nodes: usize,
@@ -635,6 +642,10 @@ impl Reader<'_> {
             layout.push((index as u32 + 1, id, offset, len, segment));
         }
         self.inbound = vec![false; layout.len()];
+        self.strides = layout
+            .iter()
+            .map(|(_, id, _, _, _)| self.block_stride(*id))
+            .collect();
         let mut blocks = Vec::with_capacity(layout.len());
         for (index, id, offset, len, segment) in layout {
             blocks.push(Block {
@@ -643,7 +654,7 @@ impl Reader<'_> {
                 offset,
                 len,
                 segment,
-                content: Content::Unsupported("not decoded".into()),
+                content: Content::unsupported("not_decoded", "not decoded"),
             });
         }
         self.blocks = blocks;
@@ -681,9 +692,10 @@ impl Reader<'_> {
                 Ok(content) => return Ok(content),
                 Err(refusal) => {
                     self.unsupported += 1;
-                    return Ok(Content::Unsupported(format!(
-                        "block {index} of type {id:#010x}: {refusal}"
-                    )));
+                    return Ok(Content::unsupported(
+                        refusal.category(),
+                        format!("block {index} of type {id:#010x}: {refusal}"),
+                    ));
                 }
             }
         };
@@ -704,9 +716,9 @@ impl Reader<'_> {
         }
         // A pool whose bytes do not divide into its elements is kept as it is
         // stored: reported as unsupported rather than read as an empty pool.
-        if let Some(reason) = pool_shape_problem(kind, bytes) {
+        if let Some((category, reason)) = pool_shape_problem(kind, bytes) {
             self.unsupported += 1;
-            return Ok(Content::Unsupported(reason));
+            return Ok(Content::unsupported(category, reason));
         }
         let (total, entries) = self.read_pool(bytes, kind)?;
         Ok(Content::Pool {
@@ -730,25 +742,18 @@ impl Reader<'_> {
         id: u32,
         bytes: &[u8],
     ) -> Result<Content, crate::psin::pso::PoolRefusal> {
-        let blocks: Vec<(u32, u32)> = self
-            .blocks
-            .iter()
-            .map(|block| (block.id, block.len))
-            .collect();
-        let strides: Vec<Option<u32>> = blocks
-            .iter()
-            .map(|(id, _)| self.block_stride(*id))
-            .collect();
+        // The block table and its strides were both built before any block was
+        // decoded, so one lookup answers what a span into a block needs.
+        let blocks = &self.blocks;
+        let strides = &self.strides;
         let block = |number: u32| {
             number.checked_sub(1).and_then(|slot| {
                 let slot = slot as usize;
-                blocks
-                    .get(slot)
-                    .map(|(id, len)| crate::psin::pso::BlockSpan {
-                        id: *id,
-                        len: *len,
-                        stride: strides.get(slot).copied().flatten(),
-                    })
+                blocks.get(slot).map(|block| crate::psin::pso::BlockSpan {
+                    id: block.id,
+                    len: block.len,
+                    stride: strides.get(slot).copied().flatten(),
+                })
             })
         };
         let left = self
@@ -770,9 +775,10 @@ impl Reader<'_> {
             // counted as unsupported: a block this decoder did not read is not
             // a decoded block.
             self.unsupported += 1;
-            return Ok(Content::Unsupported(format!(
-                "block {index} ({id:#010x}): {reason}"
-            )));
+            return Ok(Content::unsupported(
+                "budget_refused",
+                format!("block {index} ({id:#010x}): {reason}"),
+            ));
         }
         if decoded < total as usize {
             self.truncated = true;
@@ -819,19 +825,24 @@ impl Reader<'_> {
     ) -> Result<Content, Error> {
         if structure.size == 0 {
             self.unsupported += 1;
-            return Ok(Content::Unsupported(
-                "the structure's record size is zero".into(),
+            return Ok(Content::unsupported(
+                "zero_record_size",
+                "the structure's record size is zero",
             ));
         }
         if !len.is_multiple_of(structure.size) {
             self.unsupported += 1;
-            return Ok(Content::Unsupported(format!(
-                "the block's {len} bytes are not a whole number of {} byte records",
-                structure.size
-            )));
+            return Ok(Content::unsupported(
+                "not_whole_records",
+                format!(
+                    "the block's {len} bytes are not a whole number of {} byte records",
+                    structure.size
+                ),
+            ));
         }
         let total = len / structure.size;
-        let decoded = total.min(self.limits.records as u32);
+        let decoded = total
+            .min((self.limits.nodes.saturating_sub(self.nodes)).min(self.limits.records) as u32);
         if decoded < total {
             self.truncated = true;
             self.issues.push(format!(
@@ -1040,17 +1051,28 @@ impl Reader<'_> {
             TYPE_INLINE_ARRAY => {
                 Ok(self.read_inline(structure, field, segment, start, depth, active))
             }
-            TYPE_BITSET => match self.segments.at(segment, start, BITSET_WIDTH) {
-                Some(bytes) => Ok(Value::Bitset(Bitset {
-                    bits: u64_at(bytes, 0).expect("8 bytes"),
-                    bit_count: match field.upper() {
-                        0 => None,
-                        count => Some(count),
-                    },
-                    enumeration: field.auxiliary,
-                })),
-                None => Ok(self.unresolved(structure, field, segment, start, BITSET_WIDTH)),
-            },
+            TYPE_BITSET => {
+                // The bit set is sized by its declared bit count, and the same
+                // rule holds in both forms.
+                let width = crate::psin::pso::bitset_width(field.upper()).unwrap_or(16);
+                let read = width.min(8);
+                match self.segments.at(segment, start, read) {
+                    Some(bytes) => {
+                        let mut word = [0u8; 8];
+                        word[..read as usize].copy_from_slice(bytes);
+                        Ok(Value::Bitset(Bitset {
+                            bits: u64::from_le_bytes(word),
+                            bit_count: match field.upper() {
+                                0 => None,
+                                count => Some(count),
+                            },
+                            width,
+                            enumeration: field.auxiliary,
+                        }))
+                    }
+                    None => Ok(self.unresolved(structure, field, segment, start, width)),
+                }
+            }
             TYPE_ENUM8 | TYPE_ENUM32 => {
                 let width = crate::psin::pso::type_width(code, field.upper()).unwrap_or(4);
                 match self.segments.at(segment, start, width) {
@@ -1096,6 +1118,7 @@ impl Reader<'_> {
             code: field.code(),
             upper: field.upper(),
             auxiliary: field.auxiliary,
+            category: "no_established_width",
             raw: self
                 .segments
                 .at(segment, start, width)
@@ -1117,7 +1140,8 @@ impl Reader<'_> {
         let descriptor = structure
             .fields
             .get(usize::from(field.upper()))
-            .filter(|descriptor| descriptor.name == DESCRIPTOR_NAME);
+            .filter(|descriptor| descriptor.name == DESCRIPTOR_NAME)
+            .copied();
         let extent = structure
             .extent(field)
             .unwrap_or_else(|| structure.size - field.offset);
@@ -1155,49 +1179,71 @@ impl Reader<'_> {
                     count,
                     capacity: count,
                     tail: 0,
+                    leading: None,
                 },
                 descriptor: field.upper(),
                 elements: Ok(ArrayElements::Records { records }),
             });
         }
-        let Some(width) = element_width(descriptor.code(), descriptor.upper()) else {
+        let Some(bytes) = self.segments.at(segment, start, extent) else {
             return self.unresolved(structure, field, segment, start, extent);
         };
-        if width == 0 || count.checked_mul(width).is_none_or(|total| total > extent) {
-            return self.unresolved(structure, field, segment, start, extent);
-        }
-        let Some(bytes) = self.segments.at(segment, start, count * width) else {
-            return self.unresolved(structure, field, segment, start, extent);
-        };
-        let mut values = Vec::with_capacity(count as usize);
-        for index in 0..count as usize {
-            let at = index * width as usize;
-            match read_scalar(
-                &bytes[at..at + width as usize],
-                descriptor.code(),
-                descriptor.upper(),
-            ) {
-                Some(scalar) => values.push(scalar),
-                None => return self.unresolved(structure, field, segment, start, extent),
+        let mut unresolved = 0u32;
+        let limit = self
+            .limits
+            .nodes
+            .saturating_sub(self.nodes)
+            .min(self.limits.elements);
+        let elements = crate::psin::pso::read_inline_elements(
+            bytes,
+            descriptor.type_word,
+            count as usize,
+            limit,
+            descriptor.auxiliary,
+            &mut |word| bind_word(&self.structures, &self.blocks, &mut unresolved, word),
+        );
+        self.unresolved += unresolved;
+        match elements {
+            Ok(elements) => {
+                let read = elements.len();
+                if self.spend(read).is_err() {
+                    return self.unresolved(structure, field, segment, start, extent);
+                }
+                if read < count as usize {
+                    self.truncated = true;
+                    self.issues.push(format!(
+                        "an inline array names {count} elements; the first {read} were decoded"
+                    ));
+                }
+                Value::Array(ArrayValue {
+                    span: Span {
+                        word: 0,
+                        resolution: Resolution::Null,
+                        count,
+                        capacity: count,
+                        tail: 0,
+                        leading: None,
+                    },
+                    descriptor: field.upper(),
+                    elements: Ok(elements),
+                })
+            }
+            Err(fault) => {
+                self.issues.push(format!(
+                    "inline array field {:#010x} of structure {:#010x} was kept as stored: {fault}",
+                    field.name, structure.name
+                ));
+                self.unresolved(structure, field, segment, start, extent)
             }
         }
-        Value::Array(ArrayValue {
-            span: Span {
-                word: 0,
-                resolution: Resolution::Null,
-                count,
-                capacity: count,
-                tail: 0,
-            },
-            descriptor: field.upper(),
-            elements: Ok(ArrayElements::Scalars {
-                code: descriptor.code(),
-                values,
-            }),
-        })
     }
 
     /// The 16-byte array or map header of the type code.
+    ///
+    /// `0x52` stores the reference first and two 16-bit length words after it;
+    /// `0x5c` and `0x75` store a 32-bit count, then a 32-bit capacity, then the
+    /// reference. The container form reads the same two layouts, and a `0x5c`
+    /// pool element holds the second one.
     fn read_span(&self, segment: Segment, at: u32, code: u16) -> Option<HeaderWords> {
         let bytes = self.segments.at(segment, at, 16)?;
         Some(if code == TYPE_ARRAY {
@@ -1206,6 +1252,7 @@ impl Reader<'_> {
                 count: u32::from(u16_at(bytes, 8)?),
                 capacity: u32::from(u16_at(bytes, 10)?),
                 tail: u32_at(bytes, 12)?,
+                leading: None,
             }
         } else {
             HeaderWords {
@@ -1213,6 +1260,7 @@ impl Reader<'_> {
                 capacity: u32_at(bytes, 4)?,
                 reference: u64_at(bytes, 8)?,
                 tail: 0,
+                leading: None,
             }
         })
     }
@@ -1230,6 +1278,7 @@ impl Reader<'_> {
             count: words.count,
             capacity: words.capacity,
             tail: words.tail,
+            leading: words.leading,
         };
         let elements = self.resolve_array(structure, field, words, depth);
         Ok(ArrayValue {
@@ -1245,21 +1294,40 @@ impl Reader<'_> {
         field: &Field,
         words: HeaderWords,
         _depth: usize,
-    ) -> Result<ArrayElements, String> {
-        if words.count != words.capacity {
-            return Err(format!(
-                "the array's {} length and {} capacity words differ",
-                words.count, words.capacity
+    ) -> Result<ArrayElements, ContainerFault> {
+        // The length word says how many elements the array holds; the capacity
+        // word says how many its buffer has room for. A length within the
+        // capacity is an ordinary pair; a length beyond it contradicts the
+        // buffer the header names.
+        if words.count > words.capacity {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::LengthCapacityDiffer,
+                format!(
+                    "the array's {} length exceeds its {} capacity",
+                    words.count, words.capacity
+                ),
             ));
         }
         if words.tail != 0 {
-            return Err(format!("the array's trailing word is {:#x}", words.tail));
+            return Err(ContainerFault::new(
+                ContainerFaultKind::TrailingWordNonZero,
+                format!("the array's trailing word is {:#x}", words.tail),
+            ));
         }
         let descriptor = structure
             .fields
             .get(usize::from(field.upper()))
             .filter(|descriptor| descriptor.name == DESCRIPTOR_NAME)
-            .ok_or_else(|| format!("field {} is not an element descriptor", field.upper()))?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::DescriptorMissing,
+                    format!(
+                        "field {} of structure {:#010x} is not an element descriptor",
+                        field.upper(),
+                        structure.name
+                    ),
+                )
+            })?;
         let descriptor = *descriptor;
         let code = descriptor.code();
         if words.count == 0 {
@@ -1283,19 +1351,31 @@ impl Reader<'_> {
                         values: Vec::new(),
                     }
                 }
-                code => return Err(format!("the element type {code:#x} is not decoded")),
+                // A count of zero means no element value exists to read; the
+                // element type may still be one this decoder does not
+                // interpret, and the word is kept so the gap stays visible.
+                _ => ArrayElements::Empty {
+                    word: descriptor.type_word,
+                },
             });
         }
         let Some((number, offset)) = self.resolve(words.reference) else {
-            return Err("the array's reference names no block".into());
+            return Err(ContainerFault::new(
+                ContainerFaultKind::BlockOutsideTable,
+                format!("the reference {:#018x} names no block", words.reference),
+            ));
         };
-        self.note_inbound(number);
         let block = self
             .blocks
             .iter()
             .find(|block| block.index == number)
             .cloned()
-            .ok_or_else(|| "the array's block does not exist".to_string())?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::BlockOutsideTable,
+                    format!("block {number} does not exist"),
+                )
+            })?;
         let bytes = self
             .segments
             .at(
@@ -1303,133 +1383,127 @@ impl Reader<'_> {
                 block.offset + offset,
                 block.len.saturating_sub(offset),
             )
-            .ok_or_else(|| "the array's bytes leave the segment".to_string())?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::OffsetPastBlock,
+                    format!(
+                        "the span starts at {offset} and block {number} holds {} bytes",
+                        block.len
+                    ),
+                )
+            })?;
         let wanted = words.count as usize;
-        match code {
-            TYPE_STRUCTURE => {
-                let element = unique(&self.structures, descriptor.auxiliary, |item| item.name)
-                    .cloned()
-                    .ok_or_else(|| {
-                        "the element descriptor names no single structure".to_string()
-                    })?;
-                if element.size == 0 {
-                    return Err("the element structure's record size is zero".into());
-                }
-                if element.name != block.id {
-                    return Err(format!(
-                        "the target block holds {:#010x}, not the element structure {:#010x}",
-                        block.id, element.name
-                    ));
-                }
-                if !offset.is_multiple_of(element.size) {
-                    return Err("the array's offset is not a whole record multiple".into());
-                }
-                let available = bytes.len() / element.size as usize;
-                let count = wanted.min(available).min(self.limits.elements);
-                if count < wanted {
-                    self.truncated = true;
-                    self.issues.push(format!(
-                        "a structure array names {wanted} records; the first {count} were decoded"
-                    ));
-                }
-                self.spend(count).map_err(|err| err.to_string())?;
-                let first = offset / element.size;
-                let mut links = Vec::with_capacity(count);
-                for index in 0..count as u32 {
-                    links.push(RecordLink {
-                        index: first + index,
-                        target: Target {
-                            block: number,
-                            record: first + index,
-                            offset: offset + index * element.size,
-                            structure: element.name,
-                        },
-                    });
-                }
-                Ok(ArrayElements::Structure {
-                    structure: element.name,
-                    stride: element.size,
-                    links,
-                })
-            }
-            TYPE_REFERENCE => {
-                if block.id != 0x07 {
-                    return Err("the target block is not a reference pool".into());
-                }
-                let count = wanted.min(bytes.len() / 8).min(self.limits.elements);
-                if count < wanted {
-                    self.truncated = true;
-                }
-                self.spend(count).map_err(|err| err.to_string())?;
-                let mut links = Vec::with_capacity(count);
-                for chunk in bytes.as_chunks::<8>().0.iter().take(count) {
-                    // `bind` owns the unresolved count: it adds one for each
-                    // fault it returns, so the caller must not add another.
-                    let reference = self.bind(u64::from_le_bytes(*chunk));
-                    links.push(reference);
-                }
-                Ok(ArrayElements::Reference { links })
-            }
-            0x4a => {
-                if block.id != 0x4a {
-                    return Err("the target block is not a hash pool".into());
-                }
-                let count = wanted.min(bytes.len() / 4).min(self.limits.elements);
-                self.spend(count).map_err(|err| err.to_string())?;
-                Ok(ArrayElements::Hash32 {
-                    values: bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .take(count)
-                        .map(|chunk| u32::from_le_bytes(*chunk))
-                        .collect(),
-                })
-            }
-            TYPE_ENUM32 => {
-                let count = wanted.min(bytes.len() / 4).min(self.limits.elements);
-                self.spend(count).map_err(|err| err.to_string())?;
-                Ok(ArrayElements::Enum32 {
-                    enumeration: descriptor.auxiliary,
-                    values: bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .take(count)
-                        .map(|chunk| u32::from_le_bytes(*chunk))
-                        .collect(),
-                })
-            }
-            code => {
-                let width = element_width(code, descriptor.upper())
-                    .ok_or_else(|| format!("the element type {code:#x} is not decoded"))?;
-                if width == 0 || !bytes.len().is_multiple_of(width as usize) {
-                    return Err(format!(
-                        "the target block's {} bytes are not whole {width}-byte elements",
-                        bytes.len()
-                    ));
-                }
-                let count = wanted
-                    .min(bytes.len() / width as usize)
-                    .min(self.limits.elements);
-                if count < wanted {
-                    self.truncated = true;
-                    self.issues.push(format!(
-                        "an array names {wanted} elements; the first {count} were decoded"
-                    ));
-                }
-                self.spend(count).map_err(|err| err.to_string())?;
-                let mut values = Vec::with_capacity(count);
-                for index in 0..count {
-                    let at = index * width as usize;
-                    match read_scalar(&bytes[at..at + width as usize], code, descriptor.upper()) {
-                        Some(scalar) => values.push(scalar),
-                        None => return Err(format!("the element type {code:#x} is not decoded")),
+        if code != TYPE_STRUCTURE {
+            // The stride rule and the readers are the container form's, so a
+            // pool cannot mean two different things in two documents.
+            let mut unresolved = 0u32;
+            let mut reached: Vec<u32> = Vec::new();
+            let limit = self
+                .limits
+                .nodes
+                .saturating_sub(self.nodes)
+                .min(self.limits.elements);
+            let elements = crate::psin::pso::read_span_elements(
+                bytes,
+                descriptor.type_word,
+                block.id,
+                wanted,
+                limit,
+                descriptor.auxiliary,
+                &mut |word| {
+                    let reference =
+                        bind_word(&self.structures, &self.blocks, &mut unresolved, word);
+                    if let Some(target) = reference.target {
+                        reached.push(target.block);
                     }
-                }
-                Ok(ArrayElements::Scalars { code, values })
+                    reference
+                },
+            )?;
+            for number in reached {
+                self.note_inbound(number);
             }
+            self.unresolved += unresolved;
+            let count = elements.len();
+            self.spend(count).map_err(|err| {
+                ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+            })?;
+            if count < wanted {
+                self.truncated = true;
+                self.issues.push(format!(
+                    "an array names {wanted} elements; the first {count} were decoded"
+                ));
+            }
+            self.note_inbound(number);
+            return Ok(elements);
         }
+        let element = unique(&self.structures, descriptor.auxiliary, |item| item.name)
+            .cloned()
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::ElementStructureUnknown,
+                    format!(
+                        "the element descriptor names {:#010x}, which no single structure is",
+                        descriptor.auxiliary
+                    ),
+                )
+            })?;
+        if element.size == 0 {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::ElementStructureUnknown,
+                "the element structure's record size is zero",
+            ));
+        }
+        if element.name != block.id {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::TargetTypeMismatch,
+                format!(
+                    "the target block holds {:#010x}, not the element structure {:#010x}",
+                    block.id, element.name
+                ),
+            ));
+        }
+        if !offset.is_multiple_of(element.size) {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::OffsetMisaligned,
+                format!(
+                    "the array's offset {offset} is not a whole multiple of the {} byte record",
+                    element.size
+                ),
+            ));
+        }
+        let available = bytes.len() / element.size as usize;
+        let count = wanted
+            .min(available)
+            .min(self.limits.nodes.saturating_sub(self.nodes))
+            .min(self.limits.elements);
+        if count < wanted {
+            self.truncated = true;
+            self.issues.push(format!(
+                "a structure array names {wanted} records; the first {count} were decoded"
+            ));
+        }
+        self.spend(count).map_err(|err| {
+            ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+        })?;
+        self.note_inbound(number);
+        let first = offset / element.size;
+        let mut links = Vec::with_capacity(count);
+        for index in 0..count as u32 {
+            links.push(RecordLink {
+                index: first + index,
+                target: Target {
+                    block: number,
+                    record: first + index,
+                    offset: offset + index * element.size,
+                    structure: element.name,
+                },
+            });
+        }
+        Ok(ArrayElements::Structure {
+            structure: element.name,
+            stride: element.size,
+            links,
+        })
     }
 
     fn read_map(&mut self, field: &Field, words: HeaderWords) -> Result<MapValue, Error> {
@@ -1439,6 +1513,7 @@ impl Reader<'_> {
             count: words.count,
             capacity: words.capacity,
             tail: words.tail,
+            leading: words.leading,
         };
         let entries = self.resolve_map(words);
         Ok(MapValue {
@@ -1449,45 +1524,98 @@ impl Reader<'_> {
         })
     }
 
-    fn resolve_map(&mut self, words: HeaderWords) -> Result<(u32, Vec<Record>), String> {
+    /// Reads a map's entry records.
+    ///
+    /// A `0x75` map states its entry count and, in the second word, the number
+    /// of hash buckets, which is a different number: the two are not required
+    /// to agree here. The entries are whole records of the structure the target
+    /// block's type names, in stored order, so duplicate keys survive.
+    fn resolve_map(&mut self, words: HeaderWords) -> Result<(u32, Vec<Record>), ContainerFault> {
+        if let Some(leading) = words.leading
+            && leading != 1
+        {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::TargetTypeMismatch,
+                format!("the map's leading word is {leading:#x}, not one"),
+            ));
+        }
+        if words.tail != 0 {
+            return Err(ContainerFault::new(
+                ContainerFaultKind::TrailingWordNonZero,
+                format!("the map's trailing word is {:#x}", words.tail),
+            ));
+        }
         if words.count == 0 {
             return Ok((0, Vec::new()));
         }
         let Some((number, offset)) = self.resolve(words.reference) else {
-            return Err("the map's reference names no block".into());
+            return Err(ContainerFault::new(
+                ContainerFaultKind::BlockOutsideTable,
+                format!("the reference {:#018x} names no block", words.reference),
+            ));
         };
-        self.note_inbound(number);
         let block = self
             .blocks
             .iter()
             .find(|block| block.index == number)
             .cloned()
-            .ok_or_else(|| "the map's block does not exist".to_string())?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::BlockOutsideTable,
+                    format!("block {number} does not exist"),
+                )
+            })?;
         let structure = unique(&self.structures, block.id, |item| item.name)
             .cloned()
-            .ok_or_else(|| "the map's target names no single structure".to_string())?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::TargetTypeMismatch,
+                    format!(
+                        "the map's target block {number} holds {:#010x}, which names no single structure",
+                        block.id
+                    ),
+                )
+            })?;
         if structure.size == 0 {
-            return Err("the entry structure's record size is zero".into());
+            return Err(ContainerFault::new(
+                ContainerFaultKind::ElementStructureUnknown,
+                "the entry structure's record size is zero",
+            ));
         }
         if !offset.is_multiple_of(structure.size) {
-            return Err("the map's offset is not a whole record multiple".into());
+            return Err(ContainerFault::new(
+                ContainerFaultKind::OffsetMisaligned,
+                format!(
+                    "the map's offset {offset} is not a whole multiple of the {} byte record",
+                    structure.size
+                ),
+            ));
         }
         let available = block.len.saturating_sub(offset) / structure.size;
-        let count = words.count.min(available).min(self.limits.elements as u32);
+        let count = words
+            .count
+            .min(available)
+            .min((self.limits.nodes.saturating_sub(self.nodes)) as u32)
+            .min(self.limits.elements as u32);
         if count < words.count {
             self.truncated = true;
             self.issues.push(format!(
-                "a map names {} buckets; the first {count} were decoded",
+                "a map names {} entries; the first {count} were decoded",
                 words.count
             ));
         }
-        self.spend(count as usize).map_err(|err| err.to_string())?;
+        self.spend(count as usize).map_err(|err| {
+            ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+        })?;
+        self.note_inbound(number);
         let mut records = Vec::with_capacity(count as usize);
         for index in 0..count {
             let at = block.offset + offset + index * structure.size;
             records.push(
                 self.read_record(&structure, at, block.segment, 0, &mut Vec::new())
-                    .map_err(|err| err.to_string())?,
+                    .map_err(|err| {
+                        ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+                    })?,
             );
         }
         Ok((structure.name, records))
@@ -1551,53 +1679,13 @@ impl Reader<'_> {
     }
 
     fn bind(&mut self, word: u64) -> Reference {
-        if word == 0 {
-            return Reference {
-                word,
-                target: None,
-                fault: None,
-            };
+        let mut unresolved = 0u32;
+        let reference = bind_word(&self.structures, &self.blocks, &mut unresolved, word);
+        self.unresolved += unresolved;
+        if let Some(target) = reference.target {
+            self.note_inbound(target.block);
         }
-        let fault = |fault| Reference {
-            word,
-            target: None,
-            fault: Some(fault),
-        };
-        let Some((number, offset)) = self.resolve(word) else {
-            self.unresolved += 1;
-            return fault(ReferenceFault::BlockOutside);
-        };
-        let block = self
-            .blocks
-            .iter()
-            .find(|block| block.index == number)
-            .cloned()
-            .expect("resolved");
-        let Some(structure) = unique(&self.structures, block.id, |item| item.name).cloned() else {
-            self.note_inbound(number);
-            self.unresolved += 1;
-            return fault(ReferenceFault::NoStructure);
-        };
-        if structure.size == 0
-            || !offset.is_multiple_of(structure.size)
-            || offset
-                .checked_add(structure.size)
-                .is_none_or(|end| end > block.len)
-        {
-            self.unresolved += 1;
-            return fault(ReferenceFault::NotARecord);
-        }
-        self.note_inbound(number);
-        Reference {
-            word,
-            target: Some(Target {
-                block: number,
-                record: offset / structure.size,
-                offset,
-                structure: structure.name,
-            }),
-            fault: None,
-        }
+        reference
     }
 
     /// The text a `0x42` word names, when its block is a text block.
@@ -1692,6 +1780,9 @@ struct HeaderWords {
     count: u32,
     capacity: u32,
     tail: u32,
+    /// The leading word of a `0x71` map, which this form stores as one. `None`
+    /// for the layouts that have no leading word.
+    leading: Option<u64>,
 }
 
 /// The structure blocks no decoded reference reaches, in block order.
@@ -1794,6 +1885,64 @@ fn reference_block(word: u64) -> Option<u32> {
     Some((word & 0xf_ffff) as u32)
 }
 
+/// Binds a reference word against a schema and a block table, counting the
+/// words that bind nowhere.
+///
+/// The binding is a function of the block table and the structures alone, so it
+/// takes them apart from the reader: a caller that is already borrowing the
+/// segments can bind a reference word without a second mutable borrow.
+fn bind_word(
+    structures: &[Structure],
+    blocks: &[Block],
+    unresolved: &mut u32,
+    word: u64,
+) -> Reference {
+    if word == 0 {
+        return Reference {
+            word,
+            target: None,
+            fault: None,
+        };
+    }
+    let fault = |fault| Reference {
+        word,
+        target: None,
+        fault: Some(fault),
+    };
+    let number = (word & 0xf_ffff) as u32;
+    let Some(offset) = u32::try_from(word >> 20).ok() else {
+        *unresolved += 1;
+        return fault(ReferenceFault::BlockOutside);
+    };
+    let Some(block) = blocks.iter().find(|block| block.index == number) else {
+        *unresolved += 1;
+        return fault(ReferenceFault::BlockOutside);
+    };
+    let Some(structure) = unique(structures, block.id, |item| item.name) else {
+        *unresolved += 1;
+        return fault(ReferenceFault::NoStructure);
+    };
+    if structure.size == 0
+        || !offset.is_multiple_of(structure.size)
+        || offset
+            .checked_add(structure.size)
+            .is_none_or(|end| end > block.len)
+    {
+        *unresolved += 1;
+        return fault(ReferenceFault::NotARecord);
+    }
+    Reference {
+        word,
+        target: Some(Target {
+            block: number,
+            record: offset / structure.size,
+            offset,
+            structure: structure.name,
+        }),
+        fault: None,
+    }
+}
+
 /// The offset a pointer names, checked against the segment it selects.
 fn pointer_offset(value: u64, segment: Segment, len: usize) -> Option<u32> {
     let (selected, offset) = match Pointer::decode(value)? {
@@ -1807,16 +1956,20 @@ fn pointer_offset(value: u64, segment: Segment, len: usize) -> Option<u32> {
 /// Why a pool's bytes cannot be divided into the elements its type establishes:
 /// a sized pool whose length is not a whole number of elements, or a text pool
 /// whose last string has no terminator. `None` when the bytes divide.
-fn pool_shape_problem(kind: PoolKind, bytes: &[u8]) -> Option<String> {
+fn pool_shape_problem(kind: PoolKind, bytes: &[u8]) -> Option<(&'static str, String)> {
     let len = bytes.len();
     match kind.stride() {
-        None if bytes.last().is_some_and(|byte| *byte != 0) => Some(format!(
-            "the text block's {len} bytes do not end with a NUL"
+        None if bytes.last().is_some_and(|byte| *byte != 0) => Some((
+            "text_not_terminated",
+            format!("the text block's {len} bytes do not end with a NUL"),
         )),
         None => None,
-        Some(stride) if !len.is_multiple_of(stride) => Some(format!(
-            "the block's {len} bytes are not whole {stride}-byte {} elements",
-            kind.name()
+        Some(stride) if !len.is_multiple_of(stride) => Some((
+            "not_whole_elements",
+            format!(
+                "the block's {len} bytes are not whole {stride}-byte {} elements",
+                kind.name()
+            ),
         )),
         Some(_) => None,
     }
@@ -1853,7 +2006,7 @@ fn read_scalar(bytes: &[u8], code: u16, upper: u16) -> Option<Scalar> {
         0x4a => Scalar::Hash32(u32::from_le_bytes(read4(0)?)),
         0x4d => Scalar::Hash64(u64::from_le_bytes(read8(0)?)),
         0x4f if upper == 5 => Scalar::Hash64(u64::from_le_bytes(read8(0)?)),
-        0x31 | 0x32 => Scalar::Vector {
+        0x32 => Scalar::Vector {
             values: [
                 f32::from_le_bytes(read4(0)?),
                 f32::from_le_bytes(read4(4)?),

@@ -40,8 +40,24 @@ pub struct Counts {
     /// Arrays and maps whose span resolved and whose elements or entries were
     /// not read.
     pub undecoded_containers: usize,
-    /// Pools whose decoded prefix is shorter than their element count.
+    /// Pools whose decoded prefix is shorter than its element count.
     pub truncated_pools: usize,
+    /// Every array, and the ones whose elements were read.
+    pub arrays: usize,
+    pub arrays_decoded: usize,
+    /// Empty arrays whose element descriptor names a type no width is
+    /// established for.
+    pub arrays_empty_unknown_type: usize,
+    /// Every map, and the ones whose entries were read.
+    pub maps: usize,
+    pub maps_decoded: usize,
+    /// Elements read from arrays, and elements whose stride is established and
+    /// whose value is kept as bytes.
+    pub array_elements: usize,
+    pub array_elements_kept: usize,
+    /// Containers whose elements or entries were not read, by the stable
+    /// category of the failure.
+    pub container_faults: [usize; lforge_rage9::psin::pso::ContainerFaultKind::COUNT],
     pub roots: usize,
     pub texts: usize,
     pub depth: usize,
@@ -110,19 +126,32 @@ pub fn counts(document: &Document) -> Counts {
                     counts.truncated_pools += 1;
                 }
             }
-            Content::Unsupported(_) => counts.unsupported_blocks += 1,
+            Content::Unsupported { .. } => counts.unsupported_blocks += 1,
         }
         if let Content::Records { records, .. } = &block.content {
-            // The reference total is the decoder's own, so only the container
-            // gaps are taken from the value walk here.
-            let mut unresolved = 0usize;
-            let mut containers = 0usize;
+            // The reference total is the decoder's own: it binds every word
+            // while it decodes, so the walk does not count a bound word again.
+            // It counts the containers, and their failures by category.
+            let mut gaps = crate::pso::Counts::default();
             for record in records {
                 for field in &record.fields {
-                    crate::pso::count_value_gap(&field.value, &mut unresolved, &mut containers);
+                    crate::pso::count_value_gap(&field.value, &mut gaps, false);
                 }
             }
-            counts.undecoded_containers += containers;
+            counts.arrays += gaps.arrays;
+            counts.arrays_decoded += gaps.arrays_decoded;
+            counts.arrays_empty_unknown_type += gaps.arrays_empty_unknown_type;
+            counts.maps += gaps.maps;
+            counts.maps_decoded += gaps.maps_decoded;
+            counts.array_elements += gaps.array_elements;
+            counts.array_elements_kept += gaps.array_elements_kept;
+            counts.undecoded_containers += gaps.undecoded_containers;
+            for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
+                counts.container_faults[kind.index()] += gaps.container_faults[kind.index()];
+            }
+            // The walk takes the reference total from the values; this form
+            // already has the decoder's own, so the walk's is discarded.
+            counts.unresolved_references = document.unresolved_references;
         }
     }
     counts
@@ -232,7 +261,7 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
             },
             full,
         ),
-        Content::Unsupported(reason) => {
+        Content::Unsupported { reason, .. } => {
             document["kind"] = json!("unsupported");
             document["reason"] = json!(reason);
         }
@@ -385,6 +414,17 @@ pub fn document_xml(
     attribute(&mut out, "opaquePools", counts.opaque_pools);
     attribute(&mut out, "undecodedContainers", counts.undecoded_containers);
     attribute(&mut out, "truncatedPools", counts.truncated_pools);
+    attribute(&mut out, "arrays", counts.arrays);
+    attribute(&mut out, "arraysDecoded", counts.arrays_decoded);
+    attribute(
+        &mut out,
+        "arraysEmptyUnknownType",
+        counts.arrays_empty_unknown_type,
+    );
+    attribute(&mut out, "maps", counts.maps);
+    attribute(&mut out, "mapsDecoded", counts.maps_decoded);
+    attribute(&mut out, "arrayElements", counts.array_elements);
+    attribute(&mut out, "arrayElementsKept", counts.array_elements_kept);
     attribute(&mut out, "roots", counts.roots);
     attribute(&mut out, "texts", counts.texts);
     attribute(&mut out, "depth", counts.depth);
@@ -393,6 +433,17 @@ pub fn document_xml(
         "unresolvedReferences",
         counts.unresolved_references,
     );
+    out.push_str("/>\n");
+
+    // The failure categories as a child of the counts, in the same shape the
+    // container form writes, so both documents state them the same way.
+    open(&mut out, "containerFaults", 1);
+    for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
+        let count = counts.container_faults[kind.index()];
+        if count > 0 {
+            attribute(&mut out, kind.category(), count);
+        }
+    }
     out.push_str("/>\n");
 
     open(&mut out, "roots", 1);
@@ -614,7 +665,7 @@ pub fn document_xml(
                         out.push_str("/>\n");
                     }
                 }
-                Content::Unsupported(reason) => {
+                Content::Unsupported { reason, .. } => {
                     attribute(&mut out, "kind", "unsupported");
                     attribute(&mut out, "reason", reason.clone());
                     out.push_str("/>\n");
@@ -654,6 +705,14 @@ fn counts_object(counts: &Counts) -> Json {
         "elementsDecoded": counts.elements_decoded,
         "opaquePools": counts.opaque_pools,
         "undecodedContainers": counts.undecoded_containers,
+        "containerFaults": crate::pso::container_faults_json(&counts.container_faults),
+        "arrays": counts.arrays,
+        "arraysDecoded": counts.arrays_decoded,
+        "arraysEmptyUnknownType": counts.arrays_empty_unknown_type,
+        "maps": counts.maps,
+        "mapsDecoded": counts.maps_decoded,
+        "arrayElements": counts.array_elements,
+        "arrayElementsKept": counts.array_elements_kept,
         "truncatedPools": counts.truncated_pools,
         "roots": counts.roots,
         "texts": counts.texts,

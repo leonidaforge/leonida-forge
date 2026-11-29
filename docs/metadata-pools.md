@@ -76,28 +76,30 @@ pool cannot be read two ways. Everything it accepts is checked per block:
 The offset is read in 64 bits and the product is checked, so a large count or a
 high offset cannot wrap into a binding span.
 
-### The pool layout is not the field layout
+### The pool layout and the field layout
 
 An array header in a pool is `{u32 count, u32 capacity, u64 reference}` — 16 bytes,
-read by `array_headers`. An array field of the same type word `0x5c` inside a
-record is `{u16 length, u16 capacity, u64 reference, u32 tail}`, read by `read_span`.
-The two are different descriptions of different things: one is a pool element the
-container stores for its own bookkeeping, the other is a value in a record. The
-verified grade covers the pool element only. It says nothing about the field
-layout, and the field layout was not changed here.
+read by `array_headers`. **This pass changed the field reading to match it.** A
+`0x5c` or `0x75` field had been read as `{u16 length, u16 capacity, u64 reference,
+u32 tail}`, which took the capacity from the length's high half — always zero below
+65,536 — and started the reference four bytes early. Every non-empty field of those
+two types therefore stated a length that disagreed with a zero capacity and named a
+reference that bound nowhere: 106,192 arrays and 8,122 maps, and 71,030 unresolved
+references in `data.rpf` alone.
 
-The population shows why that separation matters. In
-`data.rpf!0x98531060A2A91C59.rpf!0x803E392C.zmt` all 3,861 array fields are type
-`0x5C` and not one of them decodes under the field layout: 2,917 state a length
-whose capacity word is zero, and 943 name an element descriptor type the schema
-does not decode. The document is `decoded` — every block was read to its full
-extent — and states `undecodedContainers: 3884` and `unresolvedReferences: 2921`
-beside that verdict. The same is true of the pool block of the same resource,
-which reads 2,895 headers tiling the `0x01` byte pool: the two readings are of
-different data and both are reported.
+The bytes settle it. A `0x5c` field whose header is `CD 01 00 00 CD 01 00 00 02 00
+C0 05 …` states a length of 461, a capacity of 461 and a reference at byte eight; a
+`0x75` map field states 2 entries and 20 buckets, which only a pair of 32-bit words
+can express. The container form, the resource form and the pool element now read one
+layout for these two codes. `0x52` keeps `{u64 reference, u16 length, u16 capacity,
+u32 tail}` and `0x71` keeps `{u64 one, u64 reference, u16 length, u16 capacity, u32
+tail}`; both are corroborated by the population.
 
-Reading array *elements* is a separate assignment. Nothing here decodes an array
-element or a map entry, and the counters above say so rather than imply otherwise.
+The length is how many elements the array holds and the capacity how many its buffer
+holds. A length within the capacity is read; a length **beyond** it is reported. For
+a `0x75` map the two words are different quantities — entries and buckets — and are
+never compared. A `0x71` map that holds nothing is an all-zero header, so its count
+is read before its leading `one` word is checked.
 
 A block that fails any of these keeps its bytes and states why, as
 `Content::Words` plus a document issue — never silently as a word pool. Equality of
@@ -147,6 +149,11 @@ the counts state what was read:
 | `opaquePools` | blocks whose element values are kept as bytes and not read |
 | `truncatedPools` | pool blocks whose decoded prefix is shorter than their element count |
 | `undecodedContainers` | arrays and maps whose span resolved and whose elements or entries were not read |
+| `containerFaults` | the same containers by stable failure category |
+| `arrays` / `arraysDecoded` | arrays the records hold, and the ones whose elements were read |
+| `maps` / `mapsDecoded` | maps the records hold, and the ones whose entries were read |
+| `arraysEmptyUnknownType` | empty arrays whose element type no width is established for |
+| `arrayElements` / `arrayElementsKept` | elements read from arrays, and elements whose stride is established and whose value is kept |
 | `unresolvedReferences` | references, text values and container spans that bind nowhere |
 
 A `Words` block, an undecoded array element and a budget-omitted prefix are
@@ -175,11 +182,22 @@ lforge debug archive inspect <archive> --row <n> --exe <exe> --sample <n> \
 ```
 
 `--storage` adds `storage` to the inventory document: per format, the block kinds,
-the unsupported blocks grouped by type word with every length and reason they were
-stored with, the field type words no width is established for, unresolved
-references, containers whose element type is not decoded, and the opaque and
-truncated pool counts. It reads those numbers from the document counts rather than
-walking the values a second time.
+the unsupported blocks grouped by type word, the values no width is established for,
+the container failures by category, and the completeness counts. It reads those
+numbers from the document counts rather than walking the values a second time.
+
+Every diagnostic aggregates by a **stable category**, and the per-occurrence text is
+kept beside it rather than used as the key:
+
+| Diagnostic | Key | Detail kept |
+| ---------- | --- | ----------- |
+| `unsupportedTypes[].categories` | the refusal category (`no_element_width`, `not_whole_elements`, `text_not_printable`, `not_whole_records`, `zero_record_size`, `text_not_terminated`, `budget_refused`, `not_decoded`) | `reasons`, at most twelve distinct texts per type |
+| `unknownFieldTypes[]` | the complete type word and the reason (`no_established_width`, `storage_narrower_than_type`, `field_past_record`, `inline_array_not_decoded`) | the type word and its code and qualifier |
+| `containerFaults` | the fault category | the fault text is in the document |
+
+A count keyed by the whole error message would never aggregate: the message carries
+the numbers of one occurrence, so every occurrence is its own key. That defect is
+what an earlier report of this population had, and the categories exist to end it.
 
 `--block-table` lists every block of one document with its storage class and no
 records, so a document of 192,488 records can be examined block by block. Without
@@ -228,6 +246,21 @@ Expanding a `Words` block lists its elements as stored bytes; expanding an
 `ArrayHeaders` block lists each header's count, capacity and the block and offset
 its reference names. Both are bounded by `MAX_CHILDREN` and say how many rows were
 not listed.
+
+Records show their compound values the same way, and each of the four outcomes has
+its own row:
+
+| Value | Field row detail |
+| ----- | ---------------- |
+| array of scalars | `array[n] of type 0x0015 · n values`, each element a row |
+| array of kept elements | `array[n] of 0x004D at 4 B (divisor) · n elements kept, value not established`, each element its stored bytes |
+| empty array | `array[0] and holds nothing · element type 0x0030` |
+| array that was not read | `array[n] · <category>: <detail>` in the warning tone |
+| map | `map[n] of entries 0x00000105 · n entries`, each entry a record with its key and value fields |
+| embedded record | `structure 0x…`, its fields one level deeper |
+
+Search, copy, expansion and collapse work on these rows as on any other, and a
+row that was not read says so rather than showing an empty list.
 
 ## What was measured
 
@@ -317,6 +350,61 @@ An illustrative pair of resources:
 | `data.rpf!0xAFD1D892.zmt` | 4 unsupported blocks, status `partial` | 186 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 517 array headers |
 | `data.rpf!0x98531060A2A91C59.rpf!0x803E392C.zmt` | 4 unsupported blocks | 11 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 2,895 headers whose spans tile the `0x01` byte pool |
 
+## Compound values (2026-11-29)
+
+An array's elements and a map's entries are now read. The rule is stated once and
+both forms call it, so a pool cannot mean two things in two documents:
+
+1. The element descriptor is the field the array names; a map's key and value
+   descriptors are the halves of its auxiliary word. An index that names no
+   descriptor field is `descriptor_missing`.
+2. A structure element requires the target block to be that structure's block, the
+   offset to be a whole record, and `count` whole records are linked in place.
+3. Any other element type is read at a stride chosen by precedence: the
+   descriptor's own field-table width, then the target block's pool width, then the
+   target block's typed-pool stride. The first candidate that the header's own
+   `count` fits wins. Nothing is derived from `block length / count`, which has a
+   solution for every divisor.
+4. The elements are read as values only when a reader consumes exactly that stride.
+   `0x4d` is the case that makes this matter: a field of that code is eight bytes
+   and a pool of it four, so an array of `0x4d` elements in a four-byte pool keeps
+   its bytes instead of reading eight-byte hashes out of four-byte words.
+5. When no candidate explains the count, the span is shorter than the header says.
+   The descriptor's width stands and the elements are read until the block ends,
+   which is recorded as a truncation.
+
+Four outcomes are kept apart and counted apart: elements read, elements **kept**
+(stride established, value not), **empty** (nothing to read, the element word is
+still kept), and not read at all (a fault with a stable category). An empty array
+of an uninterpreted element type is not a decoding failure; an array of one that
+holds elements is.
+
+`Content` gained no variant for this. A fault is `ContainerFault { kind, detail }`:
+`kind` is the aggregation key, `detail` carries the numbers of the one occurrence,
+and `Display` writes them together so a message stays as readable as before.
+
+### What changed in the numbers
+
+`data.rpf`, every row of every archive, entered recursively:
+
+| | `PSIN` before | `PSIN` after | `0DRP` before | `0DRP` after |
+| - | ------------: | -----------: | ------------: | -----------: |
+| `undecodedContainers` | 169,313 | 30 | 4,745 | 0 |
+| `unresolvedReferences` | 71,030 | 0 | 0 | 0 |
+| arrays read | — | 2,731,777 / 2,731,805 | — | 1,975,579 / 1,975,579 |
+| maps read | — | 244,799 / 244,801 | — | 14,508 / 14,508 |
+| array elements read | — | 9,886,594 | — | 29,530,049 |
+| array elements kept | — | 35,413 | — | 725 |
+| empty arrays of an uninterpreted type | — | 32,383 | — | 4,199 |
+
+The 30 containers left in `PSIN` are 28 arrays of the single `0x30` block — whose
+type establishes no width in either vocabulary — and 2 containers the value budget
+refused in one document. Three documents moved from `decoded` to `partial` because
+reading millions of values reaches the node budget and a pool is then cut short:
+19,713 decoded and 34 partial, against 19,716 and 31 before. That is the budget
+being honest rather than a block being lost — before, those elements were not read
+at all and nothing was said.
+
 ## Limits
 
 - A `Words` block states its width and keeps its prefix; the element value is not
@@ -325,9 +413,18 @@ An illustrative pair of resources:
   single `0x30` block — plus the 30 `0x10` text pools whose bytes are not
   NUL-terminated printable ASCII, which are reported as not read rather than as
   empty pools.
-- 169,313 arrays and maps in the `PSIN` population name an element or entry type
-  the schema does not decode. Their span resolves, so the block is reached, but
-  the elements are not read: that is a field type width, not a pool width, and it
-  is the remaining gap.
+- The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x42`, `0x4b`,
+  `0x53`, `0x5a`, `0x61`, `0x73`, `0x76`, `0x77` and the `0x4d`/`0x4f` family with a
+  non-zero second byte (`0x0e4d`, `0x054f`, `0x124d`, …) are not interpreted. A
+  field of one of those keeps the bytes of its extent, and 1,850,868 values in
+  `data.rpf` are reported unresolved for that reason. The second byte of a
+  `0x4d`/`0x4f` code is **not** the field-table width: a `0x0e4d` field occupies
+  four bytes in every occurrence while `type_width` states eight for `0x4d`.
+- A `0x65` bit set is read at four bytes per 32 declared bits. Every observed bit set
+  declares 1 to 32 bits and occupies four bytes; a larger count is sized by the same
+  rule, which no observed value exercises.
 - A `0DRP` document's `0x44` 16-byte text slot still holds bytes no string can be
   read from.
+- The node budget bounds one document's values. A document that exceeds it reports
+  the blocks it cut, and its status is `partial` — `truncated` states the same fact
+  in the document JSON and XML.

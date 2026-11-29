@@ -11,8 +11,9 @@
 //! and decoded count. Pass [`usize::MAX`] to write every block.
 
 use lforge_rage9::psin::pso::{
-    ArrayElements, ArrayHeader, Content, Document, EnumValueMatch, Field, PoolEntry, Record,
-    Reference, ReferenceFault, Resolution, Scalar, Structure, Target, Value, WidthEvidence,
+    ArrayElements, ArrayHeader, ContainerFault, ContainerFaultKind, Content, Document,
+    EnumValueMatch, Field, PoolEntry, Record, Reference, ReferenceFault, Resolution, Scalar,
+    Structure, Target, Value, WidthEvidence,
 };
 use lforge_rage9::schema::{Candidate, Catalog, Resolution as NameResolution};
 use serde_json::{Value as Json, json};
@@ -40,11 +41,31 @@ pub struct Counts {
     pub undecoded_containers: usize,
     /// References and text values that bind nowhere.
     pub unresolved_references: usize,
-    /// Pools whose decoded prefix is shorter than their element count.
+    /// Pools whose decoded prefix is shorter than its element count.
     pub truncated_pools: usize,
     pub unsupported_blocks: usize,
+    /// Every array, and the ones whose elements were read.
+    pub arrays: usize,
+    pub arrays_decoded: usize,
+    /// Empty arrays whose element descriptor names a type no width is
+    /// established for. The container was read to its full extent and holds no
+    /// value; the element type is the part that is not established.
+    pub arrays_empty_unknown_type: usize,
+    /// Every map, and the ones whose entries were read.
+    pub maps: usize,
+    pub maps_decoded: usize,
+    /// Elements read from arrays, and elements whose stride is established and
+    /// whose value is kept as bytes.
+    pub array_elements: usize,
+    pub array_elements_kept: usize,
+    /// Containers whose elements or entries were not read, by the stable
+    /// category of the failure. Indexed by
+    /// [`ContainerFaultKind::index`].
+    pub container_faults: [usize; ContainerFaultKind::COUNT],
     /// `Some(false)` when the copied resource header disagrees with the tables.
     pub header_matches: Option<bool>,
+    /// Whether a read limit cut the document short.
+    pub truncated: bool,
     pub issues: usize,
 }
 
@@ -66,6 +87,7 @@ pub fn counts(document: &Document) -> Counts {
         blocks: document.blocks.len(),
         roots: document.roots().len(),
         header_matches: document.header_matches(),
+        truncated: document.truncated,
         issues: document.issues.len(),
         ..Counts::default()
     };
@@ -108,11 +130,11 @@ pub fn counts(document: &Document) -> Counts {
                     counts.truncated_pools += 1;
                 }
             }
-            Content::Unsupported(_) => counts.unsupported_blocks += 1,
+            Content::Unsupported { .. } => counts.unsupported_blocks += 1,
         }
         if let Content::Records { records, .. } = &block.content {
             for record in records {
-                count_value_gaps(record, &mut counts);
+                count_value_gaps(record, &mut counts, true);
             }
         }
     }
@@ -123,75 +145,156 @@ pub fn counts(document: &Document) -> Counts {
 ///
 /// A value whose type has no established meaning is not counted here: its bytes
 /// are accounted for. A container whose span resolved and whose elements could
-/// not be read, and a reference that binds nowhere, are.
-pub(crate) fn count_value_gaps(record: &Record, counts: &mut Counts) {
-    let mut unresolved = counts.unresolved_references;
-    let mut containers = counts.undecoded_containers;
+/// not be read, a reference that binds nowhere, and an array whose elements were
+/// read at an established stride but whose values are kept as bytes are.
+///
+/// `links` says whether a reference word inside an array is this walk's to
+/// count. The container form binds those words while it decodes and counts them
+/// there, so counting them here as well would report one failure twice.
+pub(crate) fn count_value_gaps(record: &Record, counts: &mut Counts, links: bool) {
     for value in &record.fields {
-        count_value_gap(&value.value, &mut unresolved, &mut containers);
+        count_value_gap(&value.value, counts, links);
     }
-    counts.unresolved_references = unresolved;
-    counts.undecoded_containers = containers;
 }
 
-/// The value gaps of one value, into counters the caller owns.
-pub(crate) fn count_value_gap(value: &Value, unresolved: &mut usize, containers: &mut usize) {
+/// The value gaps of one value.
+pub(crate) fn count_value_gap(value: &Value, counts: &mut Counts, links: bool) {
     match value {
         Value::Reference(reference) => {
             if reference.target.is_none() && reference.fault.is_some() {
-                *unresolved += 1;
+                counts.unresolved_references += 1;
             }
         }
         Value::Text(text) => {
             if matches!(text.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
+                counts.unresolved_references += 1;
             }
         }
         Value::Array(array) => {
+            counts.arrays += 1;
             if matches!(array.span.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
+                counts.unresolved_references += 1;
             }
             match &array.elements {
-                Ok(ArrayElements::Reference { links }) => {
-                    for link in links {
-                        if link.target.is_none() && link.fault.is_some() {
-                            *unresolved += 1;
+                Ok(elements) => {
+                    counts.arrays_decoded += 1;
+                    counts.array_elements += elements.len();
+                    if let ArrayElements::Empty { word } = elements
+                        && type_name(*word as u16, (*word >> 16) as u16).is_none()
+                    {
+                        counts.arrays_empty_unknown_type += 1;
+                    }
+                    if let ArrayElements::Kept { bytes, width, .. } = elements {
+                        counts.array_elements_kept += if *width == 0 {
+                            0
+                        } else {
+                            bytes.len() / *width as usize
+                        };
+                    }
+                    match elements {
+                        ArrayElements::Reference { links: bound } => {
+                            if links {
+                                for link in bound {
+                                    if link.target.is_none() && link.fault.is_some() {
+                                        counts.unresolved_references += 1;
+                                    }
+                                }
+                            }
                         }
+                        ArrayElements::Records { records } => {
+                            for record in records {
+                                count_value_gaps(record, counts, links);
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Ok(ArrayElements::Records { records }) => {
-                    for record in records {
-                        for field in &record.fields {
-                            count_value_gap(&field.value, unresolved, containers);
-                        }
-                    }
+                Err(fault) => {
+                    counts.undecoded_containers += 1;
+                    counts.container_faults[fault.kind.index()] += 1;
                 }
-                Err(_) => *containers += 1,
-                _ => {}
             }
         }
         Value::Map(map) => {
+            counts.maps += 1;
             if matches!(map.span.resolution, Resolution::Fault(_)) {
-                *unresolved += 1;
+                counts.unresolved_references += 1;
             }
             match &map.entries {
                 Ok((_, records)) => {
+                    counts.maps_decoded += 1;
                     for record in records {
-                        for field in &record.fields {
-                            count_value_gap(&field.value, unresolved, containers);
+                        count_value_gaps(record, counts, links);
+                    }
+                }
+                Err(fault) => {
+                    counts.undecoded_containers += 1;
+                    counts.container_faults[fault.kind.index()] += 1;
+                }
+            }
+        }
+        Value::Structure(record) => count_value_gaps(record, counts, links),
+        _ => {}
+    }
+}
+
+/// The values a document's records hold whose type the decoder could not read,
+/// by complete type word and by the reason, for a survey of what is left.
+pub fn unresolved_type_words(
+    document: &Document,
+) -> std::collections::BTreeMap<(u32, &'static str), usize> {
+    fn walk(record: &Record, words: &mut std::collections::BTreeMap<(u32, &'static str), usize>) {
+        for value in &record.fields {
+            match &value.value {
+                Value::Unresolved {
+                    code,
+                    upper,
+                    category,
+                    ..
+                } => {
+                    let word = (u32::from(*upper) << 16) | u32::from(*code);
+                    *words.entry((word, *category)).or_insert(0) += 1;
+                }
+                Value::Structure(inner) => walk(inner, words),
+                Value::Array(array) => {
+                    if let Ok(ArrayElements::Records { records }) = &array.elements {
+                        for inner in records {
+                            walk(inner, words);
                         }
                     }
                 }
-                Err(_) => *containers += 1,
+                Value::Map(map) => {
+                    if let Ok((_, records)) = &map.entries {
+                        for inner in records {
+                            walk(inner, words);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
-        Value::Structure(record) => {
-            for field in &record.fields {
-                count_value_gap(&field.value, unresolved, containers);
-            }
-        }
-        _ => {}
     }
+    let mut words = std::collections::BTreeMap::new();
+    for block in &document.blocks {
+        if let Content::Records { records, .. } = &block.content {
+            for record in records {
+                walk(record, &mut words);
+            }
+        }
+    }
+    words
+}
+
+/// The container failures by stable category, for a report or a document.
+pub fn container_faults_json(faults: &[usize; ContainerFaultKind::COUNT]) -> Json {
+    let mut object = serde_json::Map::new();
+    for kind in ContainerFaultKind::ALL {
+        let count = faults[kind.index()];
+        if count > 0 {
+            object.insert(kind.category().to_string(), json!(count));
+        }
+    }
+    Json::Object(object)
 }
 
 pub(crate) fn hash32(value: u32) -> String {
@@ -609,9 +712,22 @@ pub(crate) fn scalar_text(scalar: &Scalar) -> String {
     }
 }
 
-pub(crate) fn array_json(elements: &Result<ArrayElements, String>, names: &Catalog) -> Json {
+/// The failure of one container, as JSON. The category is the stable key a
+/// report aggregates by; the detail carries the numbers of the one occurrence.
+pub(crate) fn fault_json(fault: &ContainerFault) -> Json {
+    json!({
+        "category": fault.category(),
+        "detail": fault.detail,
+        "error": fault.to_string(),
+    })
+}
+
+pub(crate) fn array_json(
+    elements: &Result<ArrayElements, ContainerFault>,
+    names: &Catalog,
+) -> Json {
     match elements {
-        Err(reason) => json!({ "error": reason }),
+        Err(fault) => fault_json(fault),
         Ok(ArrayElements::Structure {
             structure,
             stride,
@@ -657,6 +773,27 @@ pub(crate) fn array_json(elements: &Result<ArrayElements, String>, names: &Catal
             "enumerationCandidates": named(names, *enumeration),
             "values": values,
         }),
+        Ok(ArrayElements::Kept {
+            code,
+            width,
+            evidence,
+            bytes,
+        }) => json!({
+            "type": "kept",
+            "elementType": format!("0x{code:04X}"),
+            "width": width,
+            "widthEvidence": evidence.name(),
+            "kept": element_total(bytes, *width),
+            "bytes": bytes_hex(bytes),
+            "note": "the element stride is established and the element value is not; the bytes are kept",
+        }),
+        Ok(ArrayElements::Empty { word }) => json!({
+            "type": "empty",
+            "elementType": format!("0x{:04X}", word & 0xffff),
+            "elementWord": hash32(*word),
+            "elements": 0,
+            "note": "the array states no elements, so it holds no value; the element type is kept as stored",
+        }),
     }
 }
 
@@ -692,7 +829,7 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
             "tail": map.span.tail,
             "reference": resolution_json(map.span.resolution, map.span.word),
             "entries": match &map.entries {
-                Err(reason) => json!({ "error": reason }),
+                Err(fault) => fault_json(fault),
                 Ok((structure, records)) => json!({
                     "structure": hash32(*structure),
                     "structureCandidates": named(names, *structure),
@@ -743,15 +880,17 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
             code,
             upper,
             auxiliary,
+            category,
             raw,
         } => json!({
             "kind": "unresolved",
             "type": format!("0x{code:04X}"),
             "upper": upper,
             "typeName": type_name(*code, *upper),
+            "category": category,
             "auxiliary": hash32(*auxiliary),
             "bytes": bytes_hex(raw),
-            "note": "the type has no established width; the bytes of its extent are kept",
+            "note": "the value is not read; the bytes of its storage extent are kept",
         }),
     }
 }
@@ -887,7 +1026,7 @@ fn block_json(block: &lforge_rage9::psin::pso::Block, names: &Catalog, full: boo
             },
             full,
         ),
-        Content::Unsupported(reason) => {
+        Content::Unsupported { reason, .. } => {
             document["kind"] = json!("unsupported");
             document["reason"] = json!(reason);
         }
@@ -1177,10 +1316,11 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
             array_attributes(out, array);
             out.push_str(">\n");
             match &array.elements {
-                Err(reason) => {
+                Err(fault) => {
                     open(out, "error", depth + 1);
+                    attribute(out, "category", fault.category());
                     out.push('>');
-                    out.push_str(&escape(reason));
+                    out.push_str(&escape(&fault.detail));
                     out.push_str("</error>\n");
                 }
                 Ok(ArrayElements::Hash32 { values }) => {
@@ -1237,6 +1377,27 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
                         out.push_str("/>\n");
                     }
                 }
+                Ok(ArrayElements::Empty { word }) => {
+                    attribute(out, "elementType", format!("0x{:04X}", word & 0xffff));
+                    attribute(out, "elementWord", hash32(*word));
+                    attribute(out, "elements", 0);
+                }
+                Ok(ArrayElements::Kept {
+                    code,
+                    width,
+                    evidence,
+                    bytes,
+                }) => {
+                    attribute(out, "elementType", format!("0x{code:04X}"));
+                    attribute(out, "width", *width);
+                    attribute(out, "widthEvidence", evidence.name());
+                    attribute(out, "valueKind", "not established");
+                    for chunk in bytes.chunks_exact((*width).max(1) as usize) {
+                        open(out, "element", depth + 1);
+                        attribute(out, "bytes", bytes_hex(chunk));
+                        out.push_str("/>\n");
+                    }
+                }
             }
             close(out, "value", depth);
         }
@@ -1249,8 +1410,9 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
             attribute(out, "capacity", map.span.capacity);
             attribute(out, "word", hash64(map.span.word));
             match &map.entries {
-                Err(reason) => {
-                    attribute(out, "error", reason.clone());
+                Err(fault) => {
+                    attribute(out, "category", fault.category());
+                    attribute(out, "error", fault.detail.clone());
                     out.push_str("/>\n");
                 }
                 Ok((structure, records)) => {
@@ -1324,6 +1486,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
             code,
             upper,
             auxiliary,
+            category,
             raw,
         } => {
             open(out, "value", depth);
@@ -1332,6 +1495,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
             if *upper != 0 {
                 attribute(out, "upper", upper);
             }
+            attribute(out, "category", *category);
             attribute(out, "auxiliary", hash32(*auxiliary));
             attribute(out, "bytes", bytes_hex(raw));
             out.push_str("/>\n");
@@ -1391,13 +1555,40 @@ pub fn document_xml(
     attribute(&mut out, "elementsDecoded", counts.elements_decoded);
     attribute(&mut out, "opaquePools", counts.opaque_pools);
     attribute(&mut out, "undecodedContainers", counts.undecoded_containers);
+    attribute(&mut out, "arrays", counts.arrays);
+    attribute(&mut out, "arraysDecoded", counts.arrays_decoded);
+    attribute(
+        &mut out,
+        "arraysEmptyUnknownType",
+        counts.arrays_empty_unknown_type,
+    );
+    attribute(&mut out, "maps", counts.maps);
+    attribute(&mut out, "mapsDecoded", counts.maps_decoded);
+    attribute(&mut out, "arrayElements", counts.array_elements);
+    attribute(&mut out, "arrayElementsKept", counts.array_elements_kept);
     attribute(
         &mut out,
         "unresolvedReferences",
         counts.unresolved_references,
     );
     attribute(&mut out, "truncatedPools", counts.truncated_pools);
+    attribute(&mut out, "fields", counts.fields);
+    attribute(&mut out, "enumValues", counts.enum_values);
+    attribute(&mut out, "structureBlocks", counts.structure_blocks);
+    attribute(&mut out, "unsupportedBlocks", counts.unsupported_blocks);
+    attribute(&mut out, "roots", counts.roots);
+    attribute(&mut out, "truncated", counts.truncated);
     out.push_str(">\n");
+    // The failure categories are the same object the JSON states, so the two
+    // views of one document cannot disagree about them.
+    open(&mut out, "containerFaults", 1);
+    for kind in ContainerFaultKind::ALL {
+        let count = counts.container_faults[kind.index()];
+        if count > 0 {
+            attribute(&mut out, kind.category(), count);
+        }
+    }
+    out.push_str("/>\n");
     if !source.is_empty() {
         open(&mut out, "source", 1);
         for (name, value) in source {
@@ -1596,7 +1787,7 @@ pub fn document_xml(
                     out.push_str("/>\n");
                 }
             }
-            Content::Unsupported(reason) => {
+            Content::Unsupported { reason, .. } => {
                 attribute(&mut out, "kind", "unsupported");
                 attribute(&mut out, "reason", reason.clone());
                 out.push_str("/>\n");
@@ -1624,6 +1815,11 @@ pub(crate) fn counts_object(counts: &Counts, distinct_roots: usize) -> Json {
         "enumValues": counts.enum_values,
         "blocks": counts.blocks,
         "structureBlocks": counts.structure_blocks,
+        // A container's `poolBlocks` is every block the schema does not give
+        // records: a typed pool, an element pool, an array-header pool and a
+        // kept pool. A resource counts its element pools apart, in
+        // `elementBlocks`, so the two documents' numbers describe different
+        // sets and must not be compared.
         "poolBlocks": counts.pool_blocks,
         "unsupportedBlocks": counts.unsupported_blocks,
         "records": counts.records,
@@ -1632,11 +1828,23 @@ pub(crate) fn counts_object(counts: &Counts, distinct_roots: usize) -> Json {
         "elementsDecoded": counts.elements_decoded,
         "opaquePools": counts.opaque_pools,
         "undecodedContainers": counts.undecoded_containers,
+        "containerFaults": container_faults_json(&counts.container_faults),
+        "arrays": counts.arrays,
+        "arraysDecoded": counts.arrays_decoded,
+        "arraysEmptyUnknownType": counts.arrays_empty_unknown_type,
+        "maps": counts.maps,
+        "mapsDecoded": counts.maps_decoded,
+        "arrayElements": counts.array_elements,
+        "arrayElementsKept": counts.array_elements_kept,
         "unresolvedReferences": counts.unresolved_references,
         "truncatedPools": counts.truncated_pools,
+        // A container's roots are the structure names nothing embeds. A
+        // resource's roots are block numbers nothing references. Both are
+        // reported, and neither replaces the other.
         "roots": counts.roots,
         "distinctRootStructures": distinct_roots,
         "headerMatches": counts.header_matches,
+        "truncated": counts.truncated,
     })
 }
 

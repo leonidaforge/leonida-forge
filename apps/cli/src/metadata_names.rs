@@ -421,20 +421,38 @@ struct FormatStorage {
     /// Arrays and maps whose element or entry type is not decoded: their span
     /// resolved, so the block was reached, but the elements were not read.
     undecoded_containers: u64,
+    /// Every array and the ones whose elements were read.
+    arrays: u64,
+    arrays_decoded: u64,
+    /// Empty arrays whose element type no width is established for.
+    arrays_empty_unknown_type: u64,
+    /// Every map and the ones whose entries were read.
+    maps: u64,
+    maps_decoded: u64,
+    /// Elements read from arrays, and elements whose stride is established and
+    /// whose value is kept as bytes.
+    array_elements: u64,
+    array_elements_kept: u64,
+    /// Container failures by the stable category the decoder reports.
+    container_faults: BTreeMap<&'static str, u64>,
     /// Pools whose element values are kept as bytes.
     opaque_pools: u64,
-    /// Pools whose decoded prefix is shorter than their element count.
+    /// Pools whose decoded prefix is shorter than its element count.
     truncated_pools: u64,
     truncated_documents: u64,
     unsupported_types: BTreeMap<u32, UnsupportedType>,
-    unknown_fields: BTreeMap<u32, u64>,
+    unknown_fields: BTreeMap<(u32, &'static str), u64>,
 }
 
 /// One unsupported block type, with every storage shape it was observed in.
+///
+/// `categories` is the aggregation key: a report groups by it, and `reasons`
+/// keeps the per-occurrence text beside it, bounded by [`MAX_REASONS`].
 #[derive(Debug, Default)]
 struct UnsupportedType {
     blocks: u64,
     lengths: BTreeMap<u32, u64>,
+    categories: BTreeMap<&'static str, u64>,
     reasons: BTreeMap<String, u64>,
     examples: Vec<String>,
 }
@@ -442,6 +460,9 @@ struct UnsupportedType {
 /// The most resources named per unsupported type, so one large report cannot
 /// grow with the population.
 const MAX_EXAMPLES: usize = 6;
+/// The most distinct per-occurrence texts kept beside a category, so a report
+/// cannot grow with the population while the detail stays available.
+const MAX_REASONS: usize = 12;
 
 impl StorageReport {
     fn note(&mut self, reference: &DocumentRef<'_>, document: &Document) {
@@ -451,11 +472,6 @@ impl StorageReport {
             _ => self.failed += 1,
         }
         let format = self.formats.entry(document.format()).or_default();
-        format.note_fields(match document {
-            Document::Pso(inner) => &inner.structures,
-            Document::Odrp(inner) => &inner.structures,
-            Document::Rbf0(_) => &[],
-        });
         match document {
             Document::Pso(inner) => {
                 for block in &inner.blocks {
@@ -464,20 +480,21 @@ impl StorageReport {
                 // The counts the document states, not a second walk of the
                 // same values: a report and a document cannot disagree.
                 let counts = lforge_core::pso::counts(inner);
-                format.unresolved += counts.unresolved_references as u64;
-                format.undecoded_containers += counts.undecoded_containers as u64;
-                format.opaque_pools += counts.opaque_pools as u64;
-                format.truncated_pools += counts.truncated_pools as u64;
+                format.absorb_counts(&counts);
+                format.note_fields(lforge_core::pso::unresolved_type_words(inner));
             }
             Document::Odrp(inner) => {
                 for block in &inner.blocks {
                     format.note_block(block.id, block.len, &block.content, reference);
                 }
                 let counts = lforge_core::odrp::counts(inner);
-                format.unresolved += u64::from(counts.unresolved_references);
-                format.undecoded_containers += counts.undecoded_containers as u64;
-                format.opaque_pools += counts.opaque_pools as u64;
-                format.truncated_pools += counts.truncated_pools as u64;
+                format.absorb_counts_odrp(&counts);
+                for (code, count) in lforge_core::odrp::unresolved_types(inner) {
+                    *format
+                        .unknown_fields
+                        .entry((u32::from(code), "no_established_width"))
+                        .or_default() += count as u64;
+                }
                 if inner.truncated {
                     format.truncated_documents += 1;
                 }
@@ -497,12 +514,15 @@ impl FormatStorage {
             // established elements; it is counted with the element blocks.
             Content::Words { .. } => self.elements += 1,
             Content::ArrayHeaders { .. } => self.elements += 1,
-            Content::Unsupported(reason) => {
+            Content::Unsupported { category, reason } => {
                 self.unsupported += 1;
                 let entry = self.unsupported_types.entry(id).or_default();
                 entry.blocks += 1;
                 *entry.lengths.entry(len).or_default() += 1;
-                *entry.reasons.entry(reason.clone()).or_default() += 1;
+                *entry.categories.entry(category).or_default() += 1;
+                if entry.reasons.len() < MAX_REASONS || entry.reasons.contains_key(reason) {
+                    *entry.reasons.entry(reason.clone()).or_default() += 1;
+                }
                 let example = format!("{}!{}", reference.archive, reference.row);
                 if entry.examples.len() < MAX_EXAMPLES && !entry.examples.contains(&example) {
                     entry.examples.push(example);
@@ -511,16 +531,58 @@ impl FormatStorage {
         }
     }
 
-    /// A field whose type word no width is established for. A descriptor is
-    /// counted too: its type word is what an array of that element type cannot
-    /// be read from.
-    fn note_fields(&mut self, structures: &[lforge_rage9::psin::pso::Structure]) {
-        for structure in structures {
-            for field in &structure.fields {
-                if lforge_rage9::psin::pso::type_width(field.code(), field.upper()).is_none() {
-                    *self.unknown_fields.entry(field.type_word).or_default() += 1;
-                }
+    /// The completeness counts one resource states, by stable category.
+    fn absorb_counts_odrp(&mut self, counts: &lforge_core::odrp::Counts) {
+        self.unresolved += u64::from(counts.unresolved_references);
+        self.undecoded_containers += counts.undecoded_containers as u64;
+        self.arrays += counts.arrays as u64;
+        self.arrays_decoded += counts.arrays_decoded as u64;
+        self.arrays_empty_unknown_type += counts.arrays_empty_unknown_type as u64;
+        self.maps += counts.maps as u64;
+        self.maps_decoded += counts.maps_decoded as u64;
+        self.array_elements += counts.array_elements as u64;
+        self.array_elements_kept += counts.array_elements_kept as u64;
+        for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
+            let count = counts.container_faults[kind.index()] as u64;
+            if count > 0 {
+                *self.container_faults.entry(kind.category()).or_default() += count;
             }
+        }
+        self.opaque_pools += counts.opaque_pools as u64;
+        self.truncated_pools += counts.truncated_pools as u64;
+    }
+
+    /// The completeness counts one document states, by stable category.
+    fn absorb_counts(&mut self, counts: &lforge_core::pso::Counts) {
+        self.unresolved += counts.unresolved_references as u64;
+        self.undecoded_containers += counts.undecoded_containers as u64;
+        self.arrays += counts.arrays as u64;
+        self.arrays_decoded += counts.arrays_decoded as u64;
+        self.arrays_empty_unknown_type += counts.arrays_empty_unknown_type as u64;
+        self.maps += counts.maps as u64;
+        self.maps_decoded += counts.maps_decoded as u64;
+        self.array_elements += counts.array_elements as u64;
+        self.array_elements_kept += counts.array_elements_kept as u64;
+        for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
+            let count = counts.container_faults[kind.index()] as u64;
+            if count > 0 {
+                *self.container_faults.entry(kind.category()).or_default() += count;
+            }
+        }
+        self.opaque_pools += counts.opaque_pools as u64;
+        self.truncated_pools += counts.truncated_pools as u64;
+        if counts.truncated {
+            self.truncated_documents += 1;
+        }
+    }
+
+    /// The values a document's records hold whose type its decoder could not
+    /// read, by complete type word and reason. Counted from the decoded values,
+    /// not from the schema: a structure field has no width and is still read
+    /// whole.
+    fn note_fields(&mut self, words: BTreeMap<(u32, &'static str), usize>) {
+        for ((word, category), count) in words {
+            *self.unknown_fields.entry((word, category)).or_default() += count as u64;
         }
     }
 }
@@ -543,6 +605,7 @@ fn storage_json(storage: &StorageReport) -> Json {
                         "type": format!("0x{id:08X}"),
                         "blocks": entry.blocks,
                         "lengths": lengths,
+                        "categories": entry.categories,
                         "reasons": entry.reasons,
                         "examples": entry.examples,
                     })
@@ -551,11 +614,12 @@ fn storage_json(storage: &StorageReport) -> Json {
             let unknown: Vec<Json> = data
                 .unknown_fields
                 .iter()
-                .map(|(word, count)| {
+                .map(|((word, category), count)| {
                     json!({
                         "typeWord": format!("0x{word:08X}"),
                         "code": format!("0x{:04X}", word & 0xffff),
                         "qualifier": format!("0x{:04X}", word >> 16),
+                        "category": category,
                         "fields": count,
                     })
                 })
@@ -569,6 +633,14 @@ fn storage_json(storage: &StorageReport) -> Json {
                     "unsupportedBlocks": data.unsupported,
                     "unresolvedReferences": data.unresolved,
                     "undecodedContainers": data.undecoded_containers,
+                    "containerFaults": data.container_faults,
+                    "arrays": data.arrays,
+                    "arraysDecoded": data.arrays_decoded,
+                    "arraysEmptyUnknownType": data.arrays_empty_unknown_type,
+                    "maps": data.maps,
+                    "mapsDecoded": data.maps_decoded,
+                    "arrayElements": data.array_elements,
+                    "arrayElementsKept": data.array_elements_kept,
                     "opaquePools": data.opaque_pools,
                     "truncatedPools": data.truncated_pools,
                     "truncatedDocuments": data.truncated_documents,

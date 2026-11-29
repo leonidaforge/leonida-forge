@@ -597,7 +597,7 @@ fn an_unknown_block_type_is_partial() {
     assert_eq!(document.unsupported_blocks, 1);
     assert!(
         document.blocks.iter().any(|block| match &block.content {
-            Content::Unsupported(reason) => reason.contains("9999"),
+            Content::Unsupported { reason, .. } => reason.contains("9999"),
             _ => false,
         }),
         "{:?}",
@@ -752,7 +752,8 @@ fn a_pool_that_is_not_whole_elements_is_partial() {
     let document = decode(&system, &graphics).expect("a document");
     assert_eq!(document.unsupported_blocks, 1);
     assert_eq!(document.status(), "partial");
-    let Some(Content::Unsupported(reason)) = document.blocks.get(1).map(|b| &b.content) else {
+    let Some(Content::Unsupported { reason, .. }) = document.blocks.get(1).map(|b| &b.content)
+    else {
         panic!("the block is kept as unsupported: {:?}", document.blocks);
     };
     assert!(reason.contains("not whole"), "{reason}");
@@ -773,7 +774,8 @@ fn a_text_pool_without_a_final_nul_is_partial() {
     let document = decode(&system, &graphics).expect("a document");
     assert_eq!(document.unsupported_blocks, 1);
     assert_eq!(document.status(), "partial");
-    let Some(Content::Unsupported(reason)) = document.blocks.get(1).map(|b| &b.content) else {
+    let Some(Content::Unsupported { reason, .. }) = document.blocks.get(1).map(|b| &b.content)
+    else {
         panic!("the block is kept as unsupported");
     };
     assert!(reason.contains("NUL"), "{reason}");
@@ -862,7 +864,7 @@ fn an_element_pool_of_an_established_width_is_read() {
 #[test]
 fn a_pool_whose_length_contradicts_its_width_names_the_length() {
     let document = block_content(Builder::new().block(pool(0x31, vec![0u8; 17])));
-    let Content::Unsupported(reason) = &document.blocks[0].content else {
+    let Content::Unsupported { reason, .. } = &document.blocks[0].content else {
         panic!("not unsupported");
     };
     assert!(reason.contains("not whole 16-byte elements"), "{reason}");

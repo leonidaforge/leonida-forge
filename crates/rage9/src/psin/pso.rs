@@ -218,6 +218,9 @@ pub enum WidthEvidence {
     Verified,
     /// The field type table assigns this code the same width.
     FieldWidth,
+    /// The target block's own type is a pool type this decoder already reads
+    /// at this stride, and the element type states no width of its own.
+    PoolType,
     /// Only the divisor of every stored block length supports this width.
     Divisor,
 }
@@ -227,6 +230,7 @@ impl WidthEvidence {
         match self {
             WidthEvidence::Verified => "verified",
             WidthEvidence::FieldWidth => "fieldWidth",
+            WidthEvidence::PoolType => "poolType",
             WidthEvidence::Divisor => "divisor",
         }
     }
@@ -254,6 +258,17 @@ pub enum PoolRefusal {
     TooManyElements,
 }
 
+impl PoolRefusal {
+    /// The stable category, for aggregation.
+    pub fn category(&self) -> &'static str {
+        match self {
+            PoolRefusal::NoWidth => "no_element_width",
+            PoolRefusal::NotWholeElements { .. } => "not_whole_elements",
+            PoolRefusal::TooManyElements => "too_many_elements",
+        }
+    }
+}
+
 impl fmt::Display for PoolRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -265,6 +280,114 @@ impl fmt::Display for PoolRefusal {
             PoolRefusal::TooManyElements => {
                 f.write_str("the element count overflows a 32-bit count")
             }
+        }
+    }
+}
+
+/// Why an array's elements, or a map's entries, were not read.
+///
+/// [`ContainerFaultKind`] is the stable category a report aggregates by;
+/// `detail` carries the numbers of the one occurrence, which no two
+/// occurrences need share. A report MUST NOT group by `detail`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerFault {
+    pub kind: ContainerFaultKind,
+    pub detail: String,
+}
+
+impl ContainerFault {
+    pub fn new(kind: ContainerFaultKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    /// The stable category, for aggregation.
+    pub fn category(&self) -> &'static str {
+        self.kind.category()
+    }
+}
+
+impl fmt::Display for ContainerFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.kind.category(), self.detail)
+    }
+}
+
+/// The stable category of a [`ContainerFault`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerFaultKind {
+    /// The header states elements and its reference word is zero.
+    NullReference,
+    /// The reference names a block the block table does not hold.
+    BlockOutsideTable,
+    /// The offset the reference states lies past the target block.
+    OffsetPastBlock,
+    /// The element, key or value descriptor index names no descriptor field.
+    DescriptorMissing,
+    /// The element type has no established width and no reader.
+    ElementTypeUndecoded,
+    /// The element descriptor names no structure the schema defines once.
+    ElementStructureUnknown,
+    /// The count the descriptor states does not fit the target block at the
+    /// established element width.
+    SpanPastBlock,
+    /// The span's offset is not on an element boundary of its stride.
+    OffsetMisaligned,
+    /// The target block holds something other than what the descriptor names.
+    TargetTypeMismatch,
+    /// The two length words differ where every observed header states them
+    /// equal.
+    LengthCapacityDiffer,
+    /// The word after the lengths is not zero.
+    TrailingWordNonZero,
+    /// A read limit refused the read.
+    BudgetRefused,
+}
+
+impl ContainerFaultKind {
+    /// Every category, in the order a report lists them.
+    pub const ALL: [ContainerFaultKind; ContainerFaultKind::COUNT] = [
+        ContainerFaultKind::NullReference,
+        ContainerFaultKind::BlockOutsideTable,
+        ContainerFaultKind::OffsetPastBlock,
+        ContainerFaultKind::DescriptorMissing,
+        ContainerFaultKind::ElementTypeUndecoded,
+        ContainerFaultKind::ElementStructureUnknown,
+        ContainerFaultKind::SpanPastBlock,
+        ContainerFaultKind::OffsetMisaligned,
+        ContainerFaultKind::TargetTypeMismatch,
+        ContainerFaultKind::LengthCapacityDiffer,
+        ContainerFaultKind::TrailingWordNonZero,
+        ContainerFaultKind::BudgetRefused,
+    ];
+
+    /// How many categories there are.
+    pub const COUNT: usize = 12;
+
+    /// The index of this category in [`ContainerFaultKind::ALL`].
+    pub fn index(self) -> usize {
+        ContainerFaultKind::ALL
+            .iter()
+            .position(|kind| *kind == self)
+            .expect("every category is listed")
+    }
+
+    pub fn category(self) -> &'static str {
+        match self {
+            ContainerFaultKind::NullReference => "null_reference",
+            ContainerFaultKind::BlockOutsideTable => "block_outside_table",
+            ContainerFaultKind::OffsetPastBlock => "offset_past_block",
+            ContainerFaultKind::DescriptorMissing => "descriptor_missing",
+            ContainerFaultKind::ElementTypeUndecoded => "element_type_undecoded",
+            ContainerFaultKind::ElementStructureUnknown => "element_structure_unknown",
+            ContainerFaultKind::SpanPastBlock => "span_past_block",
+            ContainerFaultKind::OffsetMisaligned => "offset_misaligned",
+            ContainerFaultKind::TargetTypeMismatch => "target_type_mismatch",
+            ContainerFaultKind::LengthCapacityDiffer => "length_capacity_differ",
+            ContainerFaultKind::TrailingWordNonZero => "trailing_word_non_zero",
+            ContainerFaultKind::BudgetRefused => "budget_refused",
         }
     }
 }
@@ -368,7 +491,7 @@ pub fn element_count(content: &Content) -> usize {
         Content::ArrayHeaders { headers, .. } => headers.len(),
         Content::Records { records, .. } => records.len(),
         Content::Pool { entries, .. } => entries.len(),
-        Content::Unsupported(_) => 0,
+        Content::Unsupported { .. } => 0,
     }
 }
 
@@ -446,6 +569,248 @@ fn array_headers(bytes: &[u8]) -> Result<Vec<ArrayHeader>, String> {
         });
     }
     Ok(headers)
+}
+
+/// The width an array's elements are read at, and what the width rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElementStride {
+    pub width: u32,
+    pub evidence: WidthEvidence,
+    /// Whether the element descriptor's own type states the width. When it
+    /// does not, the width is the target block's.
+    pub from_descriptor: bool,
+}
+
+/// The stride an element descriptor's elements have in a block of `block_id`.
+///
+/// The descriptor's own type comes first: it is what the schema states the
+/// elements are, and reading them at any other width would contradict the
+/// field record. The target block's own type is the fallback, and either
+/// candidate has to fit the span the header states — `wanted` elements from
+/// the start of `available` bytes — so a width that would read past the block
+/// is never chosen. A stride is never inferred from `available` divided by
+/// `wanted`: that equation has a solution for every divisor, and the block's
+/// length is not evidence of the element size.
+pub fn element_stride(
+    word: u32,
+    block_id: u32,
+    wanted: usize,
+    available: usize,
+) -> Result<ElementStride, ContainerFault> {
+    let code = word as u16;
+    let upper = (word >> 16) as u16;
+    let fits = |width: u32| {
+        width > 0
+            && (wanted as u64)
+                .checked_mul(u64::from(width))
+                .is_some_and(|bytes| bytes <= available as u64)
+    };
+    let stated = type_width(code, upper);
+    if let Some(width) = stated
+        && fits(width)
+    {
+        return Ok(ElementStride {
+            width,
+            evidence: WidthEvidence::FieldWidth,
+            from_descriptor: true,
+        });
+    }
+    // The descriptor's width does not explain the span the header states. The
+    // target block's own type may: a `0x4d` pool is four bytes an element even
+    // where a `0x4d` field is eight.
+    if let Some(width) = pool_element_width(block_id)
+        && fits(width.width)
+    {
+        return Ok(ElementStride {
+            width: width.width,
+            evidence: width.evidence,
+            from_descriptor: false,
+        });
+    }
+    if let Some(width) = PoolKind::of(block_id).and_then(|kind| kind.stride())
+        && fits(width as u32)
+    {
+        return Ok(ElementStride {
+            width: width as u32,
+            evidence: WidthEvidence::PoolType,
+            from_descriptor: false,
+        });
+    }
+    // Neither width explains the count. The span is then shorter than the
+    // header says, which is a truncated read rather than a different layout:
+    // the descriptor's width still stands and the caller reports how many
+    // elements the block actually holds.
+    if let Some(width) = stated {
+        return Ok(ElementStride {
+            width,
+            evidence: WidthEvidence::FieldWidth,
+            from_descriptor: true,
+        });
+    }
+    if let Some(width) = pool_element_width(block_id) {
+        return Ok(ElementStride {
+            width: width.width,
+            evidence: width.evidence,
+            from_descriptor: false,
+        });
+    }
+    if let Some(width) = PoolKind::of(block_id).and_then(|kind| kind.stride()) {
+        return Ok(ElementStride {
+            width: width as u32,
+            evidence: WidthEvidence::PoolType,
+            from_descriptor: false,
+        });
+    }
+    Err(ContainerFault::new(
+        ContainerFaultKind::ElementTypeUndecoded,
+        format!(
+            "the element descriptor's type {code:#x} has no established width and block {block_id:#010x} establishes none"
+        ),
+    ))
+}
+
+/// Reads `wanted` elements of `word` from `bytes`, which start at the span's
+/// offset inside the target block, and returns at most `limit` of them.
+///
+/// The elements are read at the stride [`element_stride`] establishes. A type
+/// whose reader consumes exactly that stride is read as values; every other
+/// type keeps its bytes at that stride, so the element count is established
+/// and the element value is not claimed.
+pub fn read_span_elements(
+    bytes: &[u8],
+    word: u32,
+    block_id: u32,
+    wanted: usize,
+    limit: usize,
+    auxiliary: u32,
+    bind: &mut dyn FnMut(u64) -> Reference,
+) -> Result<ArrayElements, ContainerFault> {
+    let stride = element_stride(word, block_id, wanted, bytes.len())?;
+    // A span shorter than the header states is read as far as it goes; the
+    // caller sees a shorter element list than the count and reports it.
+    let available = bytes.len() / stride.width as usize;
+    let count = wanted.min(available).min(limit);
+    read_elements(bytes, word, &stride, count, auxiliary, bind)
+}
+
+/// The elements a span holds, at an established stride.
+fn read_elements(
+    bytes: &[u8],
+    word: u32,
+    stride: &ElementStride,
+    count: usize,
+    auxiliary: u32,
+    bind: &mut dyn FnMut(u64) -> Reference,
+) -> Result<ArrayElements, ContainerFault> {
+    let width = stride.width as usize;
+    let Some(body) = count.checked_mul(width).and_then(|len| bytes.get(..len)) else {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::SpanPastBlock,
+            format!(
+                "{count} elements of {width} bytes leave the {} bytes the span reaches",
+                bytes.len()
+            ),
+        ));
+    };
+    let code = word as u16;
+    let upper = (word >> 16) as u16;
+    if code == TYPE_REFERENCE && width == 8 {
+        let mut links = Vec::with_capacity(count);
+        for chunk in body.as_chunks::<8>().0 {
+            links.push(bind(u64::from_le_bytes(*chunk)));
+        }
+        return Ok(ArrayElements::Reference { links });
+    }
+    if code == TYPE_HASH32 && width == 4 {
+        return Ok(ArrayElements::Hash32 {
+            values: read_words(body, 0, count),
+        });
+    }
+    if (code == TYPE_ENUM32 && width == 4) || (code == TYPE_ENUM8 && width == 1) {
+        let values = (0..count)
+            .map(|index| {
+                let at = index * width;
+                if width == 1 {
+                    u32::from(body[at])
+                } else {
+                    u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"))
+                }
+            })
+            .collect();
+        return Ok(ArrayElements::Enum32 {
+            enumeration: auxiliary,
+            values,
+        });
+    }
+    if value_reader_width(code, upper) == Some(stride.width) {
+        let mut values = Vec::with_capacity(count);
+        for chunk in body.chunks_exact(width) {
+            match read_scalar(chunk, 0, code, upper) {
+                Some(value) => values.push(value),
+                None => {
+                    return Ok(ArrayElements::Kept {
+                        code,
+                        width: stride.width,
+                        evidence: stride.evidence,
+                        bytes: body.to_vec(),
+                    });
+                }
+            }
+        }
+        return Ok(ArrayElements::Scalars { code, values });
+    }
+    Ok(ArrayElements::Kept {
+        code,
+        width: stride.width,
+        evidence: stride.evidence,
+        bytes: body.to_vec(),
+    })
+}
+
+/// The bytes a scalar reader consumes for a code, when it has one.
+///
+/// This is the width [`read_scalar`] reads, and the two MUST agree: a field or
+/// an element is only read as a value when the bytes the reader consumes are
+/// exactly the bytes its width covers.
+fn value_reader_width(code: u16, upper: u16) -> Option<u32> {
+    Some(match code {
+        TYPE_BOOL | TYPE_I8 | TYPE_U8 => 1,
+        TYPE_I16 | TYPE_U16 | TYPE_F16 => 2,
+        TYPE_U32 | TYPE_I32 | TYPE_F32 | TYPE_HASH32 => 4,
+        TYPE_U64 | TYPE_HASH64 => 8,
+        TYPE_ID64 if upper == 5 => 8,
+        TYPE_VEC3_12 => 12,
+        TYPE_VEC3_16 | TYPE_VEC4 => 16,
+        _ => return None,
+    })
+}
+
+/// Reads elements stored inside the record that declares them: an inline
+/// array's bytes are the field's own storage, so the descriptor's width is the
+/// only width in play.
+pub fn read_inline_elements(
+    bytes: &[u8],
+    word: u32,
+    count: usize,
+    limit: usize,
+    auxiliary: u32,
+    bind: &mut dyn FnMut(u64) -> Reference,
+) -> Result<ArrayElements, ContainerFault> {
+    let code = word as u16;
+    let upper = (word >> 16) as u16;
+    let Some(width) = type_width(code, upper) else {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::ElementTypeUndecoded,
+            format!("the element descriptor's type {code:#x} has no established width"),
+        ));
+    };
+    let stride = ElementStride {
+        width,
+        evidence: WidthEvidence::FieldWidth,
+        from_descriptor: true,
+    };
+    let read = count.min(limit);
+    read_elements(bytes, word, &stride, read, auxiliary, bind)
 }
 
 /// The element width a block's own type establishes, so a span into that block
@@ -786,6 +1151,21 @@ impl Enumeration {
     }
 }
 
+/// The bytes a bit set's field occupies.
+///
+/// The qualifier is the declared bit count, and the storage is that count in
+/// 32-bit words. Every observed bit set declares 1 to 32 bits and occupies four
+/// bytes, which is what the field extents say of 358,775 values across 24
+/// distinct counts; a larger count is sized by the same rule, which no observed
+/// value exercises. A qualifier of zero declares no count, and the field's own
+/// extent bounds the read.
+pub fn bitset_width(upper: u16) -> Option<u32> {
+    match upper {
+        0 => None,
+        bits => Some(u32::from(bits).div_ceil(32) * 4),
+    }
+}
+
 /// A scalar with an established width and meaning.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scalar {
@@ -916,11 +1296,18 @@ pub enum Resolution {
 pub struct Span {
     pub word: u64,
     pub resolution: Resolution,
+    /// The count word: the element count of an array, the entry count of a map.
     pub count: u32,
-    /// The second length word. Equal to `count` in every observed container.
+    /// The second length word. Equal to `count` in every observed array; a
+    /// `0x75` map states its bucket count here, so the two words differ there
+    /// and must not be conflated.
     pub capacity: u32,
-    /// The word after the lengths. Zero in every observed container.
+    /// The word after the lengths of a `0x52` array or a `0x71` map. Zero in
+    /// every observed header.
     pub tail: u32,
+    /// The leading word of a `0x71` map, which is one in every observed map.
+    /// `None` for the layouts that have no leading word.
+    pub leading: Option<u64>,
 }
 
 /// One element of a structure array: a whole record, not expanded.
@@ -957,6 +1344,64 @@ pub enum ArrayElements {
         enumeration: u32,
         values: Vec<u32>,
     },
+    /// Elements whose stride is established and whose values are not: the
+    /// bytes are kept at that stride, so the element count is stated and no
+    /// element value is claimed.
+    Kept {
+        code: u16,
+        width: u32,
+        evidence: WidthEvidence,
+        bytes: Vec<u8>,
+    },
+    /// A container read to its full extent that holds nothing: its count is
+    /// zero, so no element value exists to read, whatever the element
+    /// descriptor's type is. The type word is kept, so an element type this
+    /// decoder does not interpret stays visible instead of being reported as a
+    /// value that was missed.
+    Empty {
+        word: u32,
+    },
+}
+
+impl ArrayElements {
+    /// How many elements were read.
+    pub fn len(&self) -> usize {
+        match self {
+            ArrayElements::Structure { links, .. } => links.len(),
+            ArrayElements::Records { records } => records.len(),
+            ArrayElements::Reference { links } => links.len(),
+            ArrayElements::Hash32 { values } => values.len(),
+            ArrayElements::Scalars { values, .. } => values.len(),
+            ArrayElements::Enum32 { values, .. } => values.len(),
+            ArrayElements::Kept { bytes, width, .. } => {
+                if *width == 0 {
+                    0
+                } else {
+                    bytes.len() / *width as usize
+                }
+            }
+            ArrayElements::Empty { .. } => 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// `structure`, `records`, `reference`, `hash32`, `scalars`, `enum32` or
+    /// `kept`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ArrayElements::Structure { .. } => "structure",
+            ArrayElements::Records { .. } => "records",
+            ArrayElements::Reference { .. } => "reference",
+            ArrayElements::Hash32 { .. } => "hash32",
+            ArrayElements::Scalars { .. } => "scalars",
+            ArrayElements::Enum32 { .. } => "enum32",
+            ArrayElements::Kept { .. } => "kept",
+            ArrayElements::Empty { .. } => "empty",
+        }
+    }
 }
 
 /// One array and what it resolved to.
@@ -965,7 +1410,7 @@ pub struct ArrayValue {
     pub span: Span,
     /// The index of the element descriptor in the owning structure's fields.
     pub descriptor: u16,
-    pub elements: Result<ArrayElements, String>,
+    pub elements: Result<ArrayElements, ContainerFault>,
 }
 
 /// A map and the entry records its reference points at.
@@ -977,16 +1422,19 @@ pub struct MapValue {
     /// The index of the value descriptor.
     pub value_descriptor: u16,
     /// The entry structure and its records, or why they could not be read.
-    pub entries: Result<(u32, Vec<Record>), String>,
+    pub entries: Result<(u32, Vec<Record>), ContainerFault>,
 }
 
 /// One bit set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Bitset {
-    /// The first 8 bytes, which hold the bits.
+    /// The bits, read from as many bytes as the field occupies.
     pub bits: u64,
     /// The declared bit count, when the type word states one.
     pub bit_count: Option<u16>,
+    /// The bytes the bits were stored in: four to a group of up to 32 declared
+    /// bits.
+    pub width: u32,
     pub enumeration: u32,
 }
 
@@ -1033,12 +1481,15 @@ pub enum Value {
         upper: u16,
         auxiliary: u32,
     },
-    /// A field whose type has no established width. The bytes of the storage
-    /// the schema implies are kept.
+    /// A field whose type this decoder does not read. The bytes of the storage
+    /// the schema implies are kept, and `category` says why the value was not
+    /// read: `no_established_width`, `storage_narrower_than_type`,
+    /// `field_past_record` or `inline_array_not_decoded`.
     Unresolved {
         code: u16,
         upper: u16,
         auxiliary: u32,
+        category: &'static str,
         raw: Vec<u8>,
     },
 }
@@ -1152,7 +1603,24 @@ pub enum Content {
     },
     /// The type names no structure and no known pool, or the block cannot be
     /// divided into records of its structure.
-    Unsupported(String),
+    ///
+    /// `category` is the stable key a report aggregates by; `reason` carries the
+    /// numbers of the one occurrence, which no two occurrences need share.
+    Unsupported {
+        category: &'static str,
+        reason: String,
+    },
+}
+
+impl Content {
+    /// A block this decoder did not read, with the stable category of the
+    /// refusal and the text of the one occurrence.
+    pub fn unsupported(category: &'static str, reason: impl Into<String>) -> Self {
+        Content::Unsupported {
+            category,
+            reason: reason.into(),
+        }
+    }
 }
 
 /// One stored array header: a count, the same capacity, and the reference the
@@ -1200,6 +1668,10 @@ pub struct Document {
     pub enums: Vec<Enumeration>,
     pub blocks: Vec<Block>,
     pub header: Option<Header>,
+    /// Whether a read limit cut the document short. A block, a pool, an array
+    /// or a map with fewer values than it states is not a complete read, and
+    /// the document says so here as well as in its notes.
+    pub truncated: bool,
     /// What does not add up and what was not decoded.
     pub issues: Vec<String>,
 }
@@ -1294,7 +1766,7 @@ impl Document {
                 Content::ArrayHeaders { total, headers, .. } => {
                     short |= headers.len() < *total as usize;
                 }
-                Content::Unsupported(_) => unsupported += 1,
+                Content::Unsupported { .. } => unsupported += 1,
                 Content::Words { .. } => {}
             }
         }
@@ -1423,16 +1895,18 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
                 id,
                 offset,
                 len,
-                content: Content::Unsupported("not decoded".into()),
+                content: Content::unsupported("not_decoded", "not decoded"),
             })
             .collect(),
         header,
+        truncated: false,
         issues,
     };
     let mut budget = Budget {
         limits,
         nodes: 0,
         truncated: Vec::new(),
+        issues: Vec::new(),
     };
     let mut contents = Vec::with_capacity(document.blocks.len());
     for block in &document.blocks {
@@ -1449,7 +1923,9 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
     for (block, content) in document.blocks.iter_mut().zip(contents) {
         block.content = content;
     }
+    document.truncated = !budget.truncated.is_empty();
     document.issues.append(&mut budget.truncated);
+    document.issues.append(&mut budget.issues);
     if document.header_matches() == Some(false) {
         let header = document.header.expect("checked");
         document.issues.push(format!(
@@ -1654,6 +2130,9 @@ struct Budget {
     limits: Limits,
     nodes: usize,
     truncated: Vec<String>,
+    /// Anything else the read found and did not hide: a field whose storage is
+    /// narrower than its type, an overlap, a descriptor that does not fit.
+    issues: Vec<String>,
 }
 
 impl Budget {
@@ -1681,6 +2160,11 @@ impl Budget {
     fn note_truncated(&mut self, what: String) {
         self.truncated.push(what);
     }
+
+    /// Records something the read found that is not a truncation.
+    fn note(&mut self, what: String) {
+        self.issues.push(what);
+    }
 }
 
 fn read_block(
@@ -1698,18 +2182,25 @@ fn read_block(
         .ok_or_else(|| malformed(format!("the block at {offset:#x} runs past the payload")))?;
     if let Some(structure) = document.structure(id) {
         if structure.size == 0 {
-            return Ok(Content::Unsupported(format!(
-                "block {index} ({id:#010x}): the structure's record size is zero"
-            )));
+            return Ok(Content::unsupported(
+                "zero_record_size",
+                format!("block {index} ({id:#010x}): the structure's record size is zero"),
+            ));
         }
         if !len.is_multiple_of(structure.size) {
-            return Ok(Content::Unsupported(format!(
-                "block {index} of type {id:#010x}: the block's {len} bytes are not a whole number of {} byte records",
-                structure.size
-            )));
+            return Ok(Content::unsupported(
+                "not_whole_records",
+                format!(
+                    "block {index} of type {id:#010x}: the block's {len} bytes are not a whole number of {} byte records",
+                    structure.size
+                ),
+            ));
         }
         let total = len / structure.size;
-        let decoded = total.min(budget.limits.records as u32);
+        // A block is cut by the budget that is left, so a document whose
+        // earlier values used it reports a truncated block instead of failing
+        // whole.
+        let decoded = total.min(budget.remaining().min(budget.limits.records) as u32);
         budget.spend(decoded as usize)?;
         if decoded < total {
             budget.note_truncated(format!(
@@ -1757,7 +2248,7 @@ fn read_block(
                 let decoded = element_count(&content);
                 budget.spend(decoded)?;
                 if let Some(note) = note {
-                    budget.note_truncated(format!(
+                    budget.note(format!(
                         "block {index} ({id:#010x}) was kept as stored: {note}"
                     ));
                 }
@@ -1769,9 +2260,10 @@ fn read_block(
                 return Ok(content);
             }
             Err(refusal) => {
-                return Ok(Content::Unsupported(format!(
-                    "block {index} of type {id:#010x}: {refusal}"
-                )));
+                return Ok(Content::unsupported(
+                    refusal.category(),
+                    format!("block {index} of type {id:#010x}: {refusal}"),
+                ));
             }
         }
     };
@@ -1781,16 +2273,17 @@ fn read_block(
             total,
             entries,
         }),
-        TypedPool::Refused(reason) => Ok(Content::Unsupported(format!(
-            "block {index} of type {id:#010x}: {reason}"
-        ))),
+        TypedPool::Refused(category, reason) => Ok(Content::unsupported(
+            category,
+            format!("block {index} of type {id:#010x}: {reason}"),
+        )),
     }
 }
 
 /// What a typed pool's own bytes yielded, or why they did not divide into it.
 enum TypedPool {
     Entries(u32, Vec<PoolEntry>),
-    Refused(String),
+    Refused(&'static str, String),
 }
 
 fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<TypedPool, Error> {
@@ -1806,6 +2299,7 @@ fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<Type
             // The bytes are kept as stored. Reading them as text would be a
             // claim the block does not support.
             return Ok(TypedPool::Refused(
+                "text_not_printable",
                 "the block does not hold NUL-terminated printable ASCII text".to_string(),
             ));
         }
@@ -1829,10 +2323,13 @@ fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<Type
     }
     let stride = kind.stride().expect("a sized pool has a stride");
     if !bytes.len().is_multiple_of(stride) {
-        return Ok(TypedPool::Refused(format!(
-            "the block's {} bytes are not a whole number of {stride} byte elements",
-            bytes.len()
-        )));
+        return Ok(TypedPool::Refused(
+            "not_whole_elements",
+            format!(
+                "the block's {} bytes are not a whole number of {stride} byte elements",
+                bytes.len()
+            ),
+        ));
     }
     let total = bytes.len() / stride;
     let count = total.min(budget.limits.elements);
@@ -1902,7 +2399,7 @@ fn read_record(
     for field in &structure.fields {
         let extent = structure.extent(field);
         let value = read_value(
-            payload, document, structure, field, at, budget, active, depth,
+            payload, document, structure, field, extent, at, budget, active, depth,
         )?;
         fields.push(FieldValue {
             field: *field,
@@ -1924,6 +2421,7 @@ fn read_value(
     document: &Document,
     structure: &Structure,
     field: &Field,
+    extent: Option<u32>,
     record_at: u32,
     budget: &mut Budget,
     active: &mut Vec<(u32, u32)>,
@@ -1933,18 +2431,6 @@ fn read_value(
         .checked_add(field.offset)
         .ok_or_else(|| malformed("a field offset overflows"))?;
     let code = field.code();
-    let unresolved = |width: usize| -> Value {
-        let end = (start as usize).saturating_add(width.min(structure.size as usize));
-        Value::Unresolved {
-            code,
-            upper: field.upper(),
-            auxiliary: field.auxiliary,
-            raw: payload
-                .get(start as usize..end)
-                .unwrap_or_default()
-                .to_vec(),
-        }
-    };
     if field.is_descriptor() {
         return Ok(Value::Descriptor {
             code,
@@ -1952,31 +2438,87 @@ fn read_value(
             auxiliary: field.auxiliary,
         });
     }
-    // A type with no established width still reports the bytes its extent
-    // implies.
-    let unknown_type = || {
-        let width = field
-            .width()
-            .or_else(|| structure.extent(field))
-            .unwrap_or(0) as usize;
-        unresolved(width)
+    let Some(extent) = extent else {
+        // A field whose offset lies outside the record has no storage of its
+        // own. Reading from the offset would take the next record's bytes.
+        budget.note(format!(
+            "field {:#010x} of structure {:#010x} starts at {} and the record is {} bytes",
+            field.name, structure.name, field.offset, structure.size
+        ));
+        return Ok(Value::Unresolved {
+            code,
+            upper: field.upper(),
+            auxiliary: field.auxiliary,
+            category: "field_past_record",
+            raw: Vec::new(),
+        });
+    };
+    let unresolved = |width: u32| -> Value {
+        let len = width.min(extent) as usize;
+        Value::Unresolved {
+            code,
+            upper: field.upper(),
+            auxiliary: field.auxiliary,
+            category: "no_established_width",
+            raw: payload
+                .get(start as usize..start as usize + len)
+                .unwrap_or_default()
+                .to_vec(),
+        }
+    };
+    // A field whose type is wider than its storage keeps the bytes it has, and
+    // says which of the two contradicting facts it reports.
+    let narrow = |width: u32| -> Value {
+        let len = width.min(extent) as usize;
+        Value::Unresolved {
+            code,
+            upper: field.upper(),
+            auxiliary: field.auxiliary,
+            category: "storage_narrower_than_type",
+            raw: payload
+                .get(start as usize..start as usize + len)
+                .unwrap_or_default()
+                .to_vec(),
+        }
+    };
+    // A field may not read past the storage the schema gives it: the next
+    // field's bytes are not this field's. A read whose width does not fit is
+    // reported and keeps the bytes its extent covers.
+    let bounded = |width: u32, budget: &mut Budget| -> bool {
+        if width <= extent {
+            return true;
+        }
+        budget.note(format!(
+            "field {:#010x} of structure {:#010x}: its type needs {width} bytes and its storage is {extent}",
+            field.name, structure.name
+        ));
+        false
     };
     match code {
         TYPE_STRUCTURE => {
             let Some(target) = document.structure(field.auxiliary) else {
-                return Ok(unknown_type());
+                return Ok(unresolved(extent));
             };
-            if target.size == 0 {
-                return Ok(unknown_type());
+            if target.size == 0 || !bounded(target.size, budget) {
+                return Ok(unresolved(extent));
             }
             let record = read_record(payload, document, target, start, budget, active, depth + 1)?;
             Ok(Value::Structure(Box::new(record)))
         }
-        TYPE_REFERENCE => match read_u64(payload, start) {
-            Some(raw) => Ok(Value::Reference(bind_reference(document, raw))),
-            None => Ok(unresolved(8)),
-        },
+        TYPE_REFERENCE => {
+            if !bounded(8, budget) {
+                return Ok(narrow(8));
+            }
+            match read_u64(payload, start) {
+                Some(raw) => Ok(Value::Reference(bind_reference(document, raw))),
+                None => Ok(unresolved(8)),
+            }
+        }
         TYPE_ARRAY | TYPE_ARRAY_LENGTH_FIRST | TYPE_MAP | TYPE_MAP_LENGTH_FIRST => {
+            let width = field.width().unwrap_or(0);
+            if !bounded(width, budget) {
+                return Ok(narrow(width));
+            }
             match read_span(payload, start, code) {
                 Some(words) if matches!(code, TYPE_ARRAY | TYPE_ARRAY_LENGTH_FIRST) => {
                     Ok(Value::Array(read_array(
@@ -1986,29 +2528,52 @@ fn read_value(
                 Some(words) => Ok(Value::Map(Box::new(read_map(
                     payload, document, field, words, budget,
                 )))),
-                None => Ok(unresolved(field.width().unwrap_or(0) as usize)),
+                None => Ok(unresolved(width)),
             }
         }
-        TYPE_BITSET => match read_u64(payload, start) {
-            Some(bits) => Ok(Value::Bitset(Bitset {
-                bits,
-                bit_count: match field.upper() {
-                    0 => None,
-                    count => Some(count),
-                },
-                enumeration: field.auxiliary,
-            })),
-            None => Ok(unresolved(16)),
-        },
-        TYPE_STRING => match payload.get(start as usize..start as usize + 16) {
-            Some(bytes) => Ok(Value::TextSlot {
-                raw: bytes.try_into().expect("16 bytes"),
-            }),
-            None => Ok(unresolved(16)),
-        },
-        TYPE_INLINE_ARRAY => read_inline_array(payload, document, structure, field, start, budget),
+        TYPE_BITSET => {
+            let width = bitset_width(field.upper()).unwrap_or(16);
+            if !bounded(width, budget) {
+                return Ok(narrow(width));
+            }
+            let read = width.min(8) as usize;
+            match payload.get(start as usize..start as usize + read) {
+                Some(bytes) => {
+                    let mut word = [0u8; 8];
+                    word[..read].copy_from_slice(bytes);
+                    Ok(Value::Bitset(Bitset {
+                        bits: u64::from_le_bytes(word),
+                        bit_count: match field.upper() {
+                            0 => None,
+                            count => Some(count),
+                        },
+                        width,
+                        enumeration: field.auxiliary,
+                    }))
+                }
+                None => Ok(unresolved(read as u32)),
+            }
+        }
+        TYPE_STRING => {
+            if !bounded(16, budget) {
+                return Ok(narrow(16));
+            }
+            match payload.get(start as usize..start as usize + 16) {
+                Some(bytes) => Ok(Value::TextSlot {
+                    raw: bytes.try_into().expect("16 bytes"),
+                }),
+                None => Ok(unresolved(16)),
+            }
+        }
+        TYPE_INLINE_ARRAY => read_inline_array(
+            payload, document, structure, field, start, extent, budget, active, depth,
+        ),
         TYPE_ENUM8 | TYPE_ENUM32 => {
-            let width = type_width(code, field.upper()).expect("enum width") as usize;
+            let width = type_width(code, field.upper()).expect("enum width");
+            if !bounded(width, budget) {
+                return Ok(narrow(width));
+            }
+            let width = width as usize;
             match payload.get(start as usize..start as usize + width) {
                 Some(bytes) => {
                     let value = if width == 1 {
@@ -2018,13 +2583,21 @@ fn read_value(
                     };
                     Ok(Value::Enum(enum_match(document, field.auxiliary, value)))
                 }
+                None => Ok(unresolved(width as u32)),
+            }
+        }
+        _ => {
+            let Some(width) = value_reader_width(code, field.upper()) else {
+                return Ok(unresolved(extent));
+            };
+            if !bounded(width, budget) {
+                return Ok(narrow(width));
+            }
+            match read_scalar(payload, start, code, field.upper()) {
+                Some(scalar) => Ok(Value::Scalar(scalar)),
                 None => Ok(unresolved(width)),
             }
         }
-        _ => match read_scalar(payload, start, code, field.upper()) {
-            Some(scalar) => Ok(Value::Scalar(scalar)),
-            None => Ok(unknown_type()),
-        },
     }
 }
 
@@ -2165,38 +2738,46 @@ fn bind_reference(document: &Document, word: u64) -> Reference {
 #[derive(Debug, Clone, Copy)]
 struct HeaderWords {
     reference: u64,
-    count: u16,
-    capacity: u16,
+    count: u32,
+    capacity: u32,
     tail: u32,
+    leading: Option<u64>,
 }
 
+/// The header of an array or a map field, by type code.
+///
+/// `0x5c` and `0x75` store a 32-bit count, then a 32-bit capacity, then the
+/// reference at byte eight. That is the layout a `0x5c` pool element holds and
+/// the layout the resource form reads. Reading the pair as two 16-bit words put
+/// the capacity on the count's high half — always zero for a count below
+/// 65,536 — and the reference four bytes early, so every non-empty value of
+/// these two types read a reference that named no block. `0x52` and `0x71`
+/// keep their own layouts, which the population corroborates.
 fn read_span(payload: &[u8], at: u32, code: u16) -> Option<HeaderWords> {
     let start = at as usize;
     let width = type_width(code, 0)? as usize;
     let bytes = payload.get(start..start + width)?;
     Some(match code {
         TYPE_MAP_LENGTH_FIRST | TYPE_ARRAY_LENGTH_FIRST => HeaderWords {
-            count: u16::from_le_bytes(bytes[0..2].try_into().ok()?),
-            capacity: u16::from_le_bytes(bytes[2..4].try_into().ok()?),
-            reference: u64::from_le_bytes(bytes[4..12].try_into().ok()?),
-            tail: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            count: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            capacity: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            reference: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            tail: 0,
+            leading: None,
         },
-        TYPE_MAP => {
-            if u64::from_le_bytes(bytes[0..8].try_into().ok()?) != 1 {
-                return None;
-            }
-            HeaderWords {
-                reference: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
-                count: u16::from_le_bytes(bytes[16..18].try_into().ok()?),
-                capacity: u16::from_le_bytes(bytes[18..20].try_into().ok()?),
-                tail: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
-            }
-        }
+        TYPE_MAP => HeaderWords {
+            leading: Some(u64::from_le_bytes(bytes[0..8].try_into().ok()?)),
+            reference: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            count: u32::from(u16::from_le_bytes(bytes[16..18].try_into().ok()?)),
+            capacity: u32::from(u16::from_le_bytes(bytes[18..20].try_into().ok()?)),
+            tail: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
+        },
         _ => HeaderWords {
             reference: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
-            count: u16::from_le_bytes(bytes[8..10].try_into().ok()?),
-            capacity: u16::from_le_bytes(bytes[10..12].try_into().ok()?),
+            count: u32::from(u16::from_le_bytes(bytes[8..10].try_into().ok()?)),
+            capacity: u32::from(u16::from_le_bytes(bytes[10..12].try_into().ok()?)),
             tail: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            leading: None,
         },
     })
 }
@@ -2225,19 +2806,123 @@ fn span(document: &Document, words: HeaderWords) -> Span {
     Span {
         word: words.reference,
         resolution: resolve_location(document, words.reference),
-        count: u32::from(words.count),
-        capacity: u32::from(words.capacity),
+        count: words.count,
+        capacity: words.capacity,
         tail: words.tail,
+        leading: words.leading,
     }
 }
 
 /// The target a span names, or why it names none.
-fn spanned(span: Span) -> Result<Location, String> {
+fn spanned(span: Span) -> Result<Location, ContainerFault> {
     match span.resolution {
-        Resolution::Null => Err("the reference is null".to_string()),
-        Resolution::Fault(fault) => Err(fault.text().to_string()),
+        Resolution::Null => Err(ContainerFault::new(
+            ContainerFaultKind::NullReference,
+            "the header names no reference and states elements",
+        )),
+        Resolution::Fault(fault) => {
+            let kind = match fault {
+                ReferenceFault::BlockOutside => ContainerFaultKind::BlockOutsideTable,
+                ReferenceFault::NoStructure => ContainerFaultKind::TargetTypeMismatch,
+                ReferenceFault::NotARecord => ContainerFaultKind::OffsetPastBlock,
+            };
+            Err(ContainerFault::new(
+                kind,
+                format!(
+                    "the reference {:#018x} names no location: {}",
+                    span.word,
+                    fault.text()
+                ),
+            ))
+        }
         Resolution::Located(location) => Ok(location),
     }
+}
+
+/// The descriptor field at `index` of the owning structure.
+fn element_descriptor(structure: &Structure, index: usize) -> Result<&Field, ContainerFault> {
+    structure
+        .fields
+        .get(index)
+        .filter(|descriptor| descriptor.is_descriptor())
+        .ok_or_else(|| {
+            ContainerFault::new(
+                ContainerFaultKind::DescriptorMissing,
+                format!(
+                    "field {index} of structure {:#010x} is not an element descriptor",
+                    structure.name
+                ),
+            )
+        })
+}
+
+/// The elements an empty array holds.
+///
+/// A count of zero means no element value exists to read, so the container is
+/// read to its full extent whatever its element descriptor says. A type this
+/// decoder does not interpret is kept as the word it is, which reports the gap
+/// as a schema gap rather than as a value that was missed.
+pub fn empty_elements(code: u16, descriptor: &Field) -> Result<ArrayElements, ContainerFault> {
+    Ok(match code {
+        TYPE_STRUCTURE => ArrayElements::Structure {
+            structure: descriptor.auxiliary,
+            stride: 0,
+            links: Vec::new(),
+        },
+        TYPE_REFERENCE => ArrayElements::Reference { links: Vec::new() },
+        TYPE_HASH32 => ArrayElements::Hash32 { values: Vec::new() },
+        TYPE_ENUM32 | TYPE_ENUM8 => ArrayElements::Enum32 {
+            enumeration: descriptor.auxiliary,
+            values: Vec::new(),
+        },
+        code if type_width(code, descriptor.upper()).is_some() => ArrayElements::Scalars {
+            code,
+            values: Vec::new(),
+        },
+        // A count of zero means there is no element value to read. The
+        // element type may still be one this decoder does not interpret; the
+        // container itself was read to its full extent, and the word is kept so
+        // the unknown type stays visible.
+        _ => ArrayElements::Empty {
+            word: descriptor.type_word,
+        },
+    })
+}
+
+/// The target block's bytes from the span's offset to its end.
+fn span_bytes<'a>(
+    payload: &'a [u8],
+    document: &'a Document,
+    location: Location,
+) -> Result<(&'a Block, &'a [u8]), ContainerFault> {
+    let block = document.block(location.block).ok_or_else(|| {
+        ContainerFault::new(
+            ContainerFaultKind::BlockOutsideTable,
+            format!(
+                "the reference names block {}, which the block table does not hold",
+                location.block
+            ),
+        )
+    })?;
+    let start = location.offset as usize;
+    if start > block.len as usize {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::OffsetPastBlock,
+            format!(
+                "the span starts at {start} and block {} holds {} bytes",
+                block.index, block.len
+            ),
+        ));
+    }
+    let bytes = payload
+        .get(block.offset as usize..block.offset as usize + block.len as usize)
+        .ok_or_else(|| {
+            ContainerFault::new(
+                ContainerFaultKind::OffsetPastBlock,
+                format!("block {} runs past the container", block.index),
+            )
+        })?;
+    Ok((block, &bytes[start..]))
 }
 
 fn read_array(
@@ -2257,6 +2942,13 @@ fn read_array(
     }
 }
 
+/// Reads an array's elements from the span its header states.
+///
+/// The element descriptor's own type decides how the elements are read. A
+/// structure element names the block the elements live in; every other element
+/// type is read at the stride [`element_stride`] establishes, which is the
+/// descriptor's own width when it fits the span and the target block's width
+/// otherwise.
 fn resolve_array(
     payload: &[u8],
     document: &Document,
@@ -2264,150 +2956,124 @@ fn resolve_array(
     field: &Field,
     header: Span,
     budget: &mut Budget,
-) -> Result<ArrayElements, String> {
-    if header.count != header.capacity {
-        return Err(format!(
-            "the array's {} length and {} capacity words differ",
-            header.count, header.capacity
+) -> Result<ArrayElements, ContainerFault> {
+    // The length word says how many elements the array holds; the capacity
+    // word says how many its buffer has room for. A length within the capacity
+    // is an ordinary pair, so it is read; a length beyond it contradicts the
+    // buffer the header names and is reported instead of being guessed at.
+    if header.count > header.capacity {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::LengthCapacityDiffer,
+            format!(
+                "the array's {} length exceeds its {} capacity",
+                header.count, header.capacity
+            ),
         ));
     }
     if header.tail != 0 {
-        return Err(format!("the array's trailing word is {:#x}", header.tail));
+        return Err(ContainerFault::new(
+            ContainerFaultKind::TrailingWordNonZero,
+            format!("the array's trailing word is {:#x}", header.tail),
+        ));
     }
-    let descriptor = structure
-        .fields
-        .get(usize::from(field.upper()))
-        .filter(|descriptor| descriptor.is_descriptor())
-        .ok_or_else(|| format!("field {} is not an element descriptor", field.upper()))?;
+    let descriptor = element_descriptor(structure, usize::from(field.upper()))?;
     let code = descriptor.code();
     if header.count == 0 {
-        return Ok(match code {
-            TYPE_STRUCTURE => ArrayElements::Structure {
-                structure: descriptor.auxiliary,
-                stride: document
-                    .structure(descriptor.auxiliary)
-                    .map_or(0, |target| target.size),
-                links: Vec::new(),
+        return empty_elements(code, descriptor);
+    }
+    let wanted = header.count as usize;
+    let location = spanned(header)?;
+    let (block, rest) = span_bytes(payload, document, location)?;
+    if code != TYPE_STRUCTURE {
+        let limit = budget.remaining().min(budget.limits.elements);
+        let elements = read_span_elements(
+            rest,
+            descriptor.type_word,
+            block.id,
+            wanted,
+            limit,
+            descriptor.auxiliary,
+            &mut |word| bind_reference(document, word),
+        )?;
+        let count = elements.len();
+        budget.spend(count).map_err(|err| {
+            ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+        })?;
+        if count < wanted {
+            budget.note_truncated(format!(
+                "an array names {wanted} elements; the first {count} were decoded"
+            ));
+        }
+        return Ok(elements);
+    }
+    let element = document.structure(descriptor.auxiliary).ok_or_else(|| {
+        ContainerFault::new(
+            ContainerFaultKind::ElementStructureUnknown,
+            format!(
+                "the element descriptor names {:#010x}, which no single structure is",
+                descriptor.auxiliary
+            ),
+        )
+    })?;
+    if element.size == 0 {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::ElementStructureUnknown,
+            format!(
+                "the element structure {:#010x} has a zero record size",
+                element.name
+            ),
+        ));
+    }
+    if element.name != block.id {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::TargetTypeMismatch,
+            format!(
+                "the target block holds {:#010x}, not the element structure {:#010x}",
+                block.id, element.name
+            ),
+        ));
+    }
+    let start = location.offset as usize;
+    if !start.is_multiple_of(element.size as usize) {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::OffsetMisaligned,
+            format!(
+                "the array's offset {start} is not a whole multiple of the {} byte record",
+                element.size
+            ),
+        ));
+    }
+    let available = rest.len() / element.size as usize;
+    let count = wanted
+        .min(available)
+        .min(budget.remaining())
+        .min(budget.limits.elements);
+    budget
+        .spend(count)
+        .map_err(|err| ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string()))?;
+    if count < wanted {
+        budget.note_truncated(format!(
+            "a structure array names {wanted} records; the first {count} were decoded"
+        ));
+    }
+    let first = (start as u32) / element.size;
+    let mut links = Vec::with_capacity(count);
+    for index in 0..count as u32 {
+        links.push(RecordLink {
+            index: first + index,
+            target: Target {
+                block: location.block,
+                record: first + index,
+                offset: (start as u32) + index * element.size,
+                structure: element.name,
             },
-            TYPE_REFERENCE => ArrayElements::Reference { links: Vec::new() },
-            TYPE_HASH32 => ArrayElements::Hash32 { values: Vec::new() },
-            TYPE_ENUM32 => ArrayElements::Enum32 {
-                enumeration: descriptor.auxiliary,
-                values: Vec::new(),
-            },
-            code => {
-                return Err(format!(
-                    "the element descriptor's type {code:#x} is not decoded"
-                ));
-            }
         });
     }
-    let location = spanned(header)?;
-    let block = document
-        .block(location.block)
-        .ok_or_else(|| "the array's block does not exist".to_string())?;
-    let bytes = payload
-        .get(block.offset as usize..block.offset as usize + block.len as usize)
-        .ok_or_else(|| "the array's block runs past the container".to_string())?;
-    let start = location.offset as usize;
-    let wanted = header.count as usize;
-    // The element descriptor must name the type the target block holds, and
-    // the target must be long enough for the elements it names.
-    match code {
-        TYPE_STRUCTURE => {
-            let element = document
-                .structure(descriptor.auxiliary)
-                .ok_or_else(|| "the element descriptor names no single structure".to_string())?;
-            if element.size == 0 {
-                return Err("the element structure's record size is zero".to_string());
-            }
-            if element.name != block.id {
-                return Err(format!(
-                    "the target block holds {:#010x}, not the element structure {:#010x}",
-                    block.id, element.name
-                ));
-            }
-            if !start.is_multiple_of(element.size as usize) {
-                return Err("the array's offset is not a whole record multiple".to_string());
-            }
-            let available = (bytes.len() - start) / element.size as usize;
-            let count = wanted.min(available).min(budget.limits.elements);
-            budget.spend(count).map_err(|err| err.to_string())?;
-            if count < wanted {
-                budget.note_truncated(format!(
-                    "a structure array names {wanted} records; the first {count} were decoded"
-                ));
-            }
-            let first = (start as u32) / element.size;
-            let mut links = Vec::with_capacity(count);
-            for index in 0..count as u32 {
-                links.push(RecordLink {
-                    index: first + index,
-                    target: Target {
-                        block: location.block,
-                        record: first + index,
-                        offset: (start as u32) + index * element.size,
-                        structure: element.name,
-                    },
-                });
-            }
-            Ok(ArrayElements::Structure {
-                structure: element.name,
-                stride: element.size,
-                links,
-            })
-        }
-        TYPE_REFERENCE => {
-            if PoolKind::of(block.id) != Some(PoolKind::Reference64) {
-                return Err("the target block is not a reference pool".to_string());
-            }
-            if !start.is_multiple_of(8) {
-                return Err("the array's offset is not eight-byte aligned".to_string());
-            }
-            let available = (bytes.len() - start) / 8;
-            let count = wanted.min(available).min(budget.limits.elements);
-            budget.spend(count).map_err(|err| err.to_string())?;
-            let mut links = Vec::with_capacity(count);
-            for index in 0..count {
-                let at = start + index * 8;
-                let word = u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
-                links.push(bind_reference(document, word));
-            }
-            Ok(ArrayElements::Reference { links })
-        }
-        TYPE_HASH32 => {
-            if PoolKind::of(block.id) != Some(PoolKind::Hash32) {
-                return Err("the target block is not a hash pool".to_string());
-            }
-            if !start.is_multiple_of(4) {
-                return Err("the array's offset is not four-byte aligned".to_string());
-            }
-            let available = (bytes.len() - start) / 4;
-            let count = wanted.min(available).min(budget.limits.elements);
-            budget.spend(count).map_err(|err| err.to_string())?;
-            Ok(ArrayElements::Hash32 {
-                values: read_words(bytes, start, count),
-            })
-        }
-        TYPE_ENUM32 => {
-            if PoolKind::of(block.id) != Some(PoolKind::Word32) {
-                return Err("the target block is not a 32-bit value pool".to_string());
-            }
-            if !start.is_multiple_of(4) {
-                return Err("the array's offset is not four-byte aligned".to_string());
-            }
-            let available = (bytes.len() - start) / 4;
-            let count = wanted.min(available).min(budget.limits.elements);
-            budget.spend(count).map_err(|err| err.to_string())?;
-            Ok(ArrayElements::Enum32 {
-                enumeration: descriptor.auxiliary,
-                values: read_words(bytes, start, count),
-            })
-        }
-        code => Err(format!(
-            "the element descriptor's type {code:#x} is not decoded"
-        )),
-    }
+    Ok(ArrayElements::Structure {
+        structure: element.name,
+        stride: element.size,
+        links,
+    })
 }
 
 fn read_words(bytes: &[u8], start: usize, count: usize) -> Vec<u32> {
@@ -2436,42 +3102,89 @@ fn read_map(
     }
 }
 
+/// Reads a map's entries from the span its header states.
+///
+/// The two length words are not interchangeable. A `0x71` map states its entry
+/// count and the same capacity, and every observed map agrees. A `0x75` map
+/// states the entry count and the number of hash buckets, which is a different
+/// number, so no equality is required of it.
 fn resolve_map(
     payload: &[u8],
     document: &Document,
     header: Span,
     budget: &mut Budget,
-) -> Result<(u32, Vec<Record>), String> {
-    if header.count != header.capacity {
-        return Err(format!(
-            "the map's {} length and {} capacity words differ",
-            header.count, header.capacity
-        ));
-    }
-    if header.tail != 0 {
-        return Err(format!("the map's trailing word is {:#x}", header.tail));
-    }
+) -> Result<(u32, Vec<Record>), ContainerFault> {
+    // An empty map is an all-zero header: a map that holds nothing stores no
+    // leading word either, so the count is checked before the leading word is.
     if header.count == 0 {
         return Ok((0, Vec::new()));
     }
+    if let Some(leading) = header.leading
+        && leading != 1
+    {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::TargetTypeMismatch,
+            format!("the map's leading word is {leading:#x}, not one"),
+        ));
+    }
+    if header.tail != 0 {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::TrailingWordNonZero,
+            format!("the map's trailing word is {:#x}", header.tail),
+        ));
+    }
+    // A `0x71` map states its entry count and the same capacity, so a count
+    // beyond the capacity contradicts the buffer. A `0x75` map states its entry
+    // count and its hash-bucket count, which are different quantities: the two
+    // words there are not compared at all.
+    if header.leading.is_some() && header.count > header.capacity {
+        return Err(ContainerFault::new(
+            ContainerFaultKind::LengthCapacityDiffer,
+            format!(
+                "the map's {} length exceeds its {} capacity",
+                header.count, header.capacity
+            ),
+        ));
+    }
     let location = spanned(header)?;
-    let block = document
-        .block(location.block)
-        .ok_or_else(|| "the map's block does not exist".to_string())?;
+    let (block, rest) = span_bytes(payload, document, location)?;
     let Some(structure) = document.structure(block.id) else {
-        return Err("the map's target names no single structure".to_string());
+        return Err(ContainerFault::new(
+            ContainerFaultKind::TargetTypeMismatch,
+            format!(
+                "the map's target block {} holds {:#010x}, which names no single structure",
+                block.index, block.id
+            ),
+        ));
     };
     if structure.size == 0 {
-        return Err("the entry structure's record size is zero".to_string());
+        return Err(ContainerFault::new(
+            ContainerFaultKind::ElementStructureUnknown,
+            format!(
+                "the entry structure {:#010x} has a zero record size",
+                structure.name
+            ),
+        ));
     }
     let start = location.offset as usize;
     if !start.is_multiple_of(structure.size as usize) {
-        return Err("the map's offset is not a whole record multiple".to_string());
+        return Err(ContainerFault::new(
+            ContainerFaultKind::OffsetMisaligned,
+            format!(
+                "the map's offset {start} is not a whole multiple of the {} byte record",
+                structure.size
+            ),
+        ));
     }
     let wanted = header.count as usize;
-    let available = (block.len as usize - start) / structure.size as usize;
-    let count = wanted.min(available).min(budget.limits.elements);
-    budget.spend(count).map_err(|err| err.to_string())?;
+    let available = rest.len() / structure.size as usize;
+    let count = wanted
+        .min(available)
+        .min(budget.remaining())
+        .min(budget.limits.elements);
+    budget
+        .spend(count)
+        .map_err(|err| ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string()))?;
     if count < wanted {
         budget.note_truncated(format!(
             "a map names {wanted} entries; the first {count} were decoded"
@@ -2483,7 +3196,12 @@ fn resolve_map(
             .offset
             .checked_add(location.offset)
             .and_then(|base| base.checked_add(index * structure.size))
-            .ok_or_else(|| "the map's record offset overflows".to_string())?;
+            .ok_or_else(|| {
+                ContainerFault::new(
+                    ContainerFaultKind::OffsetPastBlock,
+                    "the map's record offset overflows",
+                )
+            })?;
         records.push(
             read_record(
                 payload,
@@ -2494,64 +3212,141 @@ fn resolve_map(
                 &mut Vec::new(),
                 0,
             )
-            .map_err(|err| err.to_string())?,
+            .map_err(|err| {
+                ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
+            })?,
         );
     }
     Ok((structure.name, records))
 }
 
+/// Reads an inline array: the elements are stored inside the record that
+/// declares them, so the field's own extent is the whole span and the
+/// descriptor's width is the only width in play.
+#[allow(clippy::too_many_arguments)]
 fn read_inline_array(
     payload: &[u8],
     document: &Document,
     structure: &Structure,
     field: &Field,
     start: u32,
+    extent: u32,
     budget: &mut Budget,
+    active: &mut Vec<(u32, u32)>,
+    depth: usize,
 ) -> Result<Value, Error> {
     let unresolved = |raw: Vec<u8>| Value::Unresolved {
         code: field.code(),
         upper: field.upper(),
         auxiliary: field.auxiliary,
+        category: "inline_array_not_decoded",
         raw,
     };
+    let bytes = payload
+        .get(start as usize..start as usize + extent as usize)
+        .unwrap_or_default();
     let Some(element) = structure
         .fields
         .get(usize::from(field.upper()))
         .filter(|element| element.is_descriptor())
     else {
-        return Ok(unresolved(Vec::new()));
-    };
-    // The count is the auxiliary word; the stride is the element type's width.
-    let Some(stride) = element.width() else {
-        return Ok(unresolved(Vec::new()));
-    };
-    let count = field.auxiliary as usize;
-    let Some(bytes) = (stride as usize)
-        .checked_mul(count)
-        .and_then(|total| payload.get(start as usize..(start as usize).checked_add(total)?))
-    else {
-        return Ok(unresolved(Vec::new()));
-    };
-    if element.code() != TYPE_REFERENCE {
+        budget.note(format!(
+            "inline array field {:#010x} of structure {:#010x}: field {} is not an element descriptor",
+            field.name,
+            structure.name,
+            field.upper()
+        ));
         return Ok(unresolved(bytes.to_vec()));
+    };
+    // The count is the auxiliary word.
+    let count = field.auxiliary as usize;
+    if element.code() == TYPE_STRUCTURE {
+        let Some(target) = document.structure(element.auxiliary) else {
+            return Ok(unresolved(bytes.to_vec()));
+        };
+        if target.size == 0
+            || count
+                .checked_mul(target.size as usize)
+                .is_none_or(|total| total > extent as usize)
+        {
+            budget.note(format!(
+                "inline array field {:#010x} of structure {:#010x}: {count} records of {} bytes do not fit its {extent} bytes",
+                field.name, structure.name, target.size
+            ));
+            return Ok(unresolved(bytes.to_vec()));
+        }
+        let read = count.min(budget.remaining()).min(budget.limits.records);
+        budget.spend(read)?;
+        if read < count {
+            budget.note_truncated(format!(
+                "an inline array names {count} records; the first {read} were decoded"
+            ));
+        }
+        let mut records = Vec::with_capacity(read);
+        for index in 0..read as u32 {
+            let at = start + index * target.size;
+            records.push(read_record(
+                payload,
+                document,
+                target,
+                at,
+                budget,
+                active,
+                depth + 1,
+            )?);
+        }
+        return Ok(Value::Array(ArrayValue {
+            span: Span {
+                word: 0,
+                resolution: Resolution::Null,
+                count: count as u32,
+                capacity: count as u32,
+                tail: 0,
+                leading: None,
+            },
+            descriptor: field.upper(),
+            elements: Ok(ArrayElements::Records { records }),
+        }));
     }
-    let count = count.min(budget.limits.elements);
-    budget.spend(count)?;
-    let mut links = Vec::with_capacity(count);
-    for chunk in bytes.as_chunks::<8>().0.iter().take(count) {
-        links.push(bind_reference(document, u64::from_le_bytes(*chunk)));
+    let limit = budget.remaining().min(budget.limits.elements);
+    let elements = read_inline_elements(
+        bytes,
+        element.type_word,
+        count,
+        limit,
+        element.auxiliary,
+        &mut |word| bind_reference(document, word),
+    );
+    match elements {
+        Ok(elements) => {
+            let read = elements.len();
+            budget.spend(read)?;
+            if read < count {
+                budget.note_truncated(format!(
+                    "an inline array names {count} elements; the first {read} were decoded"
+                ));
+            }
+            Ok(Value::Array(ArrayValue {
+                span: Span {
+                    word: 0,
+                    resolution: Resolution::Null,
+                    count: count as u32,
+                    capacity: count as u32,
+                    tail: 0,
+                    leading: None,
+                },
+                descriptor: field.upper(),
+                elements: Ok(elements),
+            }))
+        }
+        Err(fault) => {
+            budget.note(format!(
+                "inline array field {:#010x} of structure {:#010x} was kept as stored: {fault}",
+                field.name, structure.name
+            ));
+            Ok(unresolved(bytes.to_vec()))
+        }
     }
-    Ok(Value::Array(ArrayValue {
-        span: Span {
-            word: 0,
-            resolution: Resolution::Null,
-            count: count as u32,
-            capacity: count as u32,
-            tail: 0,
-        },
-        descriptor: field.upper(),
-        elements: Ok(ArrayElements::Reference { links }),
-    }))
 }
 
 #[cfg(test)]

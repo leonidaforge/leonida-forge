@@ -402,7 +402,7 @@ impl Tally {
             *self.notes.entry(summarise(issue)).or_default() += 1;
         }
         for block in &document.blocks {
-            if let lforge_rage9::psin::pso::Content::Unsupported(_) = block.content {
+            if let lforge_rage9::psin::pso::Content::Unsupported { .. } = block.content {
                 *self.unsupported_types.entry(block.id).or_default() += 1;
             }
             if types {

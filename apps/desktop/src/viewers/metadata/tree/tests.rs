@@ -78,6 +78,7 @@ fn document() -> Document {
             enums: 0,
             blocks: 1,
         }),
+        truncated: false,
         issues: Vec::new(),
     }
 }
@@ -179,7 +180,7 @@ fn the_parent_of_a_row_is_the_nearest_shallower_one() {
 #[test]
 fn an_unsupported_block_is_a_warning() {
     let mut document = document();
-    document.blocks[0].content = Content::Unsupported("no structure".into());
+    document.blocks[0].content = Content::unsupported("not_whole_records", "no structure");
     let tree = build(&document, &Catalog::new());
     let row = tree
         .rows
@@ -197,6 +198,7 @@ fn an_unresolved_field_keeps_its_bytes_in_the_detail() {
         panic!("a structure block");
     };
     records[0].fields[0].value = Value::Unresolved {
+        category: "no_established_width",
         code: 0x9f,
         upper: 0,
         auxiliary: 0,
@@ -206,7 +208,7 @@ fn an_unresolved_field_keeps_its_bytes_in_the_detail() {
     let row = tree
         .rows
         .iter()
-        .find(|row| row.detail.contains("no established width"))
+        .find(|row| row.detail.contains("no_established_width"))
         .expect("the field row");
     assert!(row.label.starts_with("0xAAAA0001"), "{}", row.label);
     assert!(row.detail.contains("0x009F"), "{}", row.detail);

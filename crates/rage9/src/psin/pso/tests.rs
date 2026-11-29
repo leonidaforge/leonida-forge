@@ -531,11 +531,11 @@ fn an_array_that_names_more_elements_than_it_holds_is_reported() {
 }
 
 #[test]
-fn an_array_with_unequal_lengths_is_refused() {
+fn an_array_whose_length_exceeds_its_capacity_is_refused() {
     let mut root = Vec::new();
     root.extend_from_slice(&reference(2, 0).to_le_bytes());
-    root.extend_from_slice(&1u16.to_le_bytes());
     root.extend_from_slice(&4u16.to_le_bytes());
+    root.extend_from_slice(&1u16.to_le_bytes());
     root.extend_from_slice(&0u32.to_le_bytes());
     let payload = Builder::new()
         .structure(
@@ -593,6 +593,7 @@ fn an_unknown_type_keeps_its_bytes() {
     assert_eq!(
         records[0].fields[0].value,
         Value::Unresolved {
+            category: "no_established_width",
             code: 0x9f,
             upper: 0,
             auxiliary: 0x0042,
@@ -609,7 +610,7 @@ fn an_unknown_block_type_is_reported() {
         .block(0x9999_9999, vec![0u8; 16])
         .build();
     let document = decode(&payload).expect("the container decodes");
-    let Content::Unsupported(reason) = &document.blocks[0].content else {
+    let Content::Unsupported { reason, .. } = &document.blocks[0].content else {
         panic!("the block is not decoded");
     };
     assert!(reason.contains("0x99999999"), "{reason}");
@@ -624,7 +625,7 @@ fn a_record_count_that_does_not_fit_its_structure_is_reported() {
     let document = decode(&payload).expect("the container decodes");
     assert!(matches!(
         document.blocks[0].content,
-        Content::Unsupported(_)
+        Content::Unsupported { .. }
     ));
 }
 
@@ -676,7 +677,10 @@ fn a_boolean_pool_is_read_as_booleans() {
     };
     assert_eq!(code, 0x01);
     assert_eq!(width, 1);
-    assert_eq!(evidence, WidthEvidence::Verified);
+    // The field type table assigns `0x01` one byte, and every stored length
+    // divides by it; nothing re-checks the width per block, so the claim is
+    // the field table's and not a verified one.
+    assert_eq!(evidence, WidthEvidence::FieldWidth);
     assert_eq!(total, 4);
     assert_eq!(
         entries,
@@ -812,7 +816,7 @@ fn a_header_pool_whose_counts_disagree_is_kept_as_stored() {
 #[test]
 fn a_pool_whose_bytes_are_not_whole_elements_is_unsupported() {
     let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
-    let Content::Unsupported(reason) = content(&payload) else {
+    let Content::Unsupported { reason, .. } = content(&payload) else {
         panic!("not unsupported");
     };
     assert!(reason.contains("0x00000031"), "{reason}");
@@ -844,7 +848,7 @@ fn a_pool_stops_at_the_element_limit_and_says_so() {
 #[test]
 fn an_unknown_block_type_is_still_unsupported() {
     let payload = Builder::new().block(0x30, vec![0u8; 64]).build();
-    assert!(matches!(content(&payload), Content::Unsupported(_)));
+    assert!(matches!(content(&payload), Content::Unsupported { .. }));
 }
 
 #[test]
@@ -912,7 +916,7 @@ fn an_empty_array_header_pool_holds_no_headers() {
 #[test]
 fn a_pool_that_does_not_divide_reports_the_length_not_the_type() {
     let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
-    let Content::Unsupported(reason) = content(&payload) else {
+    let Content::Unsupported { reason, .. } = content(&payload) else {
         panic!("not unsupported");
     };
     assert!(reason.contains("not whole 16-byte elements"), "{reason}");
@@ -1023,7 +1027,7 @@ fn a_header_pool_with_unequal_counts_is_kept_as_stored_and_says_why() {
 #[test]
 fn a_pool_refusal_names_the_block_it_refused() {
     let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
-    let Content::Unsupported(reason) = content(&payload) else {
+    let Content::Unsupported { reason, .. } = content(&payload) else {
         panic!("not unsupported");
     };
     assert!(reason.contains("block 1"), "{reason}");
@@ -1055,4 +1059,355 @@ fn a_pool_whose_value_reader_is_wider_than_its_width_is_kept_as_stored() {
     };
     assert_eq!(width, 4);
     assert_eq!(total, 2);
+}
+
+// ------------------------------------------------------------ compound values
+
+/// The fields of a structure that stores an array of `word` elements at offset
+/// zero, with the element descriptor at index one.
+fn array_structure(name: u32, code: u16, word: u32, upper: u16) -> Vec<Field> {
+    vec![
+        qualified(name, 0, code, 1, 0),
+        Field {
+            name: DESCRIPTOR_NAME,
+            offset: 0,
+            type_word: word,
+            auxiliary: upper as u32,
+        },
+    ]
+}
+
+/// The bytes of a `0x5c`-style header: a 32-bit count, a 32-bit capacity and
+/// the reference.
+fn u32_header(count: u32, capacity: u32, block: u32, offset: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&capacity.to_le_bytes());
+    out.extend_from_slice(&reference(block, offset).to_le_bytes());
+    out
+}
+
+/// The `Ok` elements of the first record's first field, or the fault.
+fn first_array(payload: &[u8]) -> Result<ArrayElements, ContainerFault> {
+    let document = decode(payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Array(array) = &records[0].fields[0].value else {
+        panic!("an array");
+    };
+    array.elements.clone()
+}
+
+/// The bytes of a block of 32-bit words.
+fn u32_elements(values: &[u32]) -> Vec<u8> {
+    values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect()
+}
+
+#[test]
+fn a_0x5c_array_header_is_a_32_bit_count_and_capacity() {
+    // `{u32 count, u32 capacity, u64 reference}`: the reading the pool element
+    // layout and the resource form both state. As two 16-bit words the capacity
+    // would fall on the count's high half and the reference would start four
+    // bytes early.
+    let mut root = u32_header(3, 3, 2, 4);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_HASH32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(
+            0x4a,
+            vec![
+                0, 0, 0, 0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+            ],
+        )
+        .build();
+    assert_eq!(
+        first_array(&payload).expect("the elements are read"),
+        ArrayElements::Hash32 {
+            values: vec![0x4433_2211, 0x8877_6655, 0xccbb_aa99]
+        }
+    );
+}
+
+#[test]
+fn a_0x75_map_header_states_its_entries_and_its_buckets() {
+    // A map field is `0x75`; its two words are the entry count and the hash
+    // bucket count, which are different numbers, so the entries are read
+    // without the two being compared.
+    const ENTRY: u32 = 0x5555_5555;
+    let mut root = u32_header(2, 20, 2, 0);
+    root.resize(16, 0);
+    let mut entries = Vec::new();
+    for key in [0xaaaa_aaaa_u32, 0xbbbb_bbbb] {
+        entries.extend_from_slice(&key.to_le_bytes());
+        entries.extend_from_slice(&0u32.to_le_bytes());
+    }
+    let fields = vec![
+        qualified(0xeeee_0001, 0, TYPE_MAP_LENGTH_FIRST, 1, 1 | (2 << 16)),
+        field(DESCRIPTOR_NAME, 0, TYPE_HASH32, 0),
+        field(DESCRIPTOR_NAME, 0, TYPE_STRUCTURE, ENTRY),
+    ];
+    let payload = Builder::new()
+        .structure(ROOT, 16, fields)
+        .structure(
+            ENTRY,
+            8,
+            vec![
+                field(0xcccc_0001, 0, TYPE_HASH32, 0),
+                field(0xcccc_0002, 4, TYPE_U32, 0),
+            ],
+        )
+        .block(ROOT, root)
+        .block(ENTRY, entries)
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Map(map) = &records[0].fields[0].value else {
+        panic!("a map");
+    };
+    let (structure, records) = map.entries.as_ref().expect("the entries are read");
+    assert_eq!(*structure, ENTRY);
+    assert_eq!(records.len(), 2);
+    assert_eq!(map.span.count, 2);
+    assert_eq!(map.span.capacity, 20);
+}
+
+#[test]
+fn a_scalar_array_is_read_at_the_descriptor_width() {
+    let mut root = u32_header(2, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_U32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(TYPE_U32 as u32, u32_elements(&[7, 9]))
+        .build();
+    assert_eq!(
+        first_array(&payload).expect("the elements are read"),
+        ArrayElements::Scalars {
+            code: TYPE_U32,
+            values: vec![Scalar::U32(7), Scalar::U32(9)]
+        }
+    );
+}
+
+#[test]
+fn an_array_of_hash64_elements_keeps_the_pool_stride_when_it_is_four() {
+    // A `0x4d` field is eight bytes and a `0x4d` pool is four: the span decides
+    // which of the two widths the elements are read at, and a reader that
+    // consumes eight bytes is not used at four.
+    let mut root = u32_header(2, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_HASH64 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(TYPE_HASH64 as u32, u32_elements(&[1, 2]))
+        .build();
+    let ArrayElements::Kept {
+        code, width, bytes, ..
+    } = first_array(&payload).expect("the elements are kept")
+    else {
+        panic!("kept elements");
+    };
+    assert_eq!(code, TYPE_HASH64);
+    assert_eq!(width, 4);
+    assert_eq!(bytes.len(), 8);
+}
+
+#[test]
+fn an_array_of_a_type_with_no_width_is_refused() {
+    // `0x30` states no width in either vocabulary, and the block it names
+    // states none either, so no stride is guessed from the block's length.
+    let mut root = u32_header(2, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x30, 0),
+        )
+        .block(ROOT, root)
+        .block(0x30, vec![0u8; 64])
+        .build();
+    let fault = first_array(&payload).expect_err("no stride is established");
+    assert_eq!(fault.kind, ContainerFaultKind::ElementTypeUndecoded);
+    assert_eq!(fault.category(), "element_type_undecoded");
+}
+
+#[test]
+fn an_empty_array_of_an_uninterpreted_type_is_read() {
+    // A count of zero means no element value exists; the container is read to
+    // its full extent and the element word is kept.
+    let mut root = u32_header(0, 0, 0, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x30, 0),
+        )
+        .block(ROOT, root)
+        .build();
+    assert_eq!(
+        first_array(&payload).expect("the empty array is read"),
+        ArrayElements::Empty { word: 0x30 }
+    );
+}
+
+#[test]
+fn an_empty_map_needs_no_leading_word() {
+    // A map that holds nothing stores no leading word either; the count is
+    // checked before the leading word is.
+    let mut root = vec![0u8; 24];
+    root.resize(32, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            32,
+            vec![
+                qualified(0xeeee_0001, 0, TYPE_MAP, 1, 1 | (2 << 16)),
+                field(DESCRIPTOR_NAME, 0, TYPE_HASH32, 0),
+                field(DESCRIPTOR_NAME, 0, TYPE_STRUCTURE, ROOT),
+            ],
+        )
+        .block(ROOT, root)
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Map(map) = &records[0].fields[0].value else {
+        panic!("a map");
+    };
+    assert_eq!(
+        map.entries.as_ref().map(|(_, records)| records.len()),
+        Ok(0)
+    );
+}
+
+#[test]
+fn a_field_wider_than_its_storage_keeps_the_bytes_it_has() {
+    // A `u64` field with four bytes before the next field must not read the
+    // next field's bytes.
+    let mut record = Vec::new();
+    record.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            8,
+            vec![
+                field(0xaaaa_0001, 0, TYPE_U64, 0),
+                field(0xaaaa_0002, 4, TYPE_U32, 0),
+            ],
+        )
+        .block(ROOT, record)
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Unresolved { category, raw, .. } = &records[0].fields[0].value else {
+        panic!("the field is not read");
+    };
+    assert_eq!(*category, "storage_narrower_than_type");
+    assert_eq!(raw, &vec![1, 2, 3, 4]);
+    // The field that owns those four bytes is still read.
+    assert_eq!(
+        records[0].fields[1].value,
+        Value::Scalar(Scalar::U32(0x0807_0605))
+    );
+}
+
+#[test]
+fn a_bit_set_is_sized_by_its_declared_bit_count() {
+    // Twenty declared bits occupy four bytes, which is what the field extents
+    // of every observed bit set say.
+    let mut record = Vec::new();
+    record.extend_from_slice(&0x0010_0001u32.to_le_bytes());
+    let payload = Builder::new()
+        .structure(ROOT, 4, vec![qualified(0xaaaa_0001, 0, TYPE_BITSET, 20, 0)])
+        .block(ROOT, record)
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Bitset(bitset) = &records[0].fields[0].value else {
+        panic!("a bit set");
+    };
+    assert_eq!(bitset.width, 4);
+    assert_eq!(bitset.bits, 0x0010_0001);
+    assert_eq!(bitset.bit_count, Some(20));
+}
+
+#[test]
+fn an_array_offset_past_its_block_is_a_named_fault() {
+    let mut root = u32_header(1, 1, 2, 100);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY, TYPE_HASH32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(0x4a, vec![0u8; 4])
+        .build();
+    let fault = first_array(&payload).expect_err("the offset is past the block");
+    assert_eq!(fault.kind, ContainerFaultKind::OffsetPastBlock);
+}
+
+#[test]
+fn an_array_length_beyond_its_capacity_is_refused() {
+    let mut root = u32_header(4, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_HASH32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(0x4a, vec![0u8; 16])
+        .build();
+    let fault = first_array(&payload).expect_err("the length contradicts the capacity");
+    assert_eq!(fault.kind, ContainerFaultKind::LengthCapacityDiffer);
+}
+
+#[test]
+fn an_array_length_within_its_capacity_is_read() {
+    // Two elements in a buffer of four are an ordinary pair.
+    let mut root = u32_header(2, 4, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_HASH32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(TYPE_HASH32 as u32, u32_elements(&[1, 2, 3, 4]))
+        .build();
+    let ArrayElements::Hash32 { values } = first_array(&payload).expect("the elements are read")
+    else {
+        panic!("hash values");
+    };
+    assert_eq!(values.len(), 2);
 }
