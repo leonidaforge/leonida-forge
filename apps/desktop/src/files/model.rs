@@ -3900,18 +3900,16 @@ mod tests {
     #[test]
     #[ignore = "requires LF_TEST_BOWTIE, LF_TEST_GAME_ROOT and LF_TEST_EXECUTABLE"]
     fn the_bowtie_member_keeps_its_unnormalised_weights() {
-        let path = std::path::PathBuf::from(
-            std::env::var("LF_TEST_BOWTIE").expect("LF_TEST_BOWTIE"),
-        );
+        let path =
+            std::path::PathBuf::from(std::env::var("LF_TEST_BOWTIE").expect("LF_TEST_BOWTIE"));
         let root = std::env::var("LF_TEST_GAME_ROOT").expect("LF_TEST_GAME_ROOT");
         let executable = std::env::var("LF_TEST_EXECUTABLE").expect("LF_TEST_EXECUTABLE");
         let access = Access::with(Arc::new(
             Executable::open(Path::new(&executable)).expect("executable"),
         ));
         let cancel = AtomicBool::new(false);
-        let loaded =
-            load_dictionary_member(&path, &access, Some(Path::new(&root)), 0, &cancel)
-                .expect("the bowtie member");
+        let loaded = load_dictionary_member(&path, &access, Some(Path::new(&root)), 0, &cancel)
+            .expect("the bowtie member");
         eprintln!(
             "{} with {} mesh(es), {} deformable primitive(s)",
             loaded.name,
@@ -3937,9 +3935,13 @@ mod tests {
             eprintln!("mesh {mesh} primitive {primitive}: vertex {vertex} totals {total}");
             assert_eq!(*total, 254, "the recorded weight total changed");
             assert!(
-                !loaded.scene.influences.iter().any(|entry| entry.mesh == *mesh
-                    && entry.primitive == *primitive
-                    && entry.influences.deformable()),
+                !loaded
+                    .scene
+                    .influences
+                    .iter()
+                    .any(|entry| entry.mesh == *mesh
+                        && entry.primitive == *primitive
+                        && entry.influences.deformable()),
                 "an unnormalised primitive must never be deformable"
             );
         }
@@ -3948,9 +3950,13 @@ mod tests {
             0,
             "the rejected weights must leave no deformable primitive"
         );
-        assert!(loaded.scene.diagnostics.iter().any(|diagnostic| diagnostic
-            .reason
-            .contains("not normalised")));
+        assert!(
+            loaded
+                .scene
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.reason.contains("not normalised"))
+        );
     }
 }
 
