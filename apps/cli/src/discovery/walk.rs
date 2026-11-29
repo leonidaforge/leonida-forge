@@ -385,7 +385,7 @@ impl<'a> Walker<'a> {
                             ),
                         ));
                     } else {
-                        let mut input = Input::Payload(payload);
+                        let mut input = Input::Payload(Box::new(payload));
                         match self.scan_payload(
                             entry_id,
                             &entry_logical,

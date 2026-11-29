@@ -50,7 +50,7 @@ impl ScanLimits {
 
 /// A payload being read: a decoded RPF9 row or a file the walker spooled.
 pub enum Input<'a> {
-    Payload(Payload),
+    Payload(Box<Payload>),
     File(&'a mut File),
 }
 
