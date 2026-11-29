@@ -2682,6 +2682,7 @@ dependencies = [
  "gpui_platform",
  "image",
  "jpeg-decoder",
+ "lforge-animation",
  "lforge-binary",
  "lforge-core",
  "lforge-model",

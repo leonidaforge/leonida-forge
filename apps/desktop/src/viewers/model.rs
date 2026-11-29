@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::viewport::{RendererStatus, Viewport};
-use super::{BonePanel, BoneRow};
+use super::{AnimationPicker, BonePanel, BoneRow, PlaybackPanel};
 use crate::files::{Access, model};
 use crate::ui;
 use crate::ui::theme;
@@ -49,6 +49,12 @@ pub struct ModelViewer {
     /// when the selection or the filter changes.
     bones_scroll: UniformListScrollHandle,
     bone_filter: Entity<ui::text_field::TextField>,
+    /// Whether the animation workflow is open in this window.
+    animation_open: bool,
+    animation_picker: Entity<AnimationPicker>,
+    animation_panel: Entity<PlaybackPanel>,
+    /// The picker generation the panel was last synchronised with.
+    animation_synced: Option<u64>,
     _load: Task<()>,
 }
 
@@ -69,6 +75,16 @@ impl ModelViewer {
         let bone_filter =
             cx.new(|cx| ui::text_field::TextField::new("Filter bones, indices, keys", cx));
         cx.observe(&bone_filter, |_, _, cx| cx.notify()).detach();
+        let animation_picker =
+            cx.new(|cx| AnimationPicker::new(access.clone(), gta_root.clone(), true, cx));
+        let animation_panel = cx.new(|_| PlaybackPanel::new());
+        cx.observe(&animation_picker, |this, _, cx| {
+            this.sync_animation(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&animation_panel, |_, _, cx| cx.notify())
+            .detach();
         let load = cx.background_spawn(async move {
             model::load_with_cancel(&path, &access, gta_root.as_deref(), &load_cancel)
         });
@@ -77,9 +93,24 @@ impl ModelViewer {
             this.update(cx, |this, cx| {
                 match result {
                     Ok(loaded) => {
+                        let skeleton = loaded.scene.skeleton.clone();
                         let scene = Arc::new(loaded.scene);
                         let viewport = cx.new(|cx| Viewport::new(scene.clone(), cx));
                         cx.observe(&viewport, |_, _, cx| cx.notify()).detach();
+                        // The animation panel applies its poses to this
+                        // viewport; a model without a skeleton leaves playback
+                        // unavailable and the picker only inspects clips.
+                        if let Some(skeleton) = skeleton {
+                            let target_name = this.name.clone();
+                            this.animation_panel.clone().update(cx, |panel, cx| {
+                                panel.attach(
+                                    viewport.clone(),
+                                    Arc::new(skeleton),
+                                    target_name,
+                                    cx,
+                                )
+                            });
+                        }
                         let summary = Box::new(Summary {
                             meshes: scene.meshes.len(),
                             materials: scene.materials.len(),
@@ -235,6 +266,10 @@ impl ModelViewer {
             bones: BonePanel::new(),
             bones_scroll: UniformListScrollHandle::new(),
             bone_filter,
+            animation_open: false,
+            animation_picker,
+            animation_panel,
+            animation_synced: None,
             _load: task,
         }
     }
@@ -252,6 +287,7 @@ impl ModelViewer {
             }
             _ => (false, false, true),
         };
+        let animation_open = self.animation_open;
         div()
             .flex()
             .flex_none()
@@ -261,6 +297,36 @@ impl ModelViewer {
             .px_2()
             .border_b_1()
             .border_color(rgb(theme::BORDER))
+            .child(
+                ui::button(
+                    "animation-toggle",
+                    if animation_open {
+                        "Hide Animation"
+                    } else {
+                        "Animate"
+                    },
+                )
+                .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                .when(ready, |el| {
+                    el.on_click(cx.listener(|this, _, _, cx| {
+                        let opening = !this.animation_open;
+                        this.animation_open = opening;
+                        if !opening {
+                            // Closing the workflow removes the pose, so the
+                            // authored rendering comes back with it.
+                            this.animation_picker
+                                .clone()
+                                .update(cx, |picker, cx| picker.clear_selection(cx));
+                            this.animation_panel
+                                .clone()
+                                .update(cx, |panel, cx| panel.clear_clip(cx));
+                            this.animation_synced = None;
+                        }
+                        cx.notify();
+                    }))
+                }),
+            )
+            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(theme::BORDER)))
             .child(
                 ui::button("reset-view", "Reset View")
                     .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
@@ -342,8 +408,11 @@ impl ModelViewer {
                     .min_w_0()
                     .h_full()
                     .child(viewport.clone());
-                if fragment.is_none() && diagnostics.is_empty() && !viewport.read(cx).has_skeleton()
-                {
+                let show_panel = fragment.is_some()
+                    || !diagnostics.is_empty()
+                    || viewport.read(cx).has_skeleton()
+                    || self.animation_open;
+                if !show_panel {
                     return viewport_element.into_any_element();
                 }
                 let mut panel = div()
@@ -357,6 +426,9 @@ impl ModelViewer {
                     .border_l_1()
                     .border_color(rgb(theme::BORDER));
                 panel = panel.child(self.skeleton_section(viewport, cx));
+                if self.animation_open {
+                    panel = panel.child(self.animation_section(viewport, cx));
+                }
                 if let Some(fragment) = fragment {
                     panel = panel.child(components_section(viewport, fragment, cx));
                 }
@@ -510,6 +582,152 @@ impl ModelViewer {
         .flex_1()
         .min_h_0();
         section.child(list).into_any_element()
+    }
+
+    /// The animation workflow: the shared picker, the shared playback panel and
+    /// the exit action.
+    ///
+    /// Playback belongs to this window: the panel applies its poses to this
+    /// window's viewport, so the uploaded geometry, materials, textures and
+    /// skeleton are reused rather than decoded again.
+    fn animation_section(
+        &self,
+        viewport: &Entity<Viewport>,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        if !viewport.read(cx).has_skeleton() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("ANIMATION"),
+                )
+                .child(
+                    div().text_xs().text_color(rgb(theme::TEXT_MUTED)).child(
+                        "This model carries no skeleton, so no native animation can pose it.",
+                    ),
+                )
+                .into_any_element();
+        }
+        let panel = self.animation_panel.read(cx);
+        let has_clip = panel.has_clip();
+        let summary = panel.session().map(|session| session.summary());
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child("ANIMATION"),
+                    )
+                    .child(
+                        ui::small_button("animation-exit", "Exit Animation")
+                            .when(!has_clip, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(has_clip, |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.animation_picker
+                                        .clone()
+                                        .update(cx, |picker, cx| picker.clear_selection(cx));
+                                    this.animation_panel
+                                        .clone()
+                                        .update(cx, |panel, cx| panel.clear_clip(cx));
+                                    this.animation_synced = None;
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Stop returns to the first sample; Exit Animation removes the pose and restores authored rendering."),
+            )
+            .child(self.animation_picker.clone())
+            .child(self.animation_panel.clone());
+        if let Some(summary) = summary {
+            section = section.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(if summary.supported() {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::ERROR
+                    }))
+                    .child(if !summary.supported() {
+                        "No recognised skeletal track resolves on this skeleton.".to_string()
+                    } else if summary.partial() {
+                        format!(
+                            "Partial binding: {} of {} recognised skeletal track(s) resolved.",
+                            summary.resolved_skeletal_tracks, summary.recognised_skeletal_tracks
+                        )
+                    } else {
+                        format!(
+                            "Complete binding: {} recognised skeletal track(s) resolved.",
+                            summary.resolved_skeletal_tracks
+                        )
+                    }),
+            );
+        }
+        section.into_any_element()
+    }
+
+    /// Moves the picker's decoded selection into the window's playback panel.
+    fn sync_animation(&mut self, cx: &mut Context<Self>) {
+        let selection = self.animation_picker.read(cx).selection().map(|selection| {
+            (
+                selection.source.clone(),
+                selection.slice,
+                selection.label.clone(),
+                selection.generation,
+            )
+        });
+        match selection {
+            Some((source, slice, label, generation)) => {
+                if self.animation_synced == Some(generation) {
+                    return;
+                }
+                self.animation_synced = Some(generation);
+                self.animation_panel.clone().update(cx, |panel, cx| {
+                    match panel.set_clip(source, slice, label, cx) {
+                        Ok(()) => {}
+                        Err(err) => log::warn!("animation clip rejected: {err}"),
+                    }
+                });
+            }
+            None => {
+                if self.animation_synced.is_some() {
+                    self.animation_synced = None;
+                    self.animation_panel
+                        .clone()
+                        .update(cx, |panel, cx| panel.clear_clip(cx));
+                }
+            }
+        }
     }
 
     /// The hierarchy rows the virtualized list asks for.

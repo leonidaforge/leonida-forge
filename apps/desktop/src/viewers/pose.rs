@@ -72,6 +72,28 @@ impl PoseFrame {
             policy: DeformationPolicy::EXPLICIT,
         })
     }
+
+    /// A frame built from a native animation sample.
+    ///
+    /// The pose comes from the animation sampler, so the matrices are the same
+    /// skinning matrices the CPU reference and the GPU pipeline already share.
+    /// `influence` stays off: the influence view visualises a decoded geometry
+    /// stream, which an animation pose does not change.
+    pub fn from_pose(skeleton: &Skeleton, pose: &Pose, revision: u64) -> Result<Self, PoseError> {
+        let matrices = SkinningMatrices::build(skeleton, pose)?;
+        let globals = pose.globals(skeleton)?;
+        Ok(Self {
+            revision,
+            matrices: matrices.matrices().to_vec(),
+            bone_positions: globals
+                .into_iter()
+                .map(|bone| bone.model_position)
+                .collect(),
+            active: true,
+            influence: false,
+            policy: DeformationPolicy::EXPLICIT,
+        })
+    }
 }
 
 /// Pose mode state of one viewer. UI-independent so it can be tested without a

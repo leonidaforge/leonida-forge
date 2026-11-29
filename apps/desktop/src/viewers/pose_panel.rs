@@ -21,6 +21,30 @@ pub fn pose_section<V: 'static>(viewport: Entity<Viewport>, cx: &Context<V>) -> 
     if !viewport.read(cx).pose_supported() {
         return div().into_any_element();
     }
+    if viewport.read(cx).animation_active() {
+        // One active pose at a time: an animation owns the pose until it is
+        // removed, which stops its playback first.
+        return div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_3()
+            .pb_2()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("POSE"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("An animation owns the pose. Exit Animation before posing manually."),
+            )
+            .into_any_element();
+    }
     let (active, report, display, influence, include_inferred, inferred_count) = {
         let state = viewport.read(cx);
         let edited = state.pose().is_some_and(|pose| !pose.is_reference());

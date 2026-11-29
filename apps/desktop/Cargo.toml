@@ -21,6 +21,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 image.workspace = true
 jpeg-decoder.workspace = true
+lforge-animation.workspace = true
 lforge-binary.workspace = true
 lforge-core.workspace = true
 lforge-model.workspace = true

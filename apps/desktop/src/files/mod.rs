@@ -4,6 +4,7 @@
 //! it, e.g. `mods\pack.zip\cars\data.rpf\Recovered Entries`. [`list`] and
 //! [`read`] resolve such paths, so callers treat archives like folders.
 
+pub mod animation;
 pub mod archive;
 #[cfg(test)]
 mod eviction;

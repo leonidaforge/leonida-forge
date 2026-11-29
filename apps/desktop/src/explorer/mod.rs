@@ -885,6 +885,43 @@ impl Explorer {
         let entry_type = entry.resource_type;
         let access = self.access();
         let gta_root = self.workspace.gta.clone();
+        // A declared animation row opens the Animation Viewer, which verifies the
+        // structure itself. A file whose only claim is its extension is checked
+        // first, so a mislabelled payload keeps the Binary Inspector fallback.
+        let declared_animation = matches!(entry_type, Some(67) | Some(70));
+        let extension_animation = entry
+            .extension()
+            .is_some_and(|extension| matches!(extension.as_str(), "zcd" | "zpm"));
+        if declared_animation {
+            crate::viewers::animation::open(path, access, gta_root, entry_type, cx);
+            return;
+        }
+        if extension_animation {
+            let (probe_path, probe_access) = (path.clone(), access.clone());
+            let root = gta_root.clone();
+            cx.spawn(async move |_this, cx| {
+                let result = cx
+                    .background_spawn({
+                        let (path, access) = (probe_path.clone(), probe_access.clone());
+                        async move {
+                            let cancel = AtomicBool::new(false);
+                            crate::files::animation::load_dictionary(&path, &access, &cancel)
+                        }
+                    })
+                    .await;
+                cx.update(|cx| match result {
+                    Ok(_) => {
+                        crate::viewers::animation::open(probe_path, probe_access, root, None, cx)
+                    }
+                    Err(err) => {
+                        log::warn!("{}: {err}", probe_path.display());
+                        open_binary_inspector(probe_path, probe_access, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         let kind = model_entry_kind(entry);
         if kind == Some(ModelEntryKind::Direct) {
             // A declared model row. The declared type selects the candidate;

@@ -318,6 +318,13 @@ pub struct Viewport {
     pose_cache: Option<Arc<PoseFrame>>,
     /// The reference frame that restores the authored skeleton after pose mode.
     pose_restore: Option<Arc<PoseFrame>>,
+    /// The pose a native animation sampler produced. It owns the display while
+    /// it is set, so a manual session and an animation can never write the same
+    /// active pose.
+    animation: Option<Arc<PoseFrame>>,
+    /// The reference frame that restores the authored skeleton after the
+    /// animation is removed.
+    animation_restore: Option<Arc<PoseFrame>>,
     framed: bool,
     requests: Option<LatestSender<Request>>,
     next_generation: u64,
@@ -370,6 +377,8 @@ impl Viewport {
             pose: None,
             pose_cache: None,
             pose_restore: None,
+            animation: None,
+            animation_restore: None,
             framed: false,
             requests,
             next_generation: 0,
@@ -501,6 +510,41 @@ impl Viewport {
         self.scene.supports_deformation()
     }
 
+    pub fn animation_active(&self) -> bool {
+        self.animation.is_some()
+    }
+
+    /// Displays an animation pose, or returns to the authored skeleton.
+    ///
+    /// Attaching an animation replaces any manual pose session: two sources
+    /// must never update the active pose at once. Removing the animation sends
+    /// one reference frame so the joint matrices and the overlay return to the
+    /// authored skeleton.
+    pub fn set_animation_frame(&mut self, frame: Option<Arc<PoseFrame>>, cx: &mut Context<Self>) {
+        match frame {
+            Some(frame) => {
+                self.pose = None;
+                self.pose_cache = None;
+                self.pose_restore = None;
+                self.animation = Some(frame);
+                self.animation_restore = None;
+            }
+            None => {
+                if self.animation.take().is_none() {
+                    return;
+                }
+                self.animation_restore = self
+                    .scene
+                    .skeleton
+                    .as_ref()
+                    .and_then(|skeleton| PoseFrame::reference(skeleton).ok())
+                    .map(Arc::new);
+            }
+        }
+        self.request_frame();
+        cx.notify();
+    }
+
     pub fn is_pose_mode(&self) -> bool {
         self.pose.is_some()
     }
@@ -511,7 +555,10 @@ impl Viewport {
 
     /// Enters pose mode at the verified reference pose.
     pub fn enter_pose_mode(&mut self, cx: &mut Context<Self>) {
-        if self.pose.is_some() || !self.pose_supported() {
+        // An animation owns the active pose while it is attached; the caller
+        // removes it first, which is what the pose panel and the animation
+        // panel both do.
+        if self.pose.is_some() || self.animation.is_some() || !self.pose_supported() {
             return;
         }
         let bones = self
@@ -759,9 +806,50 @@ impl Viewport {
         Some(bounds)
     }
 
+    /// Bounds of the animated skeleton while an animation pose is displayed.
+    ///
+    /// The placeholder geometry of the ambient body proxy spans 25 metres, so
+    /// framing it would bury the skeleton. When the meshes are hidden the
+    /// animated bone positions alone decide the framing, which is what
+    /// skeleton-only mode needs.
+    fn animation_view_bounds(&self) -> Option<Aabb> {
+        let frame = self.animation.as_ref()?;
+        let mut bounds = Aabb::EMPTY;
+        for position in &frame.bone_positions {
+            bounds = bounds.extend(*position);
+        }
+        if !bounds.is_finite() || bounds.is_empty() {
+            return None;
+        }
+        if self.any_mesh_visible() {
+            // The geometry stays in frame while it is shown, so it belongs to
+            // the bounds too.
+            for (index, mesh) in self.scene.meshes.iter().enumerate() {
+                if !self.visibility.mesh(index) {
+                    continue;
+                }
+                for primitive in &mesh.primitives {
+                    for vertex in &primitive.vertices {
+                        let point = mesh
+                            .transform
+                            .transform_point3(glam::Vec3::from(vertex.position));
+                        bounds = bounds.extend(point);
+                    }
+                }
+            }
+        }
+        Some(bounds.sanitized())
+    }
+
     /// Bounds of the meshes that are currently shown. Falls back to the whole
     /// scene when nothing is visible, so framing never fails.
     fn visible_bounds(&self) -> Aabb {
+        if let Some(bounds) = self.animation_view_bounds()
+            && bounds.is_finite()
+            && !bounds.is_empty()
+        {
+            return bounds;
+        }
         if let Some(bounds) = self.posed_view_bounds()
             && bounds.is_finite()
             && !bounds.is_empty()
@@ -843,7 +931,12 @@ impl Viewport {
         if self.size.width.0 <= 0 || self.size.height.0 <= 0 {
             return;
         }
-        let pose = self.pose_frame().or_else(|| self.pose_restore.clone());
+        let pose = self
+            .animation
+            .clone()
+            .or_else(|| self.pose_frame())
+            .or_else(|| self.pose_restore.clone())
+            .or_else(|| self.animation_restore.clone());
         let Some(requests) = &self.requests else {
             return;
         };
