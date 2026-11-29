@@ -50,9 +50,9 @@ use std::collections::HashMap;
 
 use crate::psin::pso::{
     ArrayElements, ArrayValue, Bitset, ContainerFault, ContainerFaultKind, Content, EnumValue,
-    EnumValueMatch, Enumeration, Field, FieldValue, Limits, Location, MapValue, PoolEntry,
-    PoolKind, Record, RecordLink, Reference, ReferenceFault, Resolution, Scalar, Span, Structure,
-    Target, TextValue, Value,
+    EnumValueMatch, Enumeration, Field, FieldValue, Limits, Location, MapEntries, MapValue,
+    PoolEntry, PoolKind, Record, RecordLink, Reference, ReferenceFault, Resolution, Scalar, Span,
+    Structure, Target, TextValue, Value,
 };
 use crate::resource::{self, PageMap, Pointer, Segment};
 
@@ -242,14 +242,10 @@ impl Document {
                             .unwrap_or(depth),
                         _ => depth,
                     },
-                    Value::Map(map) => match &map.entries {
-                        Ok((_, records)) => records
-                            .iter()
-                            .map(|record| record_depth(record, depth + 1))
-                            .max()
-                            .unwrap_or(depth),
-                        _ => depth,
-                    },
+                    // A map's entries are links into the block that holds
+                    // them, so they add no depth here: the block's own records
+                    // are walked where they are stored.
+                    Value::Map(_) => depth,
                     _ => depth,
                 };
                 deepest = deepest.max(nested);
@@ -291,7 +287,9 @@ impl Document {
         if self.blocks.is_empty() && self.header.blocks != 0 {
             return "failed";
         }
-        if self.complete() {
+        // A read the node budget cut is not a whole read, whatever the blocks
+        // themselves say.
+        if self.complete() && !self.truncated {
             "decoded"
         } else {
             "partial"
@@ -995,7 +993,14 @@ impl Reader<'_> {
                 "field {:#010x} of structure {:#010x} lies past its record",
                 field.name, structure.name
             ));
-            return Ok(self.unresolved(structure, field, segment, start, 0));
+            return Ok(self.unresolved_in(
+                structure,
+                field,
+                segment,
+                start,
+                0,
+                "field_past_record",
+            ));
         }
         let extent = structure
             .extent(field)
@@ -1053,8 +1058,20 @@ impl Reader<'_> {
             }
             TYPE_BITSET => {
                 // The bit set is sized by its declared bit count, and the same
-                // rule holds in both forms.
+                // rule holds in both forms. A field whose storage is narrower
+                // than that width keeps the bytes it has, like every other
+                // field of this decoder.
                 let width = crate::psin::pso::bitset_width(field.upper()).unwrap_or(16);
+                if width > extent {
+                    return Ok(self.unresolved_in(
+                        structure,
+                        field,
+                        segment,
+                        start,
+                        width,
+                        "storage_narrower_than_type",
+                    ));
+                }
                 let read = width.min(8);
                 match self.segments.at(segment, start, read) {
                     Some(bytes) => {
@@ -1098,7 +1115,18 @@ impl Reader<'_> {
                         None => Ok(self.unresolved(structure, field, segment, start, extent)),
                     }
                 }
-                _ => Ok(self.unresolved(structure, field, segment, start, extent)),
+                // The type states a width and the storage is narrower. That is
+                // a different fact from a type of unknown width, and it is
+                // reported apart.
+                Some(width) => Ok(self.unresolved_in(
+                    structure,
+                    field,
+                    segment,
+                    start,
+                    width,
+                    "storage_narrower_than_type",
+                )),
+                None => Ok(self.unresolved(structure, field, segment, start, extent)),
             },
         }
     }
@@ -1113,12 +1141,35 @@ impl Reader<'_> {
         start: u32,
         width: u32,
     ) -> Value {
+        self.unresolved_in(
+            structure,
+            field,
+            segment,
+            start,
+            width,
+            "no_established_width",
+        )
+    }
+
+    /// The same, with the reason stated: a field whose storage is narrower than
+    /// its type is not a field of unknown width, and a field outside its record
+    /// has no storage at all. The two are reported apart, as the container form
+    /// reports them.
+    fn unresolved_in(
+        &self,
+        structure: &Structure,
+        field: &Field,
+        segment: Segment,
+        start: u32,
+        width: u32,
+        category: &'static str,
+    ) -> Value {
         let width = width.min(structure.size.saturating_sub(field.offset));
         Value::Unresolved {
             code: field.code(),
             upper: field.upper(),
             auxiliary: field.auxiliary,
-            category: "no_established_width",
+            category,
             raw: self
                 .segments
                 .at(segment, start, width)
@@ -1423,6 +1474,14 @@ impl Reader<'_> {
                 self.note_inbound(number);
             }
             self.unresolved += unresolved;
+            if let Some((stated, stored)) =
+                crate::psin::pso::stride_disagreement(descriptor.type_word, block.id)
+            {
+                self.issues.push(format!(
+                    "the elements of structure {:#010x} field {:#010x} are {:#010x}, which states {stated} bytes, and block {number} stores {stored}",
+                    structure.name, field.name, descriptor.type_word
+                ));
+            }
             let count = elements.len();
             self.spend(count).map_err(|err| {
                 ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
@@ -1524,13 +1583,24 @@ impl Reader<'_> {
         })
     }
 
-    /// Reads a map's entry records.
+    /// Reads a map's entries: the block records its reference names.
     ///
-    /// A `0x75` map states its entry count and, in the second word, the number
-    /// of hash buckets, which is a different number: the two are not required
-    /// to agree here. The entries are whole records of the structure the target
-    /// block's type names, in stored order, so duplicate keys survive.
-    fn resolve_map(&mut self, words: HeaderWords) -> Result<(u32, Vec<Record>), ContainerFault> {
+    /// A `0x75` map states its entry count and a larger second word, whose
+    /// meaning is not established, so the two are never compared. The entries
+    /// are whole records of the structure the target block's type names, in
+    /// stored order, so duplicate keys survive. They are kept as links: the
+    /// block holds the values, and a copy per map would decode every value in
+    /// them again and expand a map stored in an entry record on every reach.
+    fn resolve_map(&mut self, words: HeaderWords) -> Result<MapEntries, ContainerFault> {
+        // An empty map is an all-zero header, so the count is read before the
+        // leading word it does not have to carry.
+        if words.count == 0 {
+            return Ok(MapEntries {
+                structure: 0,
+                stride: 0,
+                links: Vec::new(),
+            });
+        }
         if let Some(leading) = words.leading
             && leading != 1
         {
@@ -1544,9 +1614,6 @@ impl Reader<'_> {
                 ContainerFaultKind::TrailingWordNonZero,
                 format!("the map's trailing word is {:#x}", words.tail),
             ));
-        }
-        if words.count == 0 {
-            return Ok((0, Vec::new()));
         }
         let Some((number, offset)) = self.resolve(words.reference) else {
             return Err(ContainerFault::new(
@@ -1608,17 +1675,24 @@ impl Reader<'_> {
             ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
         })?;
         self.note_inbound(number);
-        let mut records = Vec::with_capacity(count as usize);
+        let first = offset / structure.size;
+        let mut links = Vec::with_capacity(count as usize);
         for index in 0..count {
-            let at = block.offset + offset + index * structure.size;
-            records.push(
-                self.read_record(&structure, at, block.segment, 0, &mut Vec::new())
-                    .map_err(|err| {
-                        ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
-                    })?,
-            );
+            links.push(RecordLink {
+                index: first + index,
+                target: Target {
+                    block: number,
+                    record: first + index,
+                    offset: offset + index * structure.size,
+                    structure: structure.name,
+                },
+            });
         }
-        Ok((structure.name, records))
+        Ok(MapEntries {
+            structure: structure.name,
+            stride: structure.size,
+            links,
+        })
     }
 
     fn structure(&self, name: u32) -> Option<&Structure> {
@@ -1865,11 +1939,6 @@ fn mark_inbound(record: &Record, inbound: &mut [bool]) {
             Value::Map(map) => {
                 if let Resolution::Located(location) = map.span.resolution {
                     mark_block(inbound, location.block);
-                }
-                if let Ok((_, records)) = &map.entries {
-                    for record in records {
-                        mark_inbound(record, inbound);
-                    }
                 }
             }
             Value::Structure(record) => mark_inbound(record, inbound),

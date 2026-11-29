@@ -583,70 +583,29 @@ pub struct ElementStride {
 
 /// The stride an element descriptor's elements have in a block of `block_id`.
 ///
-/// The descriptor's own type comes first: it is what the schema states the
-/// elements are, and reading them at any other width would contradict the
-/// field record. The target block's own type is the fallback, and either
-/// candidate has to fit the span the header states — `wanted` elements from
-/// the start of `available` bytes — so a width that would read past the block
-/// is never chosen. A stride is never inferred from `available` divided by
-/// `wanted`: that equation has a solution for every divisor, and the block's
-/// length is not evidence of the element size.
-pub fn element_stride(
-    word: u32,
-    block_id: u32,
-    wanted: usize,
-    available: usize,
-) -> Result<ElementStride, ContainerFault> {
+/// The block is where the bytes are, so its own type governs the stride: a
+/// pool of `0x4d` stores four bytes an element where a `0x4d` field occupies
+/// eight, and reading the array at the field's width would step through the
+/// pool wrongly. The element descriptor's type decides only when the block
+/// establishes no width of its own, which is the case of a block whose type
+/// this decoder does not interpret. When neither states a width, the block's
+/// pool kind is tried, and when none of the three does, the container is
+/// refused as an element type with no established width.
+///
+/// Two claims follow from that order:
+///
+/// - The stride never contradicts the block's own element width, so a value is
+///   never read across element boundaries.
+/// - A value is read only when the type's own reader consumes exactly the
+///   stride, so a `divisor`-grade width never becomes a scalar claim.
+///
+/// A stride is never inferred from `available` divided by `wanted`: that
+/// equation has a solution for every divisor, and a block's length is not
+/// evidence of the element size. A width that leaves the span short is
+/// returned, so the caller reports a truncation rather than a different layout.
+pub fn element_stride(word: u32, block_id: u32) -> Result<ElementStride, ContainerFault> {
     let code = word as u16;
     let upper = (word >> 16) as u16;
-    let fits = |width: u32| {
-        width > 0
-            && (wanted as u64)
-                .checked_mul(u64::from(width))
-                .is_some_and(|bytes| bytes <= available as u64)
-    };
-    let stated = type_width(code, upper);
-    if let Some(width) = stated
-        && fits(width)
-    {
-        return Ok(ElementStride {
-            width,
-            evidence: WidthEvidence::FieldWidth,
-            from_descriptor: true,
-        });
-    }
-    // The descriptor's width does not explain the span the header states. The
-    // target block's own type may: a `0x4d` pool is four bytes an element even
-    // where a `0x4d` field is eight.
-    if let Some(width) = pool_element_width(block_id)
-        && fits(width.width)
-    {
-        return Ok(ElementStride {
-            width: width.width,
-            evidence: width.evidence,
-            from_descriptor: false,
-        });
-    }
-    if let Some(width) = PoolKind::of(block_id).and_then(|kind| kind.stride())
-        && fits(width as u32)
-    {
-        return Ok(ElementStride {
-            width: width as u32,
-            evidence: WidthEvidence::PoolType,
-            from_descriptor: false,
-        });
-    }
-    // Neither width explains the count. The span is then shorter than the
-    // header says, which is a truncated read rather than a different layout:
-    // the descriptor's width still stands and the caller reports how many
-    // elements the block actually holds.
-    if let Some(width) = stated {
-        return Ok(ElementStride {
-            width,
-            evidence: WidthEvidence::FieldWidth,
-            from_descriptor: true,
-        });
-    }
     if let Some(width) = pool_element_width(block_id) {
         return Ok(ElementStride {
             width: width.width,
@@ -654,9 +613,16 @@ pub fn element_stride(
             from_descriptor: false,
         });
     }
-    if let Some(width) = PoolKind::of(block_id).and_then(|kind| kind.stride()) {
+    if let Some(width) = type_width(code, upper) {
         return Ok(ElementStride {
-            width: width as u32,
+            width,
+            evidence: WidthEvidence::FieldWidth,
+            from_descriptor: true,
+        });
+    }
+    if let Some(stride) = PoolKind::of(block_id).and_then(|kind| kind.stride()) {
+        return Ok(ElementStride {
+            width: stride as u32,
             evidence: WidthEvidence::PoolType,
             from_descriptor: false,
         });
@@ -667,6 +633,16 @@ pub fn element_stride(
             "the element descriptor's type {code:#x} has no established width and block {block_id:#010x} establishes none"
         ),
     ))
+}
+
+/// The element width a block states, and the one its element type states, when
+/// the two disagree. Nothing is refused for it, because the block is the
+/// storage: the disagreement is reported so a schema that states another width
+/// than its pool is visible.
+pub fn stride_disagreement(word: u32, block_id: u32) -> Option<(u32, u32)> {
+    let stated = type_width(word as u16, (word >> 16) as u16)?;
+    let stored = pool_element_width(block_id)?.width;
+    (stated != stored).then_some((stated, stored))
 }
 
 /// Reads `wanted` elements of `word` from `bytes`, which start at the span's
@@ -685,7 +661,7 @@ pub fn read_span_elements(
     auxiliary: u32,
     bind: &mut dyn FnMut(u64) -> Reference,
 ) -> Result<ArrayElements, ContainerFault> {
-    let stride = element_stride(word, block_id, wanted, bytes.len())?;
+    let stride = element_stride(word, block_id)?;
     // A span shorter than the header states is read as far as it goes; the
     // caller sees a shorter element list than the count and reports it.
     let available = bytes.len() / stride.width as usize;
@@ -1413,7 +1389,7 @@ pub struct ArrayValue {
     pub elements: Result<ArrayElements, ContainerFault>,
 }
 
-/// A map and the entry records its reference points at.
+/// A map and the block records its reference names.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapValue {
     pub span: Span,
@@ -1421,8 +1397,23 @@ pub struct MapValue {
     pub key_descriptor: u16,
     /// The index of the value descriptor.
     pub value_descriptor: u16,
-    /// The entry structure and its records, or why they could not be read.
-    pub entries: Result<(u32, Vec<Record>), ContainerFault>,
+    /// The entry structure and where its records are, or why they could not be
+    /// read.
+    pub entries: Result<MapEntries, ContainerFault>,
+}
+
+/// A map's entries, as the records they are.
+///
+/// An entry is not a copy of a record: it is a record of the block the map
+/// names. Reading the records again into the map would decode every value
+/// inside them a second time, and a map stored in an entry record would expand
+/// again every time it is reached, so the entries are links and the block
+/// holds the values once.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapEntries {
+    pub structure: u32,
+    pub stride: u32,
+    pub links: Vec<RecordLink>,
 }
 
 /// One bit set.
@@ -1773,6 +1764,7 @@ impl Document {
         let whole = decoded == records
             && unsupported == 0
             && !short
+            && !self.truncated
             && self.header_matches() != Some(false);
         if whole { "decoded" } else { "partial" }
     }
@@ -2995,6 +2987,14 @@ fn resolve_array(
             descriptor.auxiliary,
             &mut |word| bind_reference(document, word),
         )?;
+        // The block is the storage, so its width is the stride, but a schema
+        // that states another width for the same elements is worth stating.
+        if let Some((stated, stored)) = stride_disagreement(descriptor.type_word, block.id) {
+            budget.note(format!(
+                "the elements of structure {:#010x} field {:#010x} are {:#010x}, which states {stated} bytes, and block {} stores {stored}",
+                structure.name, field.name, descriptor.type_word, block.index
+            ));
+        }
         let count = elements.len();
         budget.spend(count).map_err(|err| {
             ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
@@ -3106,18 +3106,23 @@ fn read_map(
 ///
 /// The two length words are not interchangeable. A `0x71` map states its entry
 /// count and the same capacity, and every observed map agrees. A `0x75` map
-/// states the entry count and the number of hash buckets, which is a different
-/// number, so no equality is required of it.
+/// states the entry count and a second word that is 7 to 12 times larger in the
+/// four observed maps; what that word counts is not established, so no equality
+/// is required of it.
 fn resolve_map(
     payload: &[u8],
     document: &Document,
     header: Span,
     budget: &mut Budget,
-) -> Result<(u32, Vec<Record>), ContainerFault> {
+) -> Result<MapEntries, ContainerFault> {
     // An empty map is an all-zero header: a map that holds nothing stores no
     // leading word either, so the count is checked before the leading word is.
     if header.count == 0 {
-        return Ok((0, Vec::new()));
+        return Ok(MapEntries {
+            structure: 0,
+            stride: 0,
+            links: Vec::new(),
+        });
     }
     if let Some(leading) = header.leading
         && leading != 1
@@ -3190,34 +3195,24 @@ fn resolve_map(
             "a map names {wanted} entries; the first {count} were decoded"
         ));
     }
-    let mut records = Vec::with_capacity(count);
+    let first = (start as u32) / structure.size;
+    let mut links = Vec::with_capacity(count);
     for index in 0..count as u32 {
-        let record_at = block
-            .offset
-            .checked_add(location.offset)
-            .and_then(|base| base.checked_add(index * structure.size))
-            .ok_or_else(|| {
-                ContainerFault::new(
-                    ContainerFaultKind::OffsetPastBlock,
-                    "the map's record offset overflows",
-                )
-            })?;
-        records.push(
-            read_record(
-                payload,
-                document,
-                structure,
-                record_at,
-                budget,
-                &mut Vec::new(),
-                0,
-            )
-            .map_err(|err| {
-                ContainerFault::new(ContainerFaultKind::BudgetRefused, err.to_string())
-            })?,
-        );
+        links.push(RecordLink {
+            index: first + index,
+            target: Target {
+                block: location.block,
+                record: first + index,
+                offset: (start as u32) + index * structure.size,
+                structure: structure.name,
+            },
+        });
     }
-    Ok((structure.name, records))
+    Ok(MapEntries {
+        structure: structure.name,
+        stride: structure.size,
+        links,
+    })
 }
 
 /// Reads an inline array: the elements are stored inside the record that

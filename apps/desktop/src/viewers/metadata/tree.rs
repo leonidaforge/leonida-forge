@@ -357,12 +357,12 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
             let head = format!("map[{}]", map.span.count);
             match &map.entries {
                 Err(fault) => (format!("{head}  \u{00B7}  {fault}"), Tone::Warning),
-                Ok((structure, records)) => (
+                Ok(entries) => (
                     format!(
                         "{head} of entries {}{}  \u{00B7}  {} entries",
-                        hash32(*structure),
-                        name_of(names, *structure),
-                        records.len()
+                        hash32(entries.structure),
+                        name_of(names, entries.structure),
+                        entries.links.len()
                     ),
                     Tone::Normal,
                 ),
@@ -1043,9 +1043,22 @@ impl<'a> Walker<'a> {
                 }
             },
             Value::Map(map) => {
-                if let Ok((_, records)) = &map.entries {
-                    for record in records.iter().take(MAX_CHILDREN) {
-                        self.record_rows(depth + 1, record);
+                if let Ok(entries) = &map.entries {
+                    for (index, link) in entries.links.iter().take(MAX_CHILDREN).enumerate() {
+                        self.push(Row {
+                            depth: depth + 1,
+                            label: format!("[{index}]"),
+                            detail: format!(
+                                "record {} of {}{} at offset {}",
+                                link.target.record,
+                                hash32(link.target.structure),
+                                name_of(self.names, link.target.structure),
+                                link.target.offset
+                            ),
+                            copy: format!("0x{:08X}", link.target.structure),
+                            expandable: false,
+                            tone: Tone::Muted,
+                        });
                     }
                 }
             }
@@ -1070,7 +1083,7 @@ impl<'a> Walker<'a> {
             Value::Map(map) => map
                 .entries
                 .as_ref()
-                .is_ok_and(|(_, records)| !records.is_empty()),
+                .is_ok_and(|entries| !entries.links.is_empty()),
             _ => false,
         }
     }

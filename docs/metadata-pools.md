@@ -118,12 +118,16 @@ charged for a read it refused.
 the CLI, JSON, XML and the viewer all read it rather than derive their own.
 
 - `decoded` — every block was read to its full extent, no block is unsupported, no
-  decoded pool is shorter than its element count, and the copied header's counts
-  match where the form copies one. An element width that is only a `divisor`
-  candidate does not by itself make a document partial: the boundaries are
-  established and the bytes are accounted for.
-- `partial` — a block was not read, a decoded pool stops short of its element
-  count, or the copied header disagrees with the tables.
+  decoded pool or container is shorter than its element or entry count, the copied
+  header's counts match where the form copies one, and no read was cut by the node
+  budget. An element width that is only a `divisor` candidate does not by itself
+  make a document partial: the boundaries are established and the bytes are
+  accounted for.
+- `partial` — a block was not read, a decoded pool or container stops short of its
+  element or entry count, the read was truncated by the node budget, or the copied
+  header disagrees with the tables. A truncated read is never `decoded`: one
+  document in `data.rpf` said `decoded` while its own counters said otherwise, and
+  the status now includes the truncation.
 - `failed` — the block table is empty when the header declares blocks.
 
 A note in `issues` records an anomaly in a block that was read whole — alignment
@@ -232,6 +236,16 @@ consumer that reads `type`/`offset`/`length` sees exactly what it saw before. Th
 counts gained `elements` and `elementsDecoded`, and the resource form no longer
 counts pool elements as records.
 
+One value representation did change, and a consumer of it has to be updated: a
+map's `entries` used to be a `records` array of whole entry records and is now the
+`structure`, `stride` and `links` shape an array of structures already used. The
+records themselves are unchanged and are still in the document, once, as the
+content of the block the map names; only the second copy is gone. XML states the
+same as `<entry index block offset record/>` elements instead of nested `<record>`
+elements. The reason is not size but correctness: as copies, a map's entries
+doubled every container inside them in the counts and expanded a map stored in an
+entry record on every reach.
+
 ## Desktop
 
 The Metadata Viewer lists a block as before and shows what it holds:
@@ -256,7 +270,7 @@ its own row:
 | array of kept elements | `array[n] of 0x004D at 4 B (divisor) · n elements kept, value not established`, each element its stored bytes |
 | empty array | `array[0] and holds nothing · element type 0x0030` |
 | array that was not read | `array[n] · <category>: <detail>` in the warning tone |
-| map | `map[n] of entries 0x00000105 · n entries`, each entry a record with its key and value fields |
+| map | `map[n] of entries 0x00000105 · n entries`, each entry a row naming the record the block holds |
 | embedded record | `structure 0x…`, its fields one level deeper |
 
 Search, copy, expansion and collapse work on these rows as on any other, and a
@@ -360,24 +374,40 @@ both forms call it, so a pool cannot mean two things in two documents:
    descriptor field is `descriptor_missing`.
 2. A structure element requires the target block to be that structure's block, the
    offset to be a whole record, and `count` whole records are linked in place.
-3. Any other element type is read at a stride chosen by precedence: the
-   descriptor's own field-table width, then the target block's pool width, then the
-   target block's typed-pool stride. The first candidate that the header's own
-   `count` fits wins. Nothing is derived from `block length / count`, which has a
-   solution for every divisor.
-4. The elements are read as values only when a reader consumes exactly that stride.
-   `0x4d` is the case that makes this matter: a field of that code is eight bytes
-   and a pool of it four, so an array of `0x4d` elements in a four-byte pool keeps
-   its bytes instead of reading eight-byte hashes out of four-byte words.
-5. When no candidate explains the count, the span is shorter than the header says.
-   The descriptor's width stands and the elements are read until the block ends,
-   which is recorded as a truncation.
+3. Any other element type is read at a stride the target block establishes, because
+   the block is where the bytes are: its own pool width first, then the element
+   descriptor's field-table width where the block establishes none, then the
+   block's typed-pool stride where neither does. Nothing is derived from
+   `block length / count`, which has a solution for every divisor, and no width is
+   chosen because it happens to fit before another one is tried. `0x4d` is the case
+   that makes the order matter: a field of that code is eight bytes and a pool of it
+   four, so an array of `0x4d` elements in a four-byte pool has four-byte elements.
+4. The elements are read as values only when a reader consumes exactly that stride,
+   so a `divisor`-grade width never becomes a scalar claim. A four-byte `0x4d` pool
+   keeps its bytes rather than reading eight-byte hashes out of four-byte words.
+5. A descriptor that states another width than its block is stated as a note on the
+   document. It is not a fault: the block is the storage, and the disagreement is
+   the schema's.
+6. When the span is shorter than the count states, the elements are read until the
+   block ends and the read is recorded as a truncation.
 
 Four outcomes are kept apart and counted apart: elements read, elements **kept**
 (stride established, value not), **empty** (nothing to read, the element word is
 still kept), and not read at all (a fault with a stable category). An empty array
 of an uninterpreted element type is not a decoding failure; an array of one that
 holds elements is.
+
+A map's entries are the records of the block its reference names, and the model
+holds them as links: the offset, the record index and the structure, beside the
+entry count. Reading the same records into the map as well would decode every
+value inside them a second time, and a map stored in an entry record would expand
+again on every reach. That is measurable, not theoretical: one resource reaches 64
+maps through 64-entry records and repeated the same blocks until the node budget
+stopped it, which is where the two `budget_refused` containers and most of the
+counted elements came from. The entries are links now, the block's records hold the
+values once, and the counters count each container once. Every non-empty map in the
+sampled population points at a block this decoder reads as whole records, which is
+why no entry value is lost by that representation.
 
 `Content` gained no variant for this. A fault is `ContainerFault { kind, detail }`:
 `kind` is the aggregation key, `detail` carries the numbers of the one occurrence,
@@ -389,21 +419,28 @@ and `Display` writes them together so a message stays as readable as before.
 
 | | `PSIN` before | `PSIN` after | `0DRP` before | `0DRP` after |
 | - | ------------: | -----------: | ------------: | -----------: |
-| `undecodedContainers` | 169,313 | 30 | 4,745 | 0 |
+| `undecodedContainers` | 169,313 | 14 | 4,745 | 0 |
 | `unresolvedReferences` | 71,030 | 0 | 0 | 0 |
-| arrays read | — | 2,731,777 / 2,731,805 | — | 1,975,579 / 1,975,579 |
-| maps read | — | 244,799 / 244,801 | — | 14,508 / 14,508 |
-| array elements read | — | 9,886,594 | — | 29,530,049 |
-| array elements kept | — | 35,413 | — | 725 |
-| empty arrays of an uninterpreted type | — | 32,383 | — | 4,199 |
+| arrays read | — | 1,730,454 / 1,730,468 | — | 1,072,599 / 1,072,599 |
+| maps read | — | 117,881 / 117,881 | — | 14,508 / 14,508 |
+| array elements read | — | 7,104,459 | — | 15,082,369 |
+| array elements kept | — | 26,622 | — | 725 |
+| empty arrays of an uninterpreted type | — | 29,129 | — | 4,199 |
 
-The 30 containers left in `PSIN` are 28 arrays of the single `0x30` block — whose
-type establishes no width in either vocabulary — and 2 containers the value budget
-refused in one document. Three documents moved from `decoded` to `partial` because
-reading millions of values reaches the node budget and a pool is then cut short:
-19,713 decoded and 34 partial, against 19,716 and 31 before. That is the budget
-being honest rather than a block being lost — before, those elements were not read
-at all and nothing was said.
+The array, map and element counts are lower than the first report of this pass
+because that report counted a map's entries a second time: an entry block is also a
+block of records, so every container inside it was counted once as block content and
+once per map reaching it. The values were never read twice — the block's records are
+the map's entries — but the counters said they were. With the entries as links the
+population reads 1,730,454 arrays and 117,881 maps in `PSIN` and 1,072,599 arrays and
+14,508 maps in `0DRP`, and the 2 containers the value budget refused are gone with
+the duplication that caused them.
+
+The 14 containers left in `PSIN` are arrays whose element type is `0x30`; its
+width is established by neither vocabulary, so they are reported with their type
+word and their length. Two documents moved from `decoded` to `partial` in this pass:
+one whose copied header disagrees with its tables, and one whose read the node
+budget cut. 19,713 documents are `decoded`, 34 are `partial`, none failed.
 
 ## Limits
 
@@ -416,7 +453,7 @@ at all and nothing was said.
 - The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x42`, `0x4b`,
   `0x53`, `0x5a`, `0x61`, `0x73`, `0x76`, `0x77` and the `0x4d`/`0x4f` family with a
   non-zero second byte (`0x0e4d`, `0x054f`, `0x124d`, …) are not interpreted. A
-  field of one of those keeps the bytes of its extent, and 1,850,868 values in
+  field of one of those keeps the bytes of its extent, and 1,571,720 values in
   `data.rpf` are reported unresolved for that reason. The second byte of a
   `0x4d`/`0x4f` code is **not** the field-table width: a `0x0e4d` field occupies
   four bytes in every occurrence while `type_width` states eight for `0x4d`.

@@ -221,11 +221,12 @@ pub(crate) fn count_value_gap(value: &Value, counts: &mut Counts, links: bool) {
                 counts.unresolved_references += 1;
             }
             match &map.entries {
-                Ok((_, records)) => {
+                Ok(_) => {
+                    // The entries are the block's records, and the block's own
+                    // content is counted where it is stored. Expanding them
+                    // here would count every value inside them twice, and a map
+                    // reached through an entry record would multiply.
                     counts.maps_decoded += 1;
-                    for record in records {
-                        count_value_gaps(record, counts, links);
-                    }
                 }
                 Err(fault) => {
                     counts.undecoded_containers += 1;
@@ -264,11 +265,9 @@ pub fn unresolved_type_words(
                     }
                 }
                 Value::Map(map) => {
-                    if let Ok((_, records)) = &map.entries {
-                        for inner in records {
-                            walk(inner, words);
-                        }
-                    }
+                    // A map's entries are links into a block, whose records the
+                    // walk reaches where they are stored.
+                    let _ = map;
                 }
                 _ => {}
             }
@@ -830,10 +829,16 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
             "reference": resolution_json(map.span.resolution, map.span.word),
             "entries": match &map.entries {
                 Err(fault) => fault_json(fault),
-                Ok((structure, records)) => json!({
-                    "structure": hash32(*structure),
-                    "structureCandidates": named(names, *structure),
-                    "records": records.iter().map(|record| record_json(record, names)).collect::<Vec<Json>>(),
+                Ok(entries) => json!({
+                    "structure": hash32(entries.structure),
+                    "structureCandidates": named(names, entries.structure),
+                    "stride": entries.stride,
+                    "links": entries.links.iter().map(|link| json!({
+                        "index": link.index,
+                        "block": link.target.block,
+                        "offset": link.target.offset,
+                        "record": link.target.record,
+                    })).collect::<Vec<Json>>(),
                 }),
             },
         }),
@@ -1415,21 +1420,17 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
                     attribute(out, "error", fault.detail.clone());
                     out.push_str("/>\n");
                 }
-                Ok((structure, records)) => {
-                    attribute(out, "structure", hash32(*structure));
+                Ok(entries) => {
+                    attribute(out, "structure", hash32(entries.structure));
+                    attribute(out, "stride", entries.stride);
                     out.push_str(">\n");
-                    for record in records {
-                        open(out, "record", depth + 1);
-                        attribute(out, "offset", record.offset);
-                        out.push_str(">\n");
-                        for field_value in &record.fields {
-                            open(out, "field", depth + 2);
-                            field_attributes(out, &field_value.field);
-                            out.push_str(">\n");
-                            value_xml(out, &field_value.value, names, depth + 3);
-                            close(out, "field", depth + 2);
-                        }
-                        close(out, "record", depth + 1);
+                    for link in &entries.links {
+                        open(out, "entry", depth + 1);
+                        attribute(out, "index", link.index);
+                        attribute(out, "block", link.target.block);
+                        attribute(out, "offset", link.target.offset);
+                        attribute(out, "record", link.target.record);
+                        close(out, "entry", depth + 1);
                     }
                     close(out, "value", depth);
                 }

@@ -1606,9 +1606,10 @@ fn collect_odrp_texts(document: &OdrpDocument, sink: &mut dyn FnMut(&str)) {
                     }
                 }
                 Value::Map(map) => {
-                    if let Ok((_, records)) = &map.entries {
-                        stack.extend(records.iter());
-                    }
+                    // The entries are block records, and the stack is seeded
+                    // with every block record, so expanding them here would
+                    // read the same values twice.
+                    let _ = map;
                 }
                 _ => {}
             }

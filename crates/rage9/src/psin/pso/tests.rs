@@ -1139,9 +1139,9 @@ fn a_0x5c_array_header_is_a_32_bit_count_and_capacity() {
 
 #[test]
 fn a_0x75_map_header_states_its_entries_and_its_buckets() {
-    // A map field is `0x75`; its two words are the entry count and the hash
-    // bucket count, which are different numbers, so the entries are read
-    // without the two being compared.
+    // A map field is `0x75`; its two words are the entry count and a second
+    // count that is larger in every observed map and must not be compared to
+    // the first, so the entries are read without the two being compared.
     const ENTRY: u32 = 0x5555_5555;
     let mut root = u32_header(2, 20, 2, 0);
     root.resize(16, 0);
@@ -1175,9 +1175,10 @@ fn a_0x75_map_header_states_its_entries_and_its_buckets() {
     let Value::Map(map) = &records[0].fields[0].value else {
         panic!("a map");
     };
-    let (structure, records) = map.entries.as_ref().expect("the entries are read");
-    assert_eq!(*structure, ENTRY);
-    assert_eq!(records.len(), 2);
+    let entries = map.entries.as_ref().expect("the entries are read");
+    assert_eq!(entries.structure, ENTRY);
+    assert_eq!(entries.links.len(), 2);
+    assert_eq!(entries.stride, 8);
     assert_eq!(map.span.count, 2);
     assert_eq!(map.span.capacity, 20);
 }
@@ -1297,7 +1298,7 @@ fn an_empty_map_needs_no_leading_word() {
         panic!("a map");
     };
     assert_eq!(
-        map.entries.as_ref().map(|(_, records)| records.len()),
+        map.entries.as_ref().map(|entries| entries.links.len()),
         Ok(0)
     );
 }
@@ -1410,4 +1411,82 @@ fn an_array_length_within_its_capacity_is_read() {
         panic!("hash values");
     };
     assert_eq!(values.len(), 2);
+}
+
+#[test]
+fn the_block_states_the_stride_when_the_descriptor_states_another() {
+    // A `0x4d` field type occupies eight bytes in a record, and a `0x4d` pool
+    // stores four bytes an element. The block is where the bytes are, so the
+    // elements are four bytes and no 64-bit value is claimed from them.
+    let mut root = u32_header(2, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x4d, 0),
+        )
+        .block(ROOT, root)
+        .block(0x4d, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+        .build();
+    assert_eq!(
+        first_array(&payload).expect("the elements are read"),
+        ArrayElements::Kept {
+            code: 0x4d,
+            width: 4,
+            evidence: WidthEvidence::Divisor,
+            bytes: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+        }
+    );
+}
+
+#[test]
+fn a_composite_element_code_is_read_at_the_block_width() {
+    // `0x0e4d` is a composite code whose own width the field table does not
+    // state; the block it points at stores `0x4d` elements, four bytes each.
+    let mut root = u32_header(2, 2, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x0e4d, 0),
+        )
+        .block(ROOT, root)
+        .block(0x4d, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+        .build();
+    let ArrayElements::Kept {
+        code,
+        width,
+        evidence,
+        bytes,
+    } = first_array(&payload).expect("the elements are read")
+    else {
+        panic!("kept elements");
+    };
+    assert_eq!(code, 0x0e4d);
+    assert_eq!(width, 4);
+    assert_eq!(evidence, WidthEvidence::Divisor);
+    assert_eq!(bytes.len(), 8);
+}
+
+#[test]
+fn a_container_read_past_its_span_leaves_the_document_partial() {
+    // Four elements are named and the block holds two, so the read is
+    // truncated: the structural decode succeeded, and the document must not
+    // say so without saying this.
+    let mut root = u32_header(4, 4, 2, 0);
+    root.resize(16, 0);
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            16,
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, TYPE_HASH32 as u32, 0),
+        )
+        .block(ROOT, root)
+        .block(TYPE_HASH32 as u32, u32_elements(&[1, 2]))
+        .build();
+    let document = decode(&payload).expect("the container decodes");
+    assert!(document.truncated, "{:?}", document.issues);
+    assert_eq!(document.status(), "partial");
 }

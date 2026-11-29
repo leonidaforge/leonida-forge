@@ -511,11 +511,11 @@ fn a_map_reports_its_buckets_and_the_entries_they_hold() {
     };
     assert_eq!(map.span.count, 1);
     assert_eq!(map.span.capacity, 2);
-    let Ok((structure, records)) = &map.entries else {
+    let Ok(entries) = &map.entries else {
         panic!("entries: {:?}", map.entries);
     };
-    assert_eq!(*structure, 0x101);
-    assert_eq!(records.len(), 1);
+    assert_eq!(entries.structure, 0x101);
+    assert_eq!(entries.links.len(), 1);
 }
 
 #[test]
@@ -912,4 +912,57 @@ fn a_demoted_header_pool_is_an_issue_and_not_a_truncation() {
         "{:?}",
         document.issues
     );
+}
+
+#[test]
+fn a_field_wider_than_its_storage_says_that_it_is() {
+    // The type states four bytes and the field has two. The bytes it has are
+    // kept, and the reason is the narrow storage, not an unknown width.
+    let (system, graphics) = Builder::new()
+        .structure(StructureSpec {
+            name: 0xAAAA_0001,
+            size: 8,
+            flags: 0,
+            fields: vec![field(0x1111_2222, 6, 0x21, 0)],
+        })
+        .block(records(
+            0xAAAA_0001,
+            vec![vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]],
+        ))
+        .build();
+    let document = decode(&system, &graphics).expect("a document");
+    let Some(Content::Records { records, .. }) = document.blocks.first().map(|b| &b.content) else {
+        panic!("records");
+    };
+    let Value::Unresolved { category, raw, .. } = &records[0].fields[0].value else {
+        panic!("an unread value");
+    };
+    assert_eq!(*category, "storage_narrower_than_type");
+    assert_eq!(raw, &vec![0x77, 0x88]);
+}
+
+#[test]
+fn a_bit_set_wider_than_its_storage_says_that_it_is() {
+    // Sixty-four declared bits are eight bytes; the field has four.
+    let (system, graphics) = Builder::new()
+        .structure(StructureSpec {
+            name: 0xAAAA_0001,
+            size: 8,
+            flags: 0,
+            fields: vec![field(0x1111_2222, 4, (64 << 16) | 0x65, 0)],
+        })
+        .block(records(
+            0xAAAA_0001,
+            vec![vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]],
+        ))
+        .build();
+    let document = decode(&system, &graphics).expect("a document");
+    let Some(Content::Records { records, .. }) = document.blocks.first().map(|b| &b.content) else {
+        panic!("records");
+    };
+    let Value::Unresolved { category, raw, .. } = &records[0].fields[0].value else {
+        panic!("an unread value");
+    };
+    assert_eq!(*category, "storage_narrower_than_type");
+    assert_eq!(raw.len(), 4);
 }

@@ -450,11 +450,9 @@ fn count_text_faults(document: &odrp::Document) -> (u64, u64) {
                     }
                 }
                 lforge_rage9::psin::pso::Value::Map(map) => {
-                    if let Ok((_, records)) = &map.entries {
-                        for inner in records {
-                            visit(inner, faults);
-                        }
-                    }
+                    // The entries are block records, visited where they are
+                    // stored.
+                    let _ = map;
                 }
                 _ => {}
             }
