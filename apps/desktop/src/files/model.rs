@@ -3917,7 +3917,12 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let loaded = load_with_cancel(&path, &access, Some(Path::new(&root)), &cancel)
             .expect("the fish trophy");
-        let primitives: usize = loaded.scene.meshes.iter().map(|mesh| mesh.primitives.len()).sum();
+        let primitives: usize = loaded
+            .scene
+            .meshes
+            .iter()
+            .map(|mesh| mesh.primitives.len())
+            .sum();
         let resolved = loaded
             .texture_bindings
             .iter()
@@ -3931,7 +3936,11 @@ mod tests {
             loaded.scene.triangle_count(),
             loaded.scene.materials.len(),
             loaded.texture_bindings.len(),
-            if loaded.scene.skeleton.is_some() { "present" } else { "none" }
+            if loaded.scene.skeleton.is_some() {
+                "present"
+            } else {
+                "none"
+            }
         );
         assert_eq!(loaded.scene.meshes.len(), 1);
         assert_eq!(loaded.scene.vertex_count(), 171);
