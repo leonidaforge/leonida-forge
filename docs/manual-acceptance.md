@@ -621,15 +621,16 @@ technical fallback; nothing here needs them or a extracted file.
 
 | Item | Value |
 | ---- | ----- |
-| Revision | `00c745c` |
-| Executable | `E:\source\leonidaforge\worktrees\animation-viewer-playback\leonida-forge\target\release\leonida-forge.exe` |
-| SHA-256 | `F9D37C0DAD685DC8A4513DC1EF8D739CE91D1BE879EF058EA3A23E88C38BD853` |
-| Size | 28,526,592 bytes |
-| Build | `cargo build --release -p lforge-desktop` from that worktree |
+| Accepted revision | `516a84d`, code `00c745c` |
+| Executable | `E:\source\leonidaforge\leonida-forge\target\release\leonida-forge.exe` |
+| Accepted build SHA-256 | `F9D37C0DAD685DC8A4513DC1EF8D739CE91D1BE879EF058EA3A23E88C38BD853` |
+| Accepted build size | 28,526,592 bytes |
+| Build | `cargo build --release -p lforge-desktop` from the main checkout |
 | Game root | `D:\GTA VI`, read only |
 
-The binary was built from the revision above. The documentation commit that
-follows it changes no code. The hash identifies that build: rebuilding the same
+The maintainer accepted the build made from `00c745c`. Every commit after that
+revision adds tests or documentation only, so the integrated checkout builds the
+same behaviour. The hash identifies that particular build: rebuilding the same
 source produces the same behaviour, and the build was not checked for byte
 reproducibility because the linker embeds its own metadata.
 
