@@ -3897,6 +3897,64 @@ mod tests {
     /// Neither denominator the format establishes (255 and 127) explains that
     /// total, so the primitive is reported as unnormalised and is not deformed.
     /// This check exists so a later change cannot quietly start deforming it.
+    /// The fish trophy keeps its authored static geometry.
+    ///
+    /// A type 2 row is a single drawable: no skeleton, no fragment assembly.
+    /// Its vertex and triangle counts, its material and its five resolved
+    /// texture bindings are what the static viewer shows, so a loader change
+    /// that silently drops a stream or a texture reference fails here.
+    #[test]
+    #[ignore = "requires LF_TEST_FISH_TROPHY, LF_TEST_GAME_ROOT and LF_TEST_EXECUTABLE"]
+    fn the_fish_trophy_keeps_its_authored_geometry() {
+        let path = std::path::PathBuf::from(
+            std::env::var("LF_TEST_FISH_TROPHY").expect("LF_TEST_FISH_TROPHY"),
+        );
+        let root = std::env::var("LF_TEST_GAME_ROOT").expect("LF_TEST_GAME_ROOT");
+        let executable = std::env::var("LF_TEST_EXECUTABLE").expect("LF_TEST_EXECUTABLE");
+        let access = Access::with(Arc::new(
+            Executable::open(Path::new(&executable)).expect("executable"),
+        ));
+        let cancel = AtomicBool::new(false);
+        let loaded = load_with_cancel(&path, &access, Some(Path::new(&root)), &cancel)
+            .expect("the fish trophy");
+        let primitives: usize = loaded.scene.meshes.iter().map(|mesh| mesh.primitives.len()).sum();
+        let resolved = loaded
+            .texture_bindings
+            .iter()
+            .filter(|binding| binding.texture.is_some())
+            .count();
+        eprintln!(
+            "{}: {} mesh(es), {primitives} primitive(s), {} vertex(es), {} triangle(s), {} material(s), {} texture binding(s), {resolved} resolved, skeleton {}",
+            loaded.name,
+            loaded.scene.meshes.len(),
+            loaded.scene.vertex_count(),
+            loaded.scene.triangle_count(),
+            loaded.scene.materials.len(),
+            loaded.texture_bindings.len(),
+            if loaded.scene.skeleton.is_some() { "present" } else { "none" }
+        );
+        assert_eq!(loaded.scene.meshes.len(), 1);
+        assert_eq!(loaded.scene.vertex_count(), 171);
+        assert_eq!(loaded.scene.triangle_count(), 158);
+        assert_eq!(loaded.scene.materials.len(), 1);
+        assert_eq!(loaded.texture_bindings.len(), 5);
+        assert_eq!(resolved, 5, "every texture reference must resolve");
+        assert!(
+            loaded.scene.skeleton.is_none(),
+            "a static drawable carries no skeleton, so no animation can pose it"
+        );
+        assert!(matches!(
+            loaded.completeness.geometry,
+            lforge_model::GeometryCompleteness::Complete
+        ));
+    }
+
+    /// The bowtie dictionary member keeps its rejected weight stream.
+    ///
+    /// The member declares a blend stream whose lanes sum to 254 at one vertex.
+    /// Neither denominator the format establishes (255 and 127) explains that
+    /// total, so the primitive is reported as unnormalised and is not deformed.
+    /// This check exists so a later change cannot quietly start deforming it.
     #[test]
     #[ignore = "requires LF_TEST_BOWTIE, LF_TEST_GAME_ROOT and LF_TEST_EXECUTABLE"]
     fn the_bowtie_member_keeps_its_unnormalised_weights() {
