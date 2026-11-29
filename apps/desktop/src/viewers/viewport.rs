@@ -6,6 +6,7 @@
 //! headless images.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -27,6 +28,48 @@ use crate::ui::theme;
 const ORBIT_RADIANS_PER_PIXEL: f32 = 0.008;
 const ZOOM_PER_PIXEL: f32 = 0.0025;
 const AUTO_ROTATE_RADIANS_PER_SECOND: f32 = 0.6;
+
+/// Work the render thread did for one viewport.
+///
+/// The scene is uploaded once, when the render thread starts. A playback frame
+/// only rewrites the joint matrices and the bone positions, so sustained
+/// playback shows one scene upload and one pose update per sampled frame.
+#[derive(Debug, Default)]
+pub struct UploadCounters {
+    scene_uploads: AtomicU64,
+    pose_updates: AtomicU64,
+    frames: AtomicU64,
+}
+
+/// One reading of [`UploadCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UploadSnapshot {
+    pub scene_uploads: u64,
+    pub pose_updates: u64,
+    pub frames: u64,
+}
+
+impl UploadCounters {
+    fn scene_uploaded(&self) {
+        self.scene_uploads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn pose_updated(&self) {
+        self.pose_updates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn frame_rendered(&self) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> UploadSnapshot {
+        UploadSnapshot {
+            scene_uploads: self.scene_uploads.load(Ordering::Relaxed),
+            pose_updates: self.pose_updates.load(Ordering::Relaxed),
+            frames: self.frames.load(Ordering::Relaxed),
+        }
+    }
+}
 
 pub enum RendererStatus {
     Starting,
@@ -327,6 +370,10 @@ pub struct Viewport {
     animation_restore: Option<Arc<PoseFrame>>,
     framed: bool,
     requests: Option<LatestSender<Request>>,
+    uploads: Arc<UploadCounters>,
+    /// Frames submitted to the render thread, and frames it completed.
+    submitted: u64,
+    completed: u64,
     next_generation: u64,
     applied_generation: u64,
     image: Option<Arc<RenderImage>>,
@@ -341,7 +388,12 @@ impl Viewport {
         let visibility = Visibility::new(scene.meshes.len());
         let camera = OrbitCamera::framing(bounds, 1.0);
         let (responses, mut notifications) = ResponseQueue::new();
-        let (requests, status) = match spawn_render_thread(scene.clone(), responses.clone()) {
+        let uploads = Arc::new(UploadCounters::default());
+        let (requests, status) = match spawn_render_thread(
+            scene.clone(),
+            responses.clone(),
+            uploads.clone(),
+        ) {
             Ok(requests) => (Some(requests), RendererStatus::Starting),
             Err(err) => (
                 None,
@@ -381,6 +433,9 @@ impl Viewport {
             animation_restore: None,
             framed: false,
             requests,
+            uploads,
+            submitted: 0,
+            completed: 0,
             next_generation: 0,
             applied_generation: 0,
             image: None,
@@ -808,37 +863,18 @@ impl Viewport {
 
     /// Bounds of the animated skeleton while an animation pose is displayed.
     ///
-    /// The placeholder geometry of the ambient body proxy spans 25 metres, so
-    /// framing it would bury the skeleton. When the meshes are hidden the
-    /// animated bone positions alone decide the framing, which is what
-    /// skeleton-only mode needs.
+    /// Only what is drawn contributes: the animated bone positions while the
+    /// overlay is shown, and the visible geometry while any mesh is shown. The
+    /// placeholder geometry of the ambient body proxy spans 25 metres, so a
+    /// skeleton-only frame must not be framed around it.
     fn animation_view_bounds(&self) -> Option<Aabb> {
         let frame = self.animation.as_ref()?;
-        let mut bounds = Aabb::EMPTY;
-        for position in &frame.bone_positions {
-            bounds = bounds.extend(*position);
-        }
-        if !bounds.is_finite() || bounds.is_empty() {
-            return None;
-        }
-        if self.any_mesh_visible() {
-            // The geometry stays in frame while it is shown, so it belongs to
-            // the bounds too.
-            for (index, mesh) in self.scene.meshes.iter().enumerate() {
-                if !self.visibility.mesh(index) {
-                    continue;
-                }
-                for primitive in &mesh.primitives {
-                    for vertex in &primitive.vertices {
-                        let point = mesh
-                            .transform
-                            .transform_point3(glam::Vec3::from(vertex.position));
-                        bounds = bounds.extend(point);
-                    }
-                }
-            }
-        }
-        Some(bounds.sanitized())
+        animation_bounds(
+            &frame.bone_positions,
+            &self.scene,
+            self.visibility.flags(),
+            self.skeleton_visible,
+        )
     }
 
     /// Bounds of the meshes that are currently shown. Falls back to the whole
@@ -905,6 +941,17 @@ impl Viewport {
         cx.notify();
     }
 
+    /// Frames this viewport submitted to its render thread and frames it
+    /// completed.
+    pub fn request_counts(&self) -> (u64, u64) {
+        (self.submitted, self.completed)
+    }
+
+    /// What the render thread uploaded, read from its own counters.
+    pub fn uploads(&self) -> UploadSnapshot {
+        self.uploads.snapshot()
+    }
+
     fn handle_response(&mut self, response: Response, cx: &mut Context<Self>) {
         match response {
             Response::Ready { adapter, backend } => {
@@ -916,6 +963,7 @@ impl Viewport {
                     return;
                 }
                 self.applied_generation = generation;
+                self.completed = self.completed.saturating_add(1);
                 let image = to_render_image(frame);
                 self.stale_images.extend(self.image.replace(image));
             }
@@ -962,7 +1010,9 @@ impl Viewport {
         };
         if !requests.submit(request) {
             self.requests = None;
+            return;
         }
+        self.submitted = self.submitted.saturating_add(1);
     }
 
     fn resize(&mut self, size: Size<DevicePixels>) {
@@ -1143,6 +1193,7 @@ fn viewport_canvas(
 fn spawn_render_thread(
     scene: Arc<Scene>,
     responses: Arc<ResponseQueue>,
+    uploads: Arc<UploadCounters>,
 ) -> std::io::Result<LatestSender<Request>> {
     let (request_tx, requests) = LatestSender::<Request>::new();
     thread::Builder::new()
@@ -1167,6 +1218,7 @@ fn spawn_render_thread(
                     return;
                 }
             };
+            uploads.scene_uploaded();
             responses.send(ready);
 
             let mut applied: Option<Arc<Vec<bool>>> = None;
@@ -1191,6 +1243,7 @@ fn spawn_render_thread(
                         return;
                     }
                     applied_pose = Some(pose.revision);
+                    uploads.pose_updated();
                 }
                 if request.pose.is_none() {
                     applied_pose = None;
@@ -1220,6 +1273,9 @@ fn spawn_render_thread(
                     },
                     Err(err) => Response::Failed(err.to_string()),
                 };
+                if matches!(response, Response::Frame { .. }) {
+                    uploads.frame_rendered();
+                }
                 let failed = matches!(response, Response::Failed(_));
                 responses.send(response);
                 if failed {
@@ -1235,6 +1291,48 @@ fn to_render_image(frame: Frame) -> Arc<RenderImage> {
     let buffer = RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra8())
         .expect("renderer returns width * height * 4 bytes");
     Arc::new(RenderImage::new([ImageFrame::new(buffer)]))
+}
+
+/// Bounds of what an animation frame draws.
+///
+/// The animated bone positions contribute only while the skeleton overlay is
+/// shown, and a mesh contributes only while it is visible. A skeleton-only view
+/// of a proxy model is therefore framed around its bones and not around
+/// placeholder geometry that is several times larger.
+fn animation_bounds(
+    bone_positions: &[glam::Vec3],
+    scene: &Scene,
+    visibility: &[bool],
+    skeleton_visible: bool,
+) -> Option<Aabb> {
+    let mut bounds = Aabb::EMPTY;
+    let mut any = false;
+    if skeleton_visible {
+        for position in bone_positions {
+            if position.is_finite() {
+                bounds = bounds.extend(*position);
+                any = true;
+            }
+        }
+    }
+    for (index, mesh) in scene.meshes.iter().enumerate() {
+        if !visibility.get(index).copied().unwrap_or(true) {
+            continue;
+        }
+        any = true;
+        for primitive in &mesh.primitives {
+            for vertex in &primitive.vertices {
+                bounds = bounds.extend(
+                    mesh.transform
+                        .transform_point3(glam::Vec3::from(vertex.position)),
+                );
+            }
+        }
+    }
+    if !any || !bounds.is_finite() || bounds.is_empty() {
+        return None;
+    }
+    Some(bounds.sanitized())
 }
 
 #[cfg(test)]
@@ -1424,5 +1522,70 @@ mod visibility_tests {
         let mut visibility = Visibility::new(2);
         assert!(!visibility.restore(&[false, false, false]));
         assert!(visibility.mesh(0) && visibility.mesh(1));
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::animation_bounds;
+    use crate::viewers::fixtures;
+    /// A frame whose single bone sits one metre above the origin.
+    const BONES: [glam::Vec3; 1] = [glam::Vec3::new(0.0, 0.0, 1.0)];
+
+    #[test]
+    fn a_skeleton_only_frame_ignores_the_geometry() {
+        let scene = fixtures::scene(true);
+        let bounds = animation_bounds(&BONES, &scene, &[false], true).expect("bounds");
+        // The fixture mesh reaches x = 1; the bone does not. A sanitized box is
+        // padded by 1e-5, so the tolerance is above that and far below 1.
+        assert!(bounds.max.x < 1e-3, "{bounds:?}");
+        assert!((bounds.max.z - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_geometry_frame_ignores_the_hidden_skeleton() {
+        let scene = fixtures::scene(true);
+        let bounds = animation_bounds(&BONES, &scene, &[true], false).expect("bounds");
+        assert!((bounds.max.x - 1.0).abs() < 1e-3, "{bounds:?}");
+        assert!(bounds.max.z < 1e-3);
+    }
+
+    #[test]
+    fn a_geometry_frame_with_the_overlay_uses_both() {
+        let scene = fixtures::scene(true);
+        let bounds = animation_bounds(&BONES, &scene, &[true], true).expect("bounds");
+        assert!((bounds.max.x - 1.0).abs() < 1e-3, "{bounds:?}");
+        assert!((bounds.max.z - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_frame_with_nothing_drawn_has_no_bounds() {
+        let scene = fixtures::scene(true);
+        assert!(animation_bounds(&BONES, &scene, &[false], false).is_none());
+    }
+
+    #[test]
+    fn a_skeleton_only_scene_has_no_geometry_to_show() {
+        let scene = fixtures::skeleton_only_scene();
+        assert!(scene.meshes.is_empty());
+        assert!(scene.skeleton.is_some());
+        let bounds = animation_bounds(&BONES, &scene, &[], true).expect("bounds");
+        assert!((bounds.max.z - 1.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_upload_counters_read_the_render_thread_work() {
+        let counters = super::UploadCounters::default();
+        assert_eq!(counters.snapshot(), super::UploadSnapshot::default());
+        counters.scene_uploaded();
+        counters.pose_updated();
+        counters.pose_updated();
+        counters.frame_rendered();
+        let snapshot = counters.snapshot();
+        // One scene upload for any number of posed frames: the geometry is
+        // immutable and only the joint matrices are rewritten.
+        assert_eq!(snapshot.scene_uploads, 1);
+        assert_eq!(snapshot.pose_updates, 2);
+        assert_eq!(snapshot.frames, 1);
     }
 }

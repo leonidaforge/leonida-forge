@@ -41,6 +41,62 @@ struct Attached {
     identity: String,
 }
 
+/// What the viewport of this window draws.
+///
+/// The three modes are drawing choices, not capabilities: switching between
+/// them changes no clip, no binding, no playhead and no sampled pose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayMode {
+    /// The animated skeleton alone, with every mesh hidden.
+    SkeletonOnly,
+    /// The skinned geometry alone, with the overlay hidden.
+    Geometry,
+    /// The skinned geometry with the skeleton overlay over it.
+    GeometryWithSkeleton,
+}
+
+impl DisplayMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            DisplayMode::SkeletonOnly => "Skeleton",
+            DisplayMode::Geometry => "Geometry",
+            DisplayMode::GeometryWithSkeleton => "Geometry + Skeleton",
+        }
+    }
+
+    /// The two visibility calls this mode performs, in order.
+    ///
+    /// A mode is nothing more than these two writes. Naming them here is what
+    /// keeps a mode switch from touching the pose, the clip or the playhead.
+    pub fn calls(self) -> [(VisibilityTarget, bool); 2] {
+        match self {
+            DisplayMode::SkeletonOnly => [(VisibilityTarget::Meshes, false), (VisibilityTarget::Skeleton, true)],
+            DisplayMode::Geometry => [(VisibilityTarget::Meshes, true), (VisibilityTarget::Skeleton, false)],
+            DisplayMode::GeometryWithSkeleton => [
+                (VisibilityTarget::Meshes, true),
+                (VisibilityTarget::Skeleton, true),
+            ],
+        }
+    }
+
+    /// Whether this mode needs decoded geometry to be meaningful.
+    pub fn needs_geometry(self) -> bool {
+        !matches!(self, DisplayMode::SkeletonOnly)
+    }
+
+    /// Whether this mode can be chosen on a target with `meshes` meshes.
+    pub fn available(self, meshes: usize) -> bool {
+        !self.needs_geometry() || meshes > 0
+    }
+}
+
+/// The two drawing switches a [`DisplayMode`] writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisibilityTarget {
+    Meshes,
+    Skeleton,
+}
+
 pub struct AnimationViewer {
     path: PathBuf,
     access: Access,
@@ -53,6 +109,8 @@ pub struct AnimationViewer {
     attach_note: Option<String>,
     attach_error: Option<String>,
     attached: Option<Attached>,
+    /// What the viewport draws. Skeleton-only until the user asks for more.
+    display_mode: DisplayMode,
     track_filter: Entity<ui::text_field::TextField>,
     track_scroll: UniformListScrollHandle,
     selected_track: Option<usize>,
@@ -97,6 +155,7 @@ impl AnimationViewer {
             attach_note: None,
             attach_error: None,
             attached: None,
+            display_mode: DisplayMode::SkeletonOnly,
             track_filter,
             track_scroll: UniformListScrollHandle::new(),
             selected_track: None,
@@ -225,18 +284,15 @@ impl AnimationViewer {
                         this.panel.clone().update(cx, |panel, cx| {
                             panel.attach(viewport.clone(), skeleton.clone(), name.clone(), cx)
                         });
-                        // Skeleton-only first: a placeholder mesh can be framed
-                        // out of the way and shown when it is wanted.
-                        viewport.update(cx, |viewport, cx| {
-                            viewport.set_skeleton_visible(true, cx);
-                            viewport.set_all_meshes_visible(false, cx);
-                        });
                         this.attached = Some(Attached {
                             viewport,
                             name,
                             skeleton,
                             identity,
                         });
+                        // Skeleton-only first: a proxy mesh must not bury the
+                        // bones, and the user can enable the geometry.
+                        this.apply_display_mode(cx);
                         this.attach_error = None;
                         this.attach_note = None;
                     }
@@ -258,7 +314,106 @@ impl AnimationViewer {
                 .update(cx, |viewport, cx| viewport.set_animation_frame(None, cx));
             self.panel.clone().update(cx, |panel, cx| panel.detach(cx));
         }
+        self.display_mode = DisplayMode::SkeletonOnly;
         cx.notify();
+    }
+
+    /// Chooses what the viewport draws.
+    ///
+    /// The mode writes two visibility flags. It never touches the clip, the
+    /// binding, the playhead or the sampled pose, so switching is a drawing
+    /// change and nothing else.
+    fn set_display_mode(&mut self, mode: DisplayMode, cx: &mut Context<Self>) {
+        if self.display_mode == mode {
+            return;
+        }
+        self.display_mode = mode;
+        self.apply_display_mode(cx);
+    }
+
+    fn apply_display_mode(&mut self, cx: &mut Context<Self>) {
+        let mode = self.display_mode;
+        let Some(attached) = &self.attached else {
+            return;
+        };
+        let viewport = attached.viewport.clone();
+        viewport.update(cx, |viewport, cx| {
+            for (target, visible) in mode.calls() {
+                match target {
+                    VisibilityTarget::Meshes => viewport.set_all_meshes_visible(visible, cx),
+                    VisibilityTarget::Skeleton => viewport.set_skeleton_visible(visible, cx),
+                }
+            }
+        });
+        cx.notify();
+    }
+
+    /// The display modes the attached target can offer.
+    fn display_modes(&self, cx: &Context<Self>) -> (usize, bool) {
+        let Some(attached) = &self.attached else {
+            return (0, false);
+        };
+        let meshes = attached.viewport.read(cx).mesh_count();
+        (meshes, meshes > 0)
+    }
+
+    fn display_bar(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        if self.attached.is_none() {
+            return div().into_any_element();
+        }
+        let (meshes, geometry) = self.display_modes(cx);
+        let mut bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(30.))
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Display"),
+            );
+        for mode in [
+            DisplayMode::SkeletonOnly,
+            DisplayMode::Geometry,
+            DisplayMode::GeometryWithSkeleton,
+        ] {
+            let id = match mode {
+                DisplayMode::SkeletonOnly => "anim-mode-skeleton",
+                DisplayMode::Geometry => "anim-mode-geometry",
+                DisplayMode::GeometryWithSkeleton => "anim-mode-both",
+            };
+            let available = mode.available(meshes);
+            bar = bar.child(
+                ui::small_button(id, mode.name())
+                    .when(self.display_mode == mode, |el| {
+                        el.bg(rgb(theme::SELECTION))
+                            .border_color(rgb(theme::SELECTION_BORDER))
+                    })
+                    .when(!available, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                    .when(available, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_display_mode(mode, cx)
+                        }))
+                    }),
+            );
+        }
+        if !geometry {
+            bar = bar.child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("This target carries no mesh geometry; only the skeleton can be shown."),
+            );
+        }
+        bar.into_any_element()
     }
 
     fn header(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -551,23 +706,7 @@ impl AnimationViewer {
             return div().into_any_element();
         };
         let summary = session.summary();
-        let status = if !summary.supported() {
-            "no supported skeletal track resolves on this target".to_string()
-        } else if summary.partial() {
-            format!(
-                "partial binding \u{00B7} {} of {} recognised skeletal track(s) resolved \u{00B7} {} unresolved \u{00B7} {} distinct unresolved target(s) \u{00B7} {} ambiguous",
-                summary.resolved_skeletal_tracks,
-                summary.recognised_skeletal_tracks,
-                summary.unresolved_skeletal_tracks,
-                summary.distinct_unresolved_targets,
-                summary.ambiguous_targets
-            )
-        } else {
-            format!(
-                "complete binding \u{00B7} {} of {} recognised skeletal track(s) resolved",
-                summary.resolved_skeletal_tracks, summary.recognised_skeletal_tracks
-            )
-        };
+        let status = super::binding_sentence(&summary);
         div()
             .flex()
             .flex_col()
@@ -646,13 +785,41 @@ impl AnimationViewer {
             .and_then(|index| source.tracks.get(index).map(|track| (index, track)))
             .map(|(index, track)| {
                 let text = match &sample {
-                    Some(sample) => format!(
-                        "track {index} \u{00B7} stored source sample {} at {:.6} s: {}",
-                        sample.source_sample,
-                        sample.source_time,
-                        stored_value(&track.samples, sample.source_sample)
-                            .unwrap_or_else(|| "no stored value".to_string())
-                    ),
+                    Some(sample) => {
+                        let stored = stored_value(&track.samples, sample.source_sample)
+                            .unwrap_or_else(|| "no stored value".to_string());
+                        let mut text = format!(
+                            "track {index} \u{00B7} stored sample {} at {:.6} s: {stored}",
+                            sample.source_sample, sample.source_time
+                        );
+                        // The applied value is the delta the sampled pose holds,
+                        // so it is the number the renderer used and not a second
+                        // interpolation computed here.
+                        match sample.applied.get(index).copied().flatten() {
+                            Some(delta) => {
+                                let rotation = delta.rotation;
+                                let translation = delta.translation;
+                                text.push_str(&format!(
+                                    " \u{00B7} applied rotation ({:.5}, {:.5}, {:.5}, {:.5}) translation ({:.5}, {:.5}, {:.5})",
+                                    rotation.x,
+                                    rotation.y,
+                                    rotation.z,
+                                    rotation.w,
+                                    translation.x,
+                                    translation.y,
+                                    translation.z
+                                ));
+                            }
+                            None => text.push_str(" \u{00B7} applied to no bone"),
+                        }
+                        text.push_str(match sample.rule {
+                            SampleRule::Stored => " \u{00B7} stored rule: nearest stored sample",
+                            SampleRule::Smooth => {
+                                " \u{00B7} smooth rule: generic interpolation between stored samples, not native playback"
+                            }
+                        });
+                        text
+                    }
                     None => format!("track {index}: attach a target to read sampled values"),
                 };
                 (index, text)
@@ -816,6 +983,21 @@ impl AnimationViewer {
             ),
             None => "no session".to_string(),
         };
+        // Frames submitted and completed, and what the render thread uploaded.
+        // Sustained playback shows one scene upload for any number of frames.
+        let renderer_work = self
+            .attached
+            .as_ref()
+            .map(|attached| {
+                let viewport = attached.viewport.read(cx);
+                let (submitted, completed) = viewport.request_counts();
+                let uploads = viewport.uploads();
+                format!(
+                    "{submitted} frame(s) submitted, {completed} completed \u{00B7} {} scene upload(s), {} pose update(s)",
+                    uploads.scene_uploads, uploads.pose_updates
+                )
+            })
+            .unwrap_or_default();
         div()
             .flex()
             .items_center()
@@ -830,9 +1012,16 @@ impl AnimationViewer {
             .child(
                 div()
                     .min_w_0()
+                    .flex_1()
                     .truncate()
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(renderer),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme::TEXT_DISABLED))
+                    .child(renderer_work),
             )
             .child(
                 div()
@@ -852,14 +1041,27 @@ impl Drop for AnimationViewer {
 impl Render for AnimationViewer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let centre = match &self.attached {
-            Some(attached) => attached.viewport.clone().into_any_element(),
+            Some(attached) => div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(self.display_bar(cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(attached.viewport.clone()),
+                )
+                .into_any_element(),
             None => ui::centered_message(
                 "Attach a model or skeleton to play this clip.",
                 Some(
                     "Clips, bindings, source timing and tracks are inspectable without one."
                         .to_string(),
                 ),
-            ),
+            )
+            .into_any_element(),
         };
         div()
             .flex()
