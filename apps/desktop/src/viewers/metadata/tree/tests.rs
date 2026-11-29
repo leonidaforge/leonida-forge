@@ -245,11 +245,13 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
     records[0].fields[0].value = Value::Array(lforge_rage9::psin::pso::ArrayValue {
         span,
         descriptor: 0,
+        // A `0x4d` pool stores four bytes an element and this decoder reads
+        // eight for a `0x4d` field, so the elements are kept at four.
         elements: Ok(ArrayElements::Kept {
-            code: 0x30,
-            width: 16,
+            code: 0x4d,
+            width: 4,
             evidence: lforge_rage9::psin::pso::WidthEvidence::Divisor,
-            bytes: vec![0; 32],
+            bytes: vec![0; 8],
         }),
     });
     records[0].fields[1].value = Value::Array(lforge_rage9::psin::pso::ArrayValue {
@@ -265,8 +267,8 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
         .expect("the kept array row");
     assert!(kept.label.starts_with("0xAAAA0001"), "{}", kept.label);
     assert!(kept.detail.starts_with("array[2]"), "{}", kept.detail);
-    assert!(kept.detail.contains("0x0030"), "{}", kept.detail);
-    assert!(kept.detail.contains("16 B"), "{}", kept.detail);
+    assert!(kept.detail.contains("0x004D"), "{}", kept.detail);
+    assert!(kept.detail.contains("4 B"), "{}", kept.detail);
     assert!(kept.detail.contains("2 elements kept"), "{}", kept.detail);
     assert!(kept.detail.contains("divisor"), "{}", kept.detail);
     assert_eq!(kept.tone, Tone::Warning);
