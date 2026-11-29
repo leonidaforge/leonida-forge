@@ -27,7 +27,10 @@ fn scan(
     file.write_all(bytes).unwrap();
     file.flush().unwrap();
     let mut handle = std::fs::File::open(file.path()).unwrap();
-    let mut input = Input::File(&mut handle);
+    let mut input = Input::File {
+        file: &mut handle,
+        remaining: bytes.len() as u64,
+    };
     let cancel = AtomicBool::new(false);
     let prefix = read_prefix(&mut input, &cancel).unwrap();
     let outcome = scan_input(
@@ -39,6 +42,7 @@ fn scan(
         extension,
         limits,
         &[],
+        None,
         &cancel,
     )?;
     // The pipeline batches its writes; a test reads them back at once.

@@ -12,9 +12,10 @@
 
 mod scan;
 mod store;
+mod structured;
 mod walk;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -73,9 +74,28 @@ pub enum Command {
         /// Largest payload parsed as a document
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         max_document_bytes: u64,
+        /// Largest payload read whole so its decoded structures can be read
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        max_structured_bytes: u64,
         #[arg(long, default_value_t = 100_000)]
         max_strings: usize,
         /// Print the final summary as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the installation inventory and what each file was classified as
+    Inventory {
+        /// The files under this path, classified by content
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Read the persisted inventory of this state instead
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Directory levels searched for root files
+        #[arg(long, default_value_t = 32)]
+        max_directory_depth: usize,
+        #[arg(long, default_value_t = 100_000)]
+        max_archives: u64,
         #[arg(long)]
         json: bool,
     },
@@ -142,6 +162,9 @@ pub enum Command {
         /// Largest payload parsed as a document
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         max_document_bytes: u64,
+        /// Largest payload read whole so its decoded structures can be read
+        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        max_structured_bytes: u64,
         #[arg(long, default_value_t = 100_000)]
         max_strings: usize,
         #[arg(long)]
@@ -223,7 +246,8 @@ impl Command {
             | Command::Retry { json, .. }
             | Command::Reconcile { json, .. }
             | Command::Export { json, .. }
-            | Command::Bench { json, .. } => *json,
+            | Command::Bench { json, .. }
+            | Command::Inventory { json, .. } => *json,
         }
     }
 }
@@ -245,6 +269,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             max_entries,
             max_entry_bytes,
             max_document_bytes,
+            max_structured_bytes,
             max_strings,
             json,
         } => scan(
@@ -263,6 +288,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
                 max_entry_bytes,
                 scan: scan::ScanLimits {
                     max_document_bytes,
+                    max_structured_bytes,
                     max_strings,
                     ..scan::ScanLimits::default()
                 },
@@ -270,6 +296,20 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             max_directory_depth,
             json,
         ),
+        Command::Inventory {
+            path,
+            state,
+            max_directory_depth,
+            max_archives,
+            json,
+        } => inventory(
+            path.as_deref(),
+            state.as_deref(),
+            max_directory_depth,
+            max_archives,
+            json,
+        )
+        .map_err(Failure::from),
         Command::Status { state, json } => status(&state, json).map_err(Failure::from),
         Command::Failures { state, limit, json } => {
             failures(&state, limit, json).map_err(Failure::from)
@@ -290,6 +330,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             limit,
             max_entry_bytes,
             max_document_bytes,
+            max_structured_bytes,
             max_strings,
             json,
         } => bench(
@@ -299,6 +340,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             limit,
             scan::ScanLimits {
                 max_document_bytes,
+                max_structured_bytes,
                 max_strings,
                 ..scan::ScanLimits::default()
             },
@@ -340,8 +382,8 @@ fn scan(
         store.add_baseline(&keys)?;
     }
     let cancel = AtomicBool::new(false);
-    // One input row per argument, so a later invocation can tell which inputs
-    // were analysed and which were not.
+    // One input row per argument, so a later invocation can tell which
+    // arguments were analysed and which were not.
     let mut inputs: Vec<Input> = Vec::new();
     let mut roots = BTreeSet::new();
     for argument in arguments {
@@ -349,7 +391,7 @@ fn scan(
             walk::discover_roots(argument, max_directory_depth, limits.max_archives, &cancel)?;
         inputs.push(Input {
             argument: argument.to_string_lossy().into_owned(),
-            archives: found
+            files: found
                 .iter()
                 .map(|path| path.to_string_lossy().into_owned())
                 .collect(),
@@ -359,22 +401,17 @@ fn scan(
         roots.extend(found);
     }
     let roots: Vec<PathBuf> = roots.into_iter().collect();
-    let specs: Vec<store::RootSpec> = inputs
+    // One inventory row per root file, written before any of them is scanned,
+    // so a file that the walk has not reached yet is still in the inventory
+    // with its kind and its identity.
+    let specs: Vec<store::RootSpec> = roots
         .iter()
-        .map(|input| store::RootSpec {
-            path: input.argument.clone(),
-            kind: if input.directory {
-                "directory"
-            } else {
-                "archive"
-            },
-            size: fs::metadata(&input.argument)
+        .map(|path| store::RootSpec {
+            path: path.to_string_lossy().into_owned(),
+            kind: walk::kind_of(path),
+            size: fs::metadata(path).ok().map(|meta| meta.len()),
+            mtime: fs::metadata(path)
                 .ok()
-                .filter(|meta| meta.is_file())
-                .map(|meta| meta.len()),
-            mtime: fs::metadata(&input.argument)
-                .ok()
-                .filter(|meta| meta.is_file())
                 .and_then(|meta| meta.modified().ok())
                 .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|elapsed| elapsed.as_secs() as i64),
@@ -420,12 +457,20 @@ fn scan(
     }
     let progress = walker.progress().clone();
     drop(walker);
-    for input in &inputs {
-        let (status, reason) = input_outcome(&store, input)?;
-        store.mark_root(&input.argument, status, reason.as_deref())?;
+    // Each root file carries the outcome of its own scan. A file the walk did
+    // not reach keeps the `pending` status the inventory gave it, so an
+    // interrupted run cannot look complete.
+    for path in &roots {
+        let logical = path.to_string_lossy().into_owned();
+        if let Some(status) = store.archive_status(&logical)? {
+            store.mark_root(&logical, &status, None)?;
+        }
     }
     let matched = store.reconcile()?;
-    store.add_active(started.elapsed().as_secs_f64())?;
+    // One measurement of this invocation. Each archive used to add its own
+    // elapsed time as well, which counted every nested archive twice.
+    let active = started.elapsed().as_secs_f64();
+    store.add_active(active)?;
     let stats = store.stats()?;
     let roots_complete = stats.roots == stats.roots_complete;
     let visited_everything = !cancelled
@@ -507,56 +552,10 @@ fn scan(
 #[derive(Debug, Clone)]
 struct Input {
     argument: String,
-    archives: Vec<String>,
+    /// Every regular file the walk found under this argument.
+    files: Vec<String>,
     truncated: bool,
     directory: bool,
-}
-
-/// The root status of one input, from the archives the walk assigned to it.
-fn input_outcome(store: &Store, input: &Input) -> Result<(&'static str, Option<String>), String> {
-    if input.truncated {
-        return Ok((
-            store::status::PENDING,
-            Some("the directory walk was truncated".to_string()),
-        ));
-    }
-    if input.archives.is_empty() {
-        return Ok((
-            store::status::COMPLETE,
-            Some("no archive was found".to_string()),
-        ));
-    }
-    let mut pending = 0u64;
-    let mut failed = 0u64;
-    let mut failures = 0u64;
-    for archive in &input.archives {
-        match store.archive_status(archive)?.as_deref() {
-            Some(store::status::COMPLETE) => {}
-            Some(store::status::COMPLETE_WITH_FAILURES) => failures += 1,
-            Some(store::status::FAILED) => failed += 1,
-            _ => pending += 1,
-        }
-    }
-    if failed > 0 {
-        return Ok((
-            store::status::FAILED,
-            Some(format!("{failed} archive(s) failed")),
-        ));
-    }
-    if pending > 0 {
-        return Ok((
-            store::status::PENDING,
-            Some(format!("{pending} archive(s) not read")),
-        ));
-    }
-    Ok((
-        store::status::COMPLETE,
-        if failures > 0 {
-            Some(format!("{failures} archive(s) complete with failures"))
-        } else {
-            None
-        },
-    ))
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -636,7 +635,10 @@ fn bench(
         }
         let mut file =
             fs::File::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-        let mut input = scan::Input::File(&mut file);
+        let mut input = scan::Input::File {
+            file: &mut file,
+            remaining: size,
+        };
         let reading = Instant::now();
         let prefix = scan::read_prefix(&mut input, &cancel)?;
         seconds.read += reading.elapsed().as_secs_f64();
@@ -649,6 +651,7 @@ fn bench(
             extension.as_deref(),
             limits,
             &[],
+            None,
             &cancel,
         ) {
             Ok(outcome) => {
@@ -893,6 +896,108 @@ fn failures(state: &Path, limit: usize, json: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Lists what the installation holds, either by walking a path now or by
+/// reading the inventory a run persisted before it scanned anything.
+///
+/// The kind of each file comes from its content, not from its extension: the
+/// archive readers answer first, then the PE reader, and anything else is a
+/// file. Walking does not write to a state file, so an inventory can be taken
+/// while a scan is running.
+fn inventory(
+    path: Option<&Path>,
+    state: Option<&Path>,
+    max_directory_depth: usize,
+    max_archives: u64,
+    json: bool,
+) -> Result<(), String> {
+    let (source, files) = match (path, state) {
+        (Some(path), None) => {
+            let cancel = AtomicBool::new(false);
+            let (files, truncated) =
+                walk::discover_roots(path, max_directory_depth, max_archives, &cancel)?;
+            let files: Vec<Value> = files
+                .iter()
+                .map(|file| {
+                    json!({
+                        "path": file.to_string_lossy(),
+                        "kind": walk::kind_of(file),
+                        "size": fs::metadata(file).map(|meta| meta.len()).ok(),
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "path": path.to_string_lossy(),
+                    "truncated": truncated,
+                }),
+                files,
+            )
+        }
+        (None, Some(state)) => {
+            let store = Store::open(state, None, false, false)?;
+            let files: Vec<Value> = store
+                .roots()?
+                .into_iter()
+                .map(|root| {
+                    json!({
+                        "path": root.path,
+                        "kind": root.kind,
+                        "size": root.size,
+                        "status": root.status,
+                        "reason": root.reason,
+                    })
+                })
+                .collect();
+            (
+                json!({
+                    "state": state.to_string_lossy(),
+                    "inventory_complete": store.run().inventory_complete,
+                }),
+                files,
+            )
+        }
+        (Some(_), Some(_)) => {
+            return Err("give either --path or --state, not both".to_string());
+        }
+        (None, None) => {
+            return Err("give --path to walk a directory or --state to read a run".to_string());
+        }
+    };
+    let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
+    for file in &files {
+        if let Some(kind) = file["kind"].as_str() {
+            *by_kind.entry(kind_key(kind)).or_default() += 1;
+        }
+    }
+    let total: u64 = files.iter().filter_map(|file| file["size"].as_u64()).sum();
+    let document = json!({
+        "schema": DOCUMENT_SCHEMA,
+        "kind": "inventory",
+        "source": source,
+        "files": files.len(),
+        "bytes": total,
+        "by_kind": by_kind,
+        "entries": files,
+    });
+    if json {
+        print_json(&document)?;
+    } else {
+        println!("source:     {source}");
+        for (kind, count) in &by_kind {
+            println!("{kind:<10}  {count}");
+        }
+        println!("files:      {}", files.len());
+        println!("bytes:      {}", human_bytes(total));
+    }
+    Ok(())
+}
+
+/// The label an inventory counts a kind under. `kind_of` returns a static
+/// string, so this only exists to keep the counter keyed by the label itself.
+fn kind_key(kind: &str) -> &str {
+    kind
+}
+
 fn retry(state: &Path, json: bool) -> Result<(), String> {
     let mut store = Store::open(state, None, false, true)?;
     let reset = store.retry_failed()?;
@@ -1039,8 +1144,8 @@ fn summary(
         "discovery": {
             "inputs": inputs.iter().map(|input| json!({
                 "path": input.argument,
-                "kind": if input.directory { "directory" } else { "archive" },
-                "archives": input.archives.len(),
+                "kind": if input.directory { "directory" } else { "path" },
+                "files": input.files.len(),
                 "truncated": input.truncated,
             })).collect::<Vec<_>>(),
             "directory_walk_truncated": discovery_truncated,
@@ -1241,6 +1346,10 @@ fn stats_json(stats: &Stats) -> Value {
             "by_confidence": stats.hashes_by_confidence,
             "resolved": stats.resolved_hashes,
             "unresolved": stats.unresolved_hashes,
+            "metadata32": {
+                "unique": stats.metadata_hashes,
+                "matched": stats.metadata_matched,
+            },
         },
         "strings": {
             "unique": stats.strings,

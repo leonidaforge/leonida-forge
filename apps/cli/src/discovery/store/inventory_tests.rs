@@ -3,6 +3,66 @@
 use super::tests::{entry, hash64, stored, text};
 use super::*;
 use lforge_rage9::rpf::names::Lut;
+use lforge_rage9::schema::hash::identifier_hash;
+
+#[test]
+fn a_metadata_identifier_matches_its_own_text_and_stays_out_of_the_lut() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    let key = identifier_hash(b"Position");
+    store
+        .add_batch_now(
+            entry,
+            &[text("Position", "value")],
+            &[NewHash::metadata(
+                key,
+                "metadata_identifier",
+                "field",
+                "stored",
+            )],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    assert_eq!(stats.metadata_hashes, 1);
+    assert_eq!(stats.metadata_matched, 1);
+    // A metadata identifier is not a path key: it is neither counted as one
+    // nor written to a LUT file.
+    assert_eq!(stats.unique_hashes, 0);
+    assert_eq!(stats.named_keys, 0);
+    let temp = tempfile::tempdir().unwrap();
+    let files = store.export(temp.path(), false, None).unwrap();
+    for file in &files {
+        assert_eq!(
+            file.keys, 0,
+            "{} holds a metadata identifier",
+            file.namespace
+        );
+    }
+}
+
+#[test]
+fn a_metadata_identifier_does_not_match_a_folded_spelling() {
+    let mut store = Store::in_memory().unwrap();
+    let entry = entry(&mut store, "a.rpf", 0);
+    let key = identifier_hash(b"Position");
+    store
+        .add_batch_now(
+            entry,
+            &[text("position", "value")],
+            &[NewHash::metadata(
+                key,
+                "metadata_identifier",
+                "field",
+                "stored",
+            )],
+        )
+        .unwrap();
+    let stats = store.stats().unwrap();
+    // The identifier domain is case sensitive, so the lower-case spelling does
+    // not reproduce the value.
+    assert_eq!(stats.metadata_hashes, 1);
+    assert_eq!(stats.metadata_matched, 0);
+}
 
 #[test]
 fn a_verified_text_that_is_not_a_filename_is_kept_as_a_string() {
@@ -324,9 +384,10 @@ fn a_flush_writes_each_text_once_and_keeps_its_key() {
         .unwrap();
     let flushed = store.flush().unwrap();
     assert_eq!(flushed.new_candidates, 1);
-    // A 64-bit key is the stem, and a 32-bit key covers the exact text and its
-    // stem, so one candidate yields three keys.
-    assert_eq!(flushed.new_keys, 3);
+    // A 64-bit key is the stem, a 32-bit key covers the exact text and its
+    // stem, and the text's metadata identifier is a fourth key, so one
+    // candidate yields four keys.
+    assert_eq!(flushed.new_keys, 4);
     assert_eq!(flushed.occurrences, 1);
     assert_eq!(flushed.new_hashes, 1);
     // A second flush of the same text adds no candidate and no key.

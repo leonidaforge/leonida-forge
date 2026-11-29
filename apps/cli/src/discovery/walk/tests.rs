@@ -12,7 +12,7 @@ fn touch(dir: &Path, name: &str) -> PathBuf {
 }
 
 #[test]
-fn discovers_archives_recursively_in_sorted_order() {
+fn discovers_every_file_recursively_in_sorted_order() {
     let temp = tempfile::tempdir().unwrap();
     touch(temp.path(), "b.rpf");
     touch(temp.path(), "a.zip");
@@ -30,9 +30,17 @@ fn discovers_archives_recursively_in_sorted_order() {
                 .replace('\\', "/")
         })
         .collect();
+    // A file with no archive extension is a source too: the extension is not a
+    // filter, so nothing is dropped from the inventory.
     assert_eq!(
         names,
-        ["a.zip", "b.rpf", "nested/c.rpf", "nested/deeper/d.rpf"]
+        [
+            "a.zip",
+            "b.rpf",
+            "nested/c.rpf",
+            "nested/deeper/d.rpf",
+            "notes.txt"
+        ]
     );
 }
 

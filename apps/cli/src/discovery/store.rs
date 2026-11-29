@@ -18,6 +18,7 @@ use std::path::Path;
 use lforge_rage9::rpf::names::{
     Class, HashCandidate, Key, candidate_variants, hash_variant, path_like, relative_path,
 };
+use lforge_rage9::schema::hash::identifier_hash;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// The schema of every document this command writes.
@@ -26,7 +27,7 @@ pub const DOCUMENT_SCHEMA: &str = "leonida-forge.discovery/1";
 const SCHEMA_VERSION: i64 = 3;
 /// The extraction and matching rules that a checkpoint depends on. A run
 /// recorded with another value is invalidated before it is extended.
-pub const PIPELINE_VERSION: i64 = 3;
+pub const PIPELINE_VERSION: i64 = 4;
 
 const SCHEMA_SQL: &str = "
 PRAGMA foreign_keys = ON;
@@ -205,6 +206,9 @@ pub struct TextCandidate<'a> {
 pub enum Namespace {
     /// The algorithm and namespace are established.
     Known(Class),
+    /// A metadata identifier: 32 bits, case-sensitive Jenkins one-at-a-time in
+    /// its own domain. It never shares a value with a path key.
+    Metadata32,
     /// A stored value whose algorithm is not established, with its width in
     /// bits. It is kept as evidence and never matches a candidate.
     Unclassified(u8),
@@ -214,6 +218,7 @@ impl Namespace {
     pub fn name(self) -> &'static str {
         match self {
             Namespace::Known(class) => class.namespace(),
+            Namespace::Metadata32 => "metadata32",
             Namespace::Unclassified(_) => "unclassified",
         }
     }
@@ -221,6 +226,7 @@ impl Namespace {
     pub fn width(self) -> u8 {
         match self {
             Namespace::Known(class) => class.width() as u8 * 4,
+            Namespace::Metadata32 => 32,
             Namespace::Unclassified(width) => width,
         }
     }
@@ -291,6 +297,20 @@ impl NewHash {
         }
     }
 
+    /// A metadata identifier read from a decoded structure. `field` names the
+    /// structure position it came from, and `confidence` separates a name
+    /// position from a reference that points at one.
+    pub fn metadata(value: u32, method: &str, field: &str, confidence: &'static str) -> Self {
+        Self {
+            namespace: Namespace::Metadata32,
+            value: u64::from(value),
+            method: method.to_string(),
+            field: Some(field.to_string()),
+            confidence,
+            row_type: None,
+        }
+    }
+
     /// How the value was established: `stored`, `reference`, `literal`,
     /// `unclassified` or `baseline`.
     pub fn kind(&self) -> &'static str {
@@ -354,6 +374,10 @@ pub struct Stats {
     pub collisions: u64,
     pub resolved_hashes: u64,
     pub unresolved_hashes: u64,
+    /// Distinct 32-bit metadata identifiers, and how many of them a text
+    /// reproduced. They are not path keys and never enter the LUT.
+    pub metadata_hashes: u64,
+    pub metadata_matched: u64,
     pub failures: u64,
 }
 
@@ -1251,6 +1275,18 @@ impl Store {
                             ));
                         }
                     }
+                    // A metadata identifier is a different function over a
+                    // different domain: no case folding, the whole text and
+                    // nothing else. Its variant name keeps it out of the
+                    // filename records, which only read `exact` and `stem`.
+                    let identifier = identifier_hash(text.as_bytes());
+                    keys.push((
+                        "metadata32".to_string(),
+                        format!("0x{identifier:08X}"),
+                        id,
+                        "identity",
+                        text.clone(),
+                    ));
                 }
             }
             {
@@ -1483,10 +1519,18 @@ impl Store {
     }
 
     pub fn stats(&self) -> Result<Stats, String> {
+        // One read transaction, so every counter comes from the same snapshot.
+        // Without it a writer committing between two counts makes the totals
+        // contradict each other, for example a completed archive that has no
+        // entries yet.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|err| format!("cannot start the status snapshot: {err}"))?;
+        let conn: &Connection = &tx;
         let mut stats = Stats::default();
         let count = |sql: &str| -> Result<u64, String> {
-            self.conn
-                .query_row(sql, params![self.run.id], |row| row.get::<_, i64>(0))
+            conn.query_row(sql, params![self.run.id], |row| row.get::<_, i64>(0))
                 .map(|value| value as u64)
                 .map_err(|err| format!("cannot count: {err}"))
         };
@@ -1528,8 +1572,7 @@ impl Store {
             "SELECT COUNT(*) FROM entry e JOIN archive a ON a.id = e.archive
              WHERE a.run = ?1 AND e.status = 'pending'",
         )?;
-        stats.bytes = self
-            .conn
+        stats.bytes = conn
             .query_row(
                 "SELECT COALESCE(SUM(e.bytes), 0) FROM entry e JOIN archive a ON a.id = e.archive
                  WHERE a.run = ?1",
@@ -1563,8 +1606,7 @@ impl Store {
         stats.strings = count("SELECT COUNT(*) FROM candidate WHERE run = ?1")?;
         stats.path_like_strings =
             count("SELECT COUNT(*) FROM candidate WHERE run = ?1 AND path_like = 1")?;
-        stats.strings_rejected = self
-            .conn
+        stats.strings_rejected = conn
             .query_row(
                 "SELECT COALESCE(SUM(e.rejected), 0) FROM entry e
                  JOIN archive a ON a.id = e.archive WHERE a.run = ?1",
@@ -1637,13 +1679,20 @@ impl Store {
               WHERE run = ?1 AND namespace IN ('hash64', 'key32'))",
         )?;
         stats.unresolved_hashes = canonical.saturating_sub(stats.named_keys);
+        stats.metadata_hashes = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT value FROM hash
+              WHERE run = ?1 AND namespace = 'metadata32')",
+        )?;
+        stats.metadata_matched = count(
+            "SELECT COUNT(*) FROM (SELECT DISTINCT value FROM match
+              WHERE run = ?1 AND namespace = 'metadata32')",
+        )?;
         stats.failures = count(
             "SELECT COUNT(*) FROM entry e JOIN archive a ON a.id = e.archive
              WHERE a.run = ?1 AND e.status IN ('failed', 'unsupported')",
         )? + stats.archives_failed;
 
-        let mut statement = self
-            .conn
+        let mut statement = conn
             .prepare(
                 "SELECT method, COUNT(*) FROM hash WHERE run = ?1 GROUP BY method ORDER BY method",
             )
@@ -1658,8 +1707,7 @@ impl Store {
                 row.map_err(|err| format!("cannot read a method count: {err}"))?;
             stats.hashes_by_method.insert(method, count as u64);
         }
-        let mut statement = self
-            .conn
+        let mut statement = conn
             .prepare(
                 "SELECT confidence, COUNT(*) FROM hash WHERE run = ?1
                  GROUP BY confidence ORDER BY confidence",
@@ -1675,6 +1723,9 @@ impl Store {
                 row.map_err(|err| format!("cannot read a confidence count: {err}"))?;
             stats.hashes_by_confidence.insert(confidence, count as u64);
         }
+        drop(statement);
+        // The snapshot is read-only, so it is dropped rather than committed:
+        // there is nothing to commit and no write lock was ever taken.
         Ok(stats)
     }
 

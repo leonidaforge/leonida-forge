@@ -555,6 +555,61 @@ pub fn minimal_pe() -> Vec<u8> {
     bytes
 }
 
+/// A PE32+ image with the given sections and an overlay past the last one.
+///
+/// Each section is placed on its own 0x200 boundary with a distinct virtual
+/// address, so the reader sees the layout a linker would produce. `overlay` is
+/// appended after the last section and is therefore inside no section: it is
+/// the data that a section-only scan would miss.
+pub fn pe_image(sections: &[(&str, Vec<u8>)], overlay: &[u8]) -> Vec<u8> {
+    let optional_start = 0x58usize;
+    let optional_size = 0xF0usize;
+    let table_start = optional_start + optional_size;
+    let table_end = table_start + 40 * sections.len().max(1);
+    let mut raw = align(table_end, 0x200);
+    let mut offsets = Vec::new();
+    for (_, data) in sections {
+        offsets.push(raw);
+        raw += align(data.len().max(1), 0x200);
+    }
+    let mut bytes = vec![0u8; raw];
+    bytes[0..2].copy_from_slice(b"MZ");
+    put_u32(&mut bytes, 0x3C, 0x40);
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    put_u16(&mut bytes, 0x44, 0x8664);
+    put_u16(&mut bytes, 0x46, sections.len() as u16);
+    put_u16(&mut bytes, 0x54, optional_size as u16);
+    put_u16(&mut bytes, 0x56, 0x0022);
+    put_u16(&mut bytes, optional_start, 0x20B);
+    put_u64(&mut bytes, optional_start + 24, 0x1_4000_0000);
+    put_u32(&mut bytes, optional_start + 32, 0x1000);
+    put_u32(&mut bytes, optional_start + 36, 0x200);
+    put_u32(
+        &mut bytes,
+        optional_start + 56,
+        0x1000 * (sections.len() as u32 + 1),
+    );
+    put_u16(&mut bytes, optional_start + 68, 3);
+    put_u32(&mut bytes, optional_start + 108, 0);
+    for (index, (name, data)) in sections.iter().enumerate() {
+        let entry = table_start + 40 * index;
+        let mut label = [0u8; 8];
+        let letters = name.as_bytes();
+        label[..letters.len().min(8)].copy_from_slice(&letters[..letters.len().min(8)]);
+        bytes[entry..entry + 8].copy_from_slice(&label);
+        put_u32(&mut bytes, entry + 8, data.len() as u32);
+        put_u32(&mut bytes, entry + 12, 0x1000 * (index as u32 + 1));
+        put_u32(&mut bytes, entry + 16, data.len() as u32);
+        put_u32(&mut bytes, entry + 20, offsets[index] as u32);
+        // Readable, initialized data, not executable.
+        put_u32(&mut bytes, entry + 36, 0x4000_0040);
+        let start = offsets[index];
+        bytes[start..start + data.len()].copy_from_slice(data);
+    }
+    bytes.extend_from_slice(overlay);
+    bytes
+}
+
 fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {
     bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }

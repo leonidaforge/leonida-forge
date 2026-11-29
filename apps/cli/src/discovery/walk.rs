@@ -1,26 +1,35 @@
-//! Recursive archive traversal.
+//! Recursive installation traversal.
 //!
-//! A filesystem directory is searched for `.rpf` and `.zip` files. Inside an
+//! A directory is searched for every regular file. Each one is classified by
+//! its content, never by its name alone: an archive reader gets the first
+//! look, then the PE reader, and anything else is scanned as a file. Inside an
 //! archive every entry is processed, and an entry whose decoded payload is
 //! itself a valid archive is entered: the format is established from the
 //! bytes, never from the entry's name. The logical path keeps the whole
 //! relationship, for example `D:\GTA VI\levels.rpf!/row:12`.
 //!
-//! Each archive owns one directory under the run's temporary root. It holds
-//! the payloads that must be materialised to be reopened, and is removed once
-//! the archive's findings are committed. A failed archive keeps its
-//! directory: a rescan replaces it.
+//! A PE image is treated as a container whose entries are its file-backed
+//! regions: headers, each section's raw data, the gaps between them and the
+//! overlay past the last one. That way an executable is scanned over every
+//! byte the file actually stores, and no stored byte is skipped because of a
+//! section name.
+//!
+//! Each source owns one directory under the run's temporary root. It holds the
+//! payloads that must be materialised to be reopened, and is removed once the
+//! source's findings are committed. A failed source keeps its directory: a
+//! rescan replaces it.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_binary::Source;
+use lforge_binary::pe::ExecutableView;
 use lforge_core::archive::{self, Format, Identified};
 use lforge_core::zip as zip_archive;
-use lforge_rage9::rpf::metadata::Entry;
+use lforge_rage9::rpf::metadata::{ChunkTable, Entry};
 use lforge_rage9::rpf::names::{Class, Key};
 
 use super::scan::{self, Input, ScanLimits};
@@ -56,6 +65,40 @@ impl Default for Limits {
             max_entries: 5_000_000,
             max_entry_bytes: 512 * 1024 * 1024,
             scan: ScanLimits::default(),
+        }
+    }
+}
+
+impl Limits {
+    fn entries_reached(&self, entries: u64) -> bool {
+        entries >= self.max_entries
+    }
+
+    fn entry_limit(&self) -> String {
+        format!("the entry limit of {} was reached", self.max_entries)
+    }
+}
+
+/// What a source turned out to be, decided from its content.
+#[derive(Debug, Clone)]
+enum Plan {
+    Archive(Format),
+    /// A PE image, scanned as one entry per file-backed region.
+    Executable,
+    /// A file no archive reader accepted, scanned as one entry.
+    File,
+    /// An archive reader recognised the format and refused the structure.
+    Unreadable(String),
+}
+
+impl Plan {
+    fn name(&self) -> &'static str {
+        match self {
+            Plan::Archive(Format::Rpf9) => "rpf9",
+            Plan::Archive(Format::Zip) => "zip",
+            Plan::Executable => "pe",
+            Plan::File => "file",
+            Plan::Unreadable(_) => "unknown",
         }
     }
 }
@@ -153,10 +196,10 @@ impl<'a> Walker<'a> {
         &self.progress
     }
 
-    /// Scans one root archive, named exactly as the caller gave it.
+    /// Scans one root source, named exactly as the caller gave it.
     pub fn scan_root(&mut self, path: &Path) -> Result<(), String> {
         let logical = path.to_string_lossy().into_owned();
-        self.scan_archive(path, &logical, 0, None)
+        self.scan_source(path, &logical, 0, None)
     }
 
     fn cancelled(&self) -> bool {
@@ -171,7 +214,7 @@ impl<'a> Walker<'a> {
         );
     }
 
-    fn scan_archive(
+    fn scan_source(
         &mut self,
         path: &Path,
         logical: &str,
@@ -181,13 +224,9 @@ impl<'a> Walker<'a> {
         if self.cancelled() {
             return Err("cancelled".to_string());
         }
-        let started = std::time::Instant::now();
-        let identified = identify(path);
-        let format_name = match &identified {
-            Ok(format) => format.name(),
-            Err(_) => "unknown",
-        };
-        // Only a root archive has an identity of its own. A nested archive is
+        let classified = classify(path);
+        let format_name = classified.plan.name();
+        // Only a root source has an identity of its own. A nested archive is
         // spooled to a temporary file whose modification time changes on every
         // run, so using it as the identity made every restart delete and re-read
         // every nested archive it touched.
@@ -216,16 +255,16 @@ impl<'a> Walker<'a> {
         self.progress.archives_started += 1;
         self.progress.current_archive = logical.to_string();
         self.progress.nested_archives += u64::from(depth > 0);
-        let format = match identified {
-            Ok(format) => format,
-            Err(reason) => {
+        let plan = match classified.plan {
+            Plan::Unreadable(reason) => {
                 self.store
                     .finish_archive(id, status::FAILED, Some(&reason), 0, 0)?;
                 eprintln!("failed:    {logical}: {reason}");
                 return Ok(());
             }
+            plan => plan,
         };
-        // An archive left in `scanning` was interrupted mid-read. Re-reading a
+        // A source left in `scanning` was interrupted mid-read. Re-reading a
         // large nested archive costs hours, so keep what it stored and skip the
         // entries that already succeeded. Anything else is read from the start.
         let interrupted = self.store.archive_status(logical)?.as_deref() == Some(status::SCANNING);
@@ -242,9 +281,14 @@ impl<'a> Walker<'a> {
         }
         fs::create_dir_all(&temp_dir)
             .map_err(|err| format!("cannot create {}: {err}", temp_dir.display()))?;
-        let outcome = match format {
-            Format::Rpf9 => self.scan_rpf9(id, path, logical, depth, &temp_dir, &skip),
-            Format::Zip => self.scan_zip(id, path, logical, depth, &temp_dir, &skip),
+        let outcome = match plan {
+            Plan::Archive(format) => match format {
+                Format::Rpf9 => self.scan_rpf9(id, path, logical, depth, &temp_dir, &skip),
+                Format::Zip => self.scan_zip(id, path, logical, depth, &temp_dir, &skip),
+            },
+            Plan::Executable => self.scan_executable(id, path, logical, depth, &temp_dir, &skip),
+            Plan::File => self.scan_file(id, path, logical, depth, &temp_dir, &skip),
+            Plan::Unreadable(_) => unreachable!("handled before the archive was begun"),
         };
         match outcome {
             Ok(_) => {
@@ -257,7 +301,6 @@ impl<'a> Walker<'a> {
                 // The archive is complete only once its findings are durable.
                 self.store.flush()?;
                 self.store.reconcile()?;
-                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store.finish_archive(id, state, None, entries, bytes)?;
                 self.progress.archives_completed += 1;
                 if let Err(err) = fs::remove_dir_all(&temp_dir) {
@@ -271,18 +314,279 @@ impl<'a> Walker<'a> {
             }
             Err(err) if err == "cancelled" => {
                 self.store.flush()?;
-                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store
                     .finish_archive(id, status::PENDING, Some("cancelled"), 0, 0)?;
                 Err(err)
             }
             Err(err) => {
                 self.store.flush()?;
-                self.store.add_active(started.elapsed().as_secs_f64())?;
                 self.store
                     .finish_archive(id, status::FAILED, Some(&err), 0, 0)?;
                 eprintln!("failed:     {logical}: {err}");
                 Ok(())
+            }
+        }
+    }
+
+    /// Scans a PE image: one entry per file-backed region.
+    ///
+    /// The regions cover the headers, every section's raw data, the gaps
+    /// between them and the overlay past the last section, so every byte the
+    /// file stores is read exactly once. Virtual space with no file content is
+    /// never scanned, because it holds nothing.
+    fn scan_executable(
+        &mut self,
+        archive: i64,
+        path: &Path,
+        logical: &str,
+        depth: usize,
+        temp_dir: &Path,
+        skip: &BTreeSet<i64>,
+    ) -> Result<(u64, u64, u64), String> {
+        let view = ExecutableView::open(path)
+            .map_err(|err| format!("cannot read the executable: {err}"))?;
+        let regions = regions(&view);
+        let mut bytes = 0u64;
+        let mut failures = 0u64;
+        for (ordinal, region) in regions.iter().enumerate() {
+            if self.cancelled() {
+                return Err("cancelled".to_string());
+            }
+            if skip.contains(&(ordinal as i64)) {
+                continue;
+            }
+            if self.limits.entries_reached(self.progress.entries) {
+                return Err(self.limits.entry_limit());
+            }
+            self.progress.entries += 1;
+            let entry_logical = format!("{logical}!/region:{ordinal}");
+            let entry_id = self.store.record_entry(
+                archive,
+                ordinal as i64,
+                "region",
+                Some(&region.name),
+                None,
+                &entry_logical,
+                Some(region.len),
+            )?;
+            let mut file = match File::open(path) {
+                Ok(file) => file,
+                Err(err) => {
+                    failures += 1;
+                    self.store.finish_entry(
+                        entry_id,
+                        status::FAILED,
+                        Some("storage"),
+                        Some(&err.to_string()),
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                    )?;
+                    continue;
+                }
+            };
+            if let Err(err) = file.seek(SeekFrom::Start(region.start)) {
+                failures += 1;
+                self.store.finish_entry(
+                    entry_id,
+                    status::FAILED,
+                    Some("storage"),
+                    Some(&err.to_string()),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                )?;
+                continue;
+            }
+            let mut input = Input::File {
+                file: &mut file,
+                remaining: region.len,
+            };
+            let outcome = self.scan_payload(
+                entry_id,
+                &entry_logical,
+                temp_dir,
+                &format!("region-{ordinal}-nested"),
+                &mut input,
+                region.len,
+                None,
+                depth,
+                &[],
+                None,
+                &mut failures,
+            );
+            drop(input);
+            match outcome {
+                Ok(Some(found)) => {
+                    bytes += found.bytes;
+                    self.progress.bytes += found.bytes;
+                    self.store.finish_entry(
+                        entry_id,
+                        status::SCANNED,
+                        found.stage,
+                        found.reason.as_deref(),
+                        found.strings,
+                        found.hashes,
+                        found.rejected,
+                        found.bytes,
+                        Some(&found.format),
+                    )?;
+                }
+                Ok(None) => {
+                    self.store.finish_entry(
+                        entry_id,
+                        status::SCANNED,
+                        Some("nested"),
+                        Some("the region is an archive and was entered"),
+                        0,
+                        0,
+                        0,
+                        region.len,
+                        None,
+                    )?;
+                }
+                Err(err) if err.is_cancel() => return Err("cancelled".to_string()),
+                Err(err) => {
+                    failures += 1;
+                    self.store.finish_entry(
+                        entry_id,
+                        status::FAILED,
+                        Some(err.stage),
+                        Some(&err.reason),
+                        0,
+                        0,
+                        0,
+                        0,
+                        None,
+                    )?;
+                }
+            }
+        }
+        Ok((regions.len() as u64, bytes, failures))
+    }
+
+    /// Scans a file no archive reader accepts, as one entry over the whole
+    /// file. The extension only picks the text parser; the content still
+    /// decides what the scanner does.
+    fn scan_file(
+        &mut self,
+        archive: i64,
+        path: &Path,
+        logical: &str,
+        depth: usize,
+        temp_dir: &Path,
+        skip: &BTreeSet<i64>,
+    ) -> Result<(u64, u64, u64), String> {
+        if skip.contains(&0) {
+            return Ok((1, 0, 0));
+        }
+        if self.limits.entries_reached(self.progress.entries) {
+            return Err(self.limits.entry_limit());
+        }
+        self.progress.entries += 1;
+        let size = fs::metadata(path)
+            .map_err(|err| format!("cannot read {}: {err}", path.display()))?
+            .len();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        let entry_logical = format!("{logical}!/file");
+        let entry_id = self.store.record_entry(
+            archive,
+            0,
+            "file",
+            name.as_deref(),
+            None,
+            &entry_logical,
+            Some(size),
+        )?;
+        if size > self.limits.max_entry_bytes {
+            self.store.finish_entry(
+                entry_id,
+                status::FAILED,
+                Some("limit"),
+                Some(&format!(
+                    "the file is {size} bytes, more than the {} byte limit",
+                    self.limits.max_entry_bytes
+                )),
+                0,
+                0,
+                0,
+                0,
+                None,
+            )?;
+            return Ok((1, 0, 1));
+        }
+        let mut file =
+            File::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
+        let mut input = Input::File {
+            file: &mut file,
+            remaining: size,
+        };
+        let extension = name.as_deref().and_then(extension_of);
+        let mut failures = 0u64;
+        let outcome = self.scan_payload(
+            entry_id,
+            &entry_logical,
+            temp_dir,
+            "file-nested",
+            &mut input,
+            size,
+            extension.as_deref(),
+            depth,
+            &[],
+            None,
+            &mut failures,
+        );
+        drop(input);
+        match outcome {
+            Ok(Some(found)) => {
+                self.progress.bytes += found.bytes;
+                self.store.finish_entry(
+                    entry_id,
+                    status::SCANNED,
+                    found.stage,
+                    found.reason.as_deref(),
+                    found.strings,
+                    found.hashes,
+                    found.rejected,
+                    found.bytes,
+                    Some(&found.format),
+                )?;
+                Ok((1, found.bytes, failures))
+            }
+            Ok(None) => {
+                self.store.finish_entry(
+                    entry_id,
+                    status::SCANNED,
+                    Some("nested"),
+                    Some("the file is an archive and was entered"),
+                    0,
+                    0,
+                    0,
+                    size,
+                    None,
+                )?;
+                Ok((1, 0, failures))
+            }
+            Err(err) if err.is_cancel() => Err("cancelled".to_string()),
+            Err(err) => {
+                self.store.finish_entry(
+                    entry_id,
+                    status::FAILED,
+                    Some(err.stage),
+                    Some(&err.reason),
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                )?;
+                Ok((1, 0, failures + 1))
             }
         }
     }
@@ -386,6 +690,7 @@ impl<'a> Walker<'a> {
                         ));
                     } else {
                         let mut input = Input::Payload(Box::new(payload));
+                        let chunks = entry.chunks.as_ref().ok().and_then(|table| table.as_ref());
                         match self.scan_payload(
                             entry_id,
                             &entry_logical,
@@ -396,6 +701,7 @@ impl<'a> Walker<'a> {
                             None,
                             depth,
                             &hashes,
+                            chunks,
                             &mut failures,
                         ) {
                             Ok(Some(found)) => outcome = Some(found),
@@ -613,7 +919,10 @@ impl<'a> Walker<'a> {
                     continue;
                 }
             };
-            let mut input = Input::File(&mut file);
+            let mut input = Input::File {
+                file: &mut file,
+                remaining: size,
+            };
             let outcome = self.scan_payload(
                 entry_id,
                 &entry_logical,
@@ -624,6 +933,7 @@ impl<'a> Walker<'a> {
                 extension_of(entry.name.as_str()).as_deref(),
                 depth,
                 &[],
+                None,
                 &mut failures,
             );
             drop(input);
@@ -693,6 +1003,7 @@ impl<'a> Walker<'a> {
         extension: Option<&str>,
         depth: usize,
         extra: &[NewHash],
+        chunks: Option<&ChunkTable>,
         failures: &mut u64,
     ) -> Result<Option<scan::Outcome>, Failure> {
         let prefix =
@@ -701,9 +1012,9 @@ impl<'a> Walker<'a> {
             let temp = temp_dir.join(format!("{stem}.bin"));
             spool(input, &prefix, size, &temp, self.cancel)
                 .map_err(|err| Failure::new("decoding", err))?;
-            let identified = identify(&temp);
-            match identified {
-                Ok(_) => {
+            let identified = classify(&temp);
+            match identified.plan {
+                Plan::Archive(_) => {
                     if depth + 1 >= self.limits.max_depth {
                         let _ = fs::remove_file(&temp);
                         *failures += 1;
@@ -715,7 +1026,7 @@ impl<'a> Walker<'a> {
                             ),
                         ));
                     }
-                    let result = self.scan_archive(&temp, entry_logical, depth + 1, Some(entry_id));
+                    let result = self.scan_source(&temp, entry_logical, depth + 1, Some(entry_id));
                     let _ = fs::remove_file(&temp);
                     result.map_err(|err| {
                         if err == "cancelled" {
@@ -731,16 +1042,23 @@ impl<'a> Walker<'a> {
                     }
                     return Ok(None);
                 }
-                Err(reason) => {
+                reason => {
                     // The signature matched but the structure did not, or the
                     // entry is not an archive at all: scan the bytes.
+                    let reason = match reason {
+                        Plan::Unreadable(reason) => reason,
+                        _ => "the payload is not an archive".to_string(),
+                    };
                     let mut file = File::open(&temp).map_err(|err| {
                         Failure::new(
                             "storage",
                             format!("cannot reopen {}: {err}", temp.display()),
                         )
                     })?;
-                    let mut nested = Input::File(&mut file);
+                    let mut nested = Input::File {
+                        file: &mut file,
+                        remaining: size,
+                    };
                     let nested_prefix = scan::read_prefix(&mut nested, self.cancel)
                         .map_err(|err| Failure::new("decoding", err))?;
                     let outcome = scan::scan_input(
@@ -752,6 +1070,7 @@ impl<'a> Walker<'a> {
                         extension,
                         self.limits.scan,
                         extra,
+                        chunks,
                         self.cancel,
                     );
                     drop(nested);
@@ -779,6 +1098,7 @@ impl<'a> Walker<'a> {
             extension,
             self.limits.scan,
             extra,
+            chunks,
             self.cancel,
         )
         .map_err(|(stage, reason)| Failure::new(stage, reason))?;
@@ -790,22 +1110,117 @@ fn extension_of(name: &str) -> Option<String> {
     crate::names::extension_of(name)
 }
 
-fn identify(path: &Path) -> Result<Format, String> {
-    let mut source =
-        Source::open(path).map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    match archive::identify(&mut source)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?
-    {
-        Identified::Archive(format) => Ok(format),
-        Identified::Invalid { format, reason } => Err(format!(
-            "{} is not a valid {format} archive: {reason}",
-            path.display()
-        )),
-        Identified::Unknown => Err(format!(
-            "{} is not an archive in a supported format",
-            path.display()
-        )),
+/// What the content says a file is.
+///
+/// The archive readers answer first because their signatures are the strictest
+/// test available. A file whose bytes carry an archive signature but whose
+/// structure does not hold is reported as unreadable rather than quietly
+/// downgraded to a generic scan. Anything else is a PE image when the PE reader
+/// accepts it, and a plain file otherwise. No step depends on the extension.
+fn classify(path: &Path) -> Classified {
+    let identified = {
+        let mut source = match Source::open(path) {
+            Ok(source) => source,
+            Err(err) => {
+                return Classified {
+                    plan: Plan::Unreadable(format!("cannot open {}: {err}", path.display())),
+                };
+            }
+        };
+        match archive::identify(&mut source) {
+            Ok(identified) => identified,
+            Err(err) => {
+                return Classified {
+                    plan: Plan::Unreadable(format!("cannot read {}: {err}", path.display())),
+                };
+            }
+        }
+    };
+    match identified {
+        Identified::Archive(format) => Classified {
+            plan: Plan::Archive(format),
+        },
+        Identified::Invalid { format, reason } => Classified {
+            plan: Plan::Unreadable(format!(
+                "{} is not a valid {format} archive: {reason}",
+                path.display()
+            )),
+        },
+        Identified::Unknown => match ExecutableView::open(path) {
+            Ok(_) => Classified {
+                plan: Plan::Executable,
+            },
+            Err(_) => Classified { plan: Plan::File },
+        },
     }
+}
+
+struct Classified {
+    plan: Plan,
+}
+
+/// What the content says a file is, as a label an inventory can hold. The same
+/// classification the scan uses, so the inventory and the scan cannot disagree
+/// about a file's kind.
+pub fn kind_of(path: &Path) -> &'static str {
+    classify(path).plan.name()
+}
+
+/// One contiguous run of bytes the executable file actually stores.
+#[derive(Debug, Clone)]
+struct Region {
+    /// `headers`, `gap`, `overlay` or a section name.
+    name: String,
+    start: u64,
+    len: u64,
+}
+
+/// The file-backed regions of an image, in offset order, without overlap.
+///
+/// The reader rejects overlapping sections and raw data past the end of the
+/// file, so the runs can only meet. The gaps a linker leaves between sections
+/// are real stored bytes and are scanned as their own region, and so is the
+/// overlay past the last section.
+fn regions(view: &ExecutableView) -> Vec<Region> {
+    let mut spans: Vec<(u64, u64, String)> = view
+        .sections()
+        .iter()
+        .filter_map(|section| {
+            section
+                .raw_range()
+                .map(|range| (range.start, range.end, section.name().into_owned()))
+        })
+        .collect();
+    spans.sort_by_key(|span| span.0);
+    let mut regions = Vec::new();
+    let mut cursor = 0u64;
+    for (start, end, name) in spans {
+        if start > cursor {
+            let label = if cursor == 0 { "headers" } else { "gap" };
+            regions.push(Region {
+                name: label.to_string(),
+                start: cursor,
+                len: start - cursor,
+            });
+        }
+        let start = start.max(cursor);
+        if end > start {
+            regions.push(Region {
+                name,
+                start,
+                len: end - start,
+            });
+        }
+        cursor = cursor.max(end);
+    }
+    if view.file_len() > cursor {
+        regions.push(Region {
+            name: "overlay".to_string(),
+            start: cursor,
+            len: view.file_len() - cursor,
+        });
+    }
+    regions
 }
 
 fn spool(
@@ -877,8 +1292,12 @@ fn stage_for_state(state: &'static str) -> &'static str {
     }
 }
 
-/// Every `.rpf` or `.zip` file under `root`, sorted, with whether a limit cut
-/// the walk. A file root is returned as it is. Symbolic links are skipped.
+/// Every regular file under `root`, sorted, with whether a limit cut the walk.
+/// A file root is returned as it is. Symbolic links are skipped.
+///
+/// The extension is not a filter. A file no reader accepts is still a source,
+/// because an unknown file is scanned as a file rather than dropped from the
+/// inventory.
 pub fn discover_roots(
     root: &Path,
     max_depth: usize,
@@ -917,7 +1336,7 @@ pub fn discover_roots(
             let path = child.path();
             if file_type.is_dir() {
                 stack.push((path, depth + 1));
-            } else if file_type.is_file() && has_archive_extension(&path) {
+            } else if file_type.is_file() {
                 files.push(path);
                 if files.len() as u64 >= max_archives {
                     truncated = true;
@@ -928,12 +1347,6 @@ pub fn discover_roots(
     }
     files.sort();
     Ok((files, truncated))
-}
-
-fn has_archive_extension(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("rpf") || extension.eq_ignore_ascii_case("zip")
-    })
 }
 
 #[cfg(test)]
