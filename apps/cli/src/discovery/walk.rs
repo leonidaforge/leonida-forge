@@ -175,6 +175,8 @@ pub struct Walker<'a> {
     temp_root: PathBuf,
     cancel: &'a AtomicBool,
     progress: Progress,
+    /// When the time not yet recorded was last accounted for.
+    active_at: std::time::Instant,
 }
 
 impl<'a> Walker<'a> {
@@ -192,6 +194,7 @@ impl<'a> Walker<'a> {
             temp_root: temp_root.to_path_buf(),
             cancel,
             progress: Progress::default(),
+            active_at: std::time::Instant::now(),
         }
     }
 
@@ -313,12 +316,16 @@ impl<'a> Walker<'a> {
                     "archive:    {logical}: {entries} entries, {} bytes, {state}",
                     bytes
                 );
+                self.note_active()?;
+                self.mark_root(logical, depth)?;
                 Ok(())
             }
             Err(err) if err == "cancelled" => {
                 self.store.flush()?;
                 self.store
                     .finish_archive(id, status::PENDING, Some("cancelled"), 0, 0)?;
+                self.note_active()?;
+                self.mark_root(logical, depth)?;
                 Err(err)
             }
             Err(err) => {
@@ -326,9 +333,41 @@ impl<'a> Walker<'a> {
                 self.store
                     .finish_archive(id, status::FAILED, Some(&err), 0, 0)?;
                 eprintln!("failed:     {logical}: {err}");
+                self.note_active()?;
+                self.mark_root(logical, depth)?;
                 Ok(())
             }
         }
+    }
+
+    /// Adds the time spent since the last record of it.
+    ///
+    /// Recorded after each source rather than once at the end: a run that is
+    /// killed has to report the time it actually worked, and an interval is
+    /// added once so a nested archive cannot count twice.
+    fn note_active(&mut self) -> Result<(), String> {
+        let now = std::time::Instant::now();
+        let delta = now.duration_since(self.active_at).as_secs_f64();
+        self.active_at = now;
+        self.store.add_active(delta)
+    }
+
+    /// Gives a root source the outcome of its own scan, as soon as it has one.
+    /// A root that is not reached keeps the `pending` status the inventory
+    /// gave it, so an interrupted run cannot look complete.
+    fn mark_root(&mut self, logical: &str, depth: usize) -> Result<(), String> {
+        if depth != 0 {
+            return Ok(());
+        }
+        if let Some(state) = self.store.archive_status(logical)? {
+            self.store.mark_root(logical, &state, None)?;
+        }
+        Ok(())
+    }
+
+    /// Records the last interval before the walker is dropped.
+    pub fn finish_active(&mut self) -> Result<(), String> {
+        self.note_active()
     }
 
     /// Scans a PE image: one entry per file-backed region.

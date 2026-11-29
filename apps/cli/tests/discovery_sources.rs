@@ -176,3 +176,27 @@ fn only_one_json_document_is_written_when_the_scan_is_partial() {
         "{summary}"
     );
 }
+
+#[test]
+fn a_scan_records_active_time_and_each_root_outcome() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    std::fs::create_dir_all(&root).unwrap();
+    write_archive(&root, "a.rpf", &assemble(&[spec(b"payload")], &[]));
+    std::fs::write(root.join("notes.txt"), b"levels/props/a.rpf\n").unwrap();
+
+    let state = temp.path().join("state.sqlite");
+    let work = temp.path().join("work");
+    let summary = document(&scan(&root, &state, &work));
+
+    // The time is recorded as each source finishes, not only at the end, so a
+    // killed run still reports what it did.
+    assert!(
+        summary["run"]["active_seconds"].as_f64().unwrap() > 0.0,
+        "{summary}"
+    );
+    // Every root file is marked with its own outcome.
+    assert_eq!(summary["stats"]["roots"]["total"], 2, "{summary}");
+    assert_eq!(summary["stats"]["roots"]["complete"], 2, "{summary}");
+    assert_eq!(summary["stats"]["roots"]["failed"], 0, "{summary}");
+}

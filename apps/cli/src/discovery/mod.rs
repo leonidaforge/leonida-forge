@@ -456,6 +456,7 @@ fn scan(
         );
     }
     let progress = walker.progress().clone();
+    walker.finish_active()?;
     drop(walker);
     // Each root file carries the outcome of its own scan. A file the walk did
     // not reach keeps the `pending` status the inventory gave it, so an
@@ -467,10 +468,6 @@ fn scan(
         }
     }
     let matched = store.reconcile()?;
-    // One measurement of this invocation. Each archive used to add its own
-    // elapsed time as well, which counted every nested archive twice.
-    let active = started.elapsed().as_secs_f64();
-    store.add_active(active)?;
     store.add_excluded_short(progress.excluded_short)?;
     let stats = store.stats()?;
     let roots_complete = stats.roots == stats.roots_complete;
