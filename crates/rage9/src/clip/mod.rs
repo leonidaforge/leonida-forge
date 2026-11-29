@@ -1620,6 +1620,7 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
     )?;
     let mut decoded = Vec::with_capacity(block_count);
     let mut total = 0usize;
+    let mut block_values = 0usize;
     for index in 0..block_count {
         let pointer =
             optional_pointer_at(system, blocks_at as usize + index * 8, "animation block")?.ok_or(
@@ -1633,6 +1634,20 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
             field: "animation samples",
             detail: "sum overflows".to_string(),
         })?;
+        // Every block stays live until the stitch, so the sum has to fit the
+        // same budget as the stitched samples rather than the cap per block.
+        block_values = block_values
+            .checked_add(block.slots.len().saturating_mul(block.frames))
+            .ok_or(Issue::Limit {
+                field: "animation block values",
+                detail: "sum overflows".to_string(),
+            })?;
+        if block_values > MAX_DECODED_VALUES {
+            return Err(Issue::Limit {
+                field: "animation block values",
+                detail: format!("{block_values}"),
+            });
+        }
         decoded.push(block);
     }
     // The first frame of every later block repeats the last frame of the block

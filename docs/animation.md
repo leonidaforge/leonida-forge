@@ -203,8 +203,11 @@ place.
 
 A block is decoded into four float slots per track, so `4 * tracks * frames`
 floats are live at once; the cap is checked with checked arithmetic before the
-allocation. Enumeration never decodes a block, and sampling a decoded clip does
-not touch the resource again.
+allocation. Every block of one animation stays live until the stitch, so the
+sum over blocks shares the same 16 MiB budget rather than the cap applying to
+each block on its own; a resource that would hold more is rejected before the
+stitched samples are built. Enumeration never decodes a block, and sampling a
+decoded clip does not touch the resource again.
 
 ## Example
 

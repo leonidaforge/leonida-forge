@@ -902,6 +902,43 @@ fn two_block_fixture(frames: u16) -> Vec<u8> {
     )
 }
 
+#[test]
+fn an_aggregate_block_budget_is_checked_before_the_stitch() {
+    // 4,096 tracks stay inside the per-block cap in each one-frame block, but
+    // 1,024 live blocks would hold 16.8 million values before the stitch.
+    let tracks: Vec<Track> = (0..4096).map(|_| rotation_track(0x6686_685C)).collect();
+    let blocks: Vec<BlockSpec> = (0..1024)
+        .map(|_| BlockSpec {
+            frames: 1,
+            ..BlockSpec::default()
+        })
+        .collect();
+    let system = fixture(
+        ClipSpec {
+            name: "pack:/test_clip.clip",
+            duration: 1.0,
+            animation_key: 0xAAAA_0001,
+            start: 0.0,
+            end: 1.0,
+            rate: 1.0,
+        },
+        AnimationSpec {
+            key: 0xAAAA_0001,
+            name: "pack:/test.anim",
+            frames: 1,
+            duration: 1.0,
+            tracks,
+            blocks,
+        },
+    );
+    let dictionary = read_dictionary(&system).unwrap();
+    let error = read_animation(&system, dictionary.animations[0].at, 0).unwrap_err();
+    assert!(
+        matches!(error, Issue::Limit { field, .. } if field == "animation block values"),
+        "{error}"
+    );
+}
+
 /// Reads a decoded clip dictionary named by `LF_TEST_ANIMATION` and checks the
 /// checks the decoder applies to it. Ignored by default because it needs a
 /// caller-supplied game resource.
