@@ -3890,6 +3890,68 @@ mod tests {
         }
         assert!(rendered > 0, "no resource was rendered");
     }
+
+    /// The bowtie dictionary member keeps its rejected weight stream.
+    ///
+    /// The member declares a blend stream whose lanes sum to 254 at one vertex.
+    /// Neither denominator the format establishes (255 and 127) explains that
+    /// total, so the primitive is reported as unnormalised and is not deformed.
+    /// This check exists so a later change cannot quietly start deforming it.
+    #[test]
+    #[ignore = "requires LF_TEST_BOWTIE, LF_TEST_GAME_ROOT and LF_TEST_EXECUTABLE"]
+    fn the_bowtie_member_keeps_its_unnormalised_weights() {
+        let path = std::path::PathBuf::from(
+            std::env::var("LF_TEST_BOWTIE").expect("LF_TEST_BOWTIE"),
+        );
+        let root = std::env::var("LF_TEST_GAME_ROOT").expect("LF_TEST_GAME_ROOT");
+        let executable = std::env::var("LF_TEST_EXECUTABLE").expect("LF_TEST_EXECUTABLE");
+        let access = Access::with(Arc::new(
+            Executable::open(Path::new(&executable)).expect("executable"),
+        ));
+        let cancel = AtomicBool::new(false);
+        let loaded =
+            load_dictionary_member(&path, &access, Some(Path::new(&root)), 0, &cancel)
+                .expect("the bowtie member");
+        eprintln!(
+            "{} with {} mesh(es), {} deformable primitive(s)",
+            loaded.name,
+            loaded.scene.meshes.len(),
+            loaded.scene.deformable_primitive_count()
+        );
+        let rejected: Vec<(usize, usize, usize, u32)> = loaded
+            .scene
+            .influences
+            .iter()
+            .filter_map(|entry| match &entry.influences.status {
+                lforge_scene::InfluenceStatus::Unnormalised { vertex, total } => {
+                    Some((entry.mesh, entry.primitive, *vertex, *total))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !rejected.is_empty(),
+            "the member's weight stream is no longer reported as unnormalised"
+        );
+        for (mesh, primitive, vertex, total) in &rejected {
+            eprintln!("mesh {mesh} primitive {primitive}: vertex {vertex} totals {total}");
+            assert_eq!(*total, 254, "the recorded weight total changed");
+            assert!(
+                !loaded.scene.influences.iter().any(|entry| entry.mesh == *mesh
+                    && entry.primitive == *primitive
+                    && entry.influences.deformable()),
+                "an unnormalised primitive must never be deformable"
+            );
+        }
+        assert_eq!(
+            loaded.scene.deformable_primitive_count(),
+            0,
+            "the rejected weights must leave no deformable primitive"
+        );
+        assert!(loaded.scene.diagnostics.iter().any(|diagnostic| diagnostic
+            .reason
+            .contains("not normalised")));
+    }
 }
 
 /// The declaration survey lives beside the loader so it can reuse the archive
