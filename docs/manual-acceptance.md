@@ -436,11 +436,11 @@ decodes nothing.
 Select `pack:/walk_right_rf_90.clip`. The `BINDINGS` list shows three rows, none
 of them selected, because a clip with several bindings does not pick one:
 
-| Binding | Stored interval | Rate | Clip duration |
-| ------- | --------------- | ---- | ------------- |
-| 0 | 2.866667 to 4.700000 s | 1.000000 | 1.833333 s |
-| 1 | 2.933333 to 4.800000 s | 1.018182 | 1.833333 s |
-| 2 | 3.000000 to 4.900000 s | 1.036364 | 1.833333 s |
+| Binding | Stored interval | Rate | Clip duration | Source record |
+| ------- | --------------- | ---- | ------------- | ------------- |
+| 0 | 2.866667 to 4.700000 s | 1.000000 | 1.833333 s | `0xDFC80BC1` at `+0xA0C0`, 142 samples over 4.7 s |
+| 1 | 2.933333 to 4.800000 s | 1.018182 | 1.833333 s | `0x0D936757` at `+0xA130`, 73 samples over 4.8 s |
+| 2 | 3.000000 to 4.900000 s | 1.036364 | 1.833333 s | `0x3848BCC5` at `+0xA1A0`, 50 samples over 4.9 s |
 
 The second line of each row names the source record as `key 0x<key> at +0x<offset>`,
 so two bindings that share a key are still distinguishable.
@@ -486,6 +486,13 @@ bindings, source timing and tracks remain readable.
 Type `packs.rpf!0x7966580C5FE53CBD.rpf!0xC9888B65009B33B7.zft` and press
 `Attach`. The attached line reads `ambient_femalebody.#ft . 596 bone(s) . 16
 root(s)`. The viewport shows the skeleton and no mesh.
+
+The bar above the viewport offers `Skeleton`, `Geometry` and `Geometry +
+Skeleton`. `Skeleton` is selected. The reference model is a 25-vertex proxy, so
+the geometry buttons work but show a quad rather than a body. Pressing
+`Geometry` hides the overlay and shows the proxy; `Geometry + Skeleton` shows
+both. Switching modes must not move the playhead, change the sample number or
+change the pose shown.
 
 `BINDING` reports a partial result, which is expected on this pair:
 
@@ -590,7 +597,7 @@ loaded.
 | `Stop` | The playhead returns to the first sample; the pose stays |
 | Pose a bone while animated | The pose controls refuse with `An animation owns the pose. Exit Animation before posing manually.` |
 | `Hide Animation` | The section closes and the pose is removed |
-| Partial binding | The sentence `Partial binding: 92 of 95 recognised skeletal track(s) resolved.` shows under the section |
+| Partial binding | The sentence `partial binding · 92 of 95 recognised skeletal track(s) resolved` shows under the section |
 | A model with no skeleton | The section says `This model carries no skeleton, so no native animation can pose it.` |
 
 ### Lifecycle
@@ -603,6 +610,139 @@ loaded.
   and no error appears.
 - Open and close the viewer ten times. No stale pose is applied to a later
   target, and the process stays responsive.
+
+## Animation acceptance walkthrough
+
+This is the ordered script. Each step names the resource by canonical path and
+the exact result to look for. The row selectors in the table above are the
+technical fallback; nothing here needs them or a extracted file.
+
+### Build
+
+| Item | Value |
+| ---- | ----- |
+| Revision | `6ff1f99` |
+| Executable | `E:\source\leonidaforge\worktrees\animation-viewer-playback\leonida-forge\target\release\leonida-forge.exe` |
+| SHA-256 | `DB674B155C404C7A36163E4E8BDC5C46127D374470FEA8F4638672D3E3EE3AD3` |
+| Size | 28,526,592 bytes |
+| Build | `cargo build --release -p lforge-desktop` from that worktree |
+| Game root | `D:\GTA VI`, read only |
+
+The binary was built from the revision above. The documentation commit that
+follows it changes no code, so rebuilding from the branch head reproduces the
+same artefact.
+
+### The standalone viewer
+
+1. **Open the primary dictionary.** `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0x559D556C608E3C24.zcd`.
+   A separate window opens. Header: `gameplay@vehicles@car@align@suv@default@rear_left@normal@narrow_door`,
+   2 clip(s), 3 animation(s), `structurally complete`, `native page layout`.
+2. **Inspect without a model.** Select `pack:/walk_right_rf_90.clip`. `SOURCE . BINDING` lines
+   appear only after a binding is chosen; before that the centre says `Attach a model or
+   skeleton to play this clip.` and `TRACKS` stays empty.
+3. **Explicit selection among three bindings.** The `BINDINGS` list shows the three rows of
+   the table above, none selected. There is no automatic choice.
+4. **Attach the compatible model.** Type
+   `packs.rpf!0x7966580C5FE53CBD.rpf!0xC9888B65009B33B7.zft` in `TARGET`, press `Attach`.
+   The attached line reads `ambient_femalebody.#ft · 596 bone(s) · 16 root(s)`.
+5. **Partial binding.** `BINDING` reads
+   `partial binding · 92 of 95 recognised skeletal track(s) resolved · 3 unresolved · 2 distinct unresolved target(s) · 0 ambiguous`
+   with `143 track(s): 64 rotation, 31 translation, 48 unknown channel · 65 driven bone(s) · 0 duplicate mapping(s)`.
+6. **Select binding 0.** The status line reads
+   `0.000 / 1.833 s · source 2.867 s · sample 86 · ready · stored · 1.00x`.
+7. **Play in skeleton-only mode.** `Skeleton` is selected; `Play` moves the bones and the
+   numbers advance. The status bar's `frame(s) submitted` counter rises.
+8. **Switch to geometry.** `Geometry` hides the overlay and shows the 25-vertex proxy. The
+   sample number and the playhead do not move.
+9. **Switch to geometry with the overlay.** `Geometry + Skeleton` shows both. `Reset View`
+   frames the geometry and the bones together.
+10. **Pause and resume.** `Pause` holds the numbers; `Play` continues from the same position.
+11. **Stop.** `Stop` returns to `0.000 / 1.833 s · source 2.867 s · sample 86` and the pose
+    returns to the clip's first sample.
+12. **Seek to 0.9 s.** Click the timeline at 49 percent of 1.833 s. The readout shows
+    `source 3.767 s · sample 113`, and the same value appears in the slider's clip time.
+13. **Seek to the endpoint.** The end glyph shows `1.833 / 1.833 s · source 4.700 s · sample 141`.
+    `Play` from here restarts at 0.000.
+14. **Step.** From the first sample the right glyph reaches sample 87; the left glyph at the
+    start stays on 86 and reports no error. Stepping over 80 presses stays inside 86..=141.
+15. **Loop.** With `Loop` off, playing to the end shows `ended` and keeps the final pose.
+    With `Loop` on the playhead wraps to near zero and keeps playing.
+16. **Speed.** `0.5x`, `1x`, `2x` change the rate and never jump the playhead. Half the time
+    at 2x covers the same distance as the full time at 1x.
+17. **Stored against smooth.** The `Sample` row switches rules. Under `Smooth` the status
+    line says `smooth` and the track footer ends with `smooth rule: generic interpolation
+    between stored samples, not native playback`. Under `Stored` it ends with
+    `stored rule: nearest stored sample`.
+18. **Binding 1.** Select binding 1. The source line shows `0x0D936757 at +0xA130`,
+    `73 sample(s) over 4.800000 s`, slice `44..=72`, and `6 of 6` recognised tracks
+    resolved.
+19. **Binding 2.** Select binding 2. The source line shows `0x3848BCC5 at +0xA1A0`,
+    `50 sample(s) over 4.900000 s`, slice `30..=49`, `38 of 38` resolved. Switching bindings
+    stops the previous playback and resets the playhead.
+20. **Current-pose Reset View.** With the overlay on and a sampled pose showing, `Reset View`
+    frames the animated bones, not the authored ones. Hiding every mesh and resetting frames
+    the bones alone.
+21. **Exit Animation.** `Detach` removes the target and the authored rendering returns; the
+    header still lists the dictionary and the clip list still works.
+22. **Model first.** Open
+    `packs.rpf!0x7966580C5FE53CBD.rpf!0xC9888B65009B33B7.zft` in the Model Viewer, press
+    `Animate`, then type the dictionary path in the picker and choose binding 0.
+23. **Shared playback.** The controls, the timeline, the numbers and the binding sentence are
+    the same as in the standalone viewer, applied to the geometry the Model Viewer already
+    decoded.
+24. **Pose ownership.** Press the pose controls while a clip is selected. They refuse with
+    `An animation owns the pose. Exit Animation before posing manually.` `Exit Animation`
+    restores the authored model and the pose controls work again.
+
+### The dictionary viewer
+
+25. **Open an ordinary dictionary.** `packs.rpf!0x436BC7C5DE075758.rpf!0x03DFE5C59D87AD52.zdd`.
+    Members list and the first member loads.
+26. **Available animation workflow.** Press `Animate`. The `ANIMATION` section appears with
+    the picker and the panel. Type
+    `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0x559D556C608E3C24.zcd` and choose a
+    binding.
+27. **State isolation.** Select another member. The pose disappears, the section's binding
+    sentence clears, and the new member is shown authored. Re-selecting the animation's clip
+    binds it to the new member's skeleton (69 bones for the bowtie member), not the old one.
+28. **Incompatible model.** In the standalone viewer attach
+    `levels.rpf!levels/americas/props/furniture/am_ornaments.rpf!0x0781E13426B493CF.zft`
+    (`mint_peacock_taxidermy_01.#ft`, 10 bones) and choose binding 0.
+29. **No mapping, no deformation.** `BINDING` reads
+    `no supported skeletal track resolves on this target`, the pose stays at the reference
+    pose, and the geometry does not move. This is a reporting result, not a crash.
+30. **A motion dictionary.** `anim.rpf!anim/motions/gameplay/traversal/generic/jump.rpf!0xE4CFCAA3A1A454D6.zpm`.
+31. **Structural inspection, disabled playback.** 2 clip(s) with form `Motion`, 0 animation(s),
+    and the binding list says `This clip names no animation this build decodes.`
+32. **The 1,023-sample source.** `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0xBC48F896691FA193.zcd`,
+    the binding whose record is `0xDFC80BC1` at `+0x6BBB0`. `SOURCE` reports
+    `1,023 sample(s)`, `147 track(s)`, blocks `[512] [512]`, `timing consistent`.
+33. **Independent windows.** Open the standalone viewer twice. Changing a binding in one does
+    not move the other's playhead, and both keep their own counters.
+34. **Rapid interaction.** Scrub while dragging the pointer, and click through several
+    bindings quickly. The playhead follows the latest request, the picker's decode count
+    stays bounded (`one running, one waiting` at most), and no stale pose is shown.
+35. **Camera and visibility.** Orbit and zoom, change the display mode, then switch bindings.
+    The camera and the per-mesh visibility choices survive.
+36. **Close during pending work.** Start a member load and close the window immediately. It
+    closes at once, no error is shown, and the process stays responsive.
+37. **The other viewers.** A static drawable
+    (`levels.rpf!levels/americas/props/furniture/am_ornaments.rpf!0x00F3FFFF0AB33AD1.zft`), a
+    drawable dictionary
+    (`data.rpf!0x3C114BBB8762BF75.rpf!0x431780D43EF7212A.zdd`), the texture dictionary
+    (`data.rpf!0x06D66D6DB5BFA8C1.rpf!0x017D774086E5C6BE.ztd`) and a metadata document open
+    and behave as before.
+
+### Known limits of this script
+
+- No real dictionary member in the verified corpus carries a skeleton that a
+  verified animation binds. Member-local animation is therefore checked
+  synthetically (`MemberAnimation`, the panel core and the shared picker tests)
+  and on the bowtie dictionary for enumeration, member switching and the
+  unsupported weight rejection. Step 26-27 exercises attachment and isolation; a
+  pose-delta assertion on a real member is not available.
+- The proxy model is a 25-vertex quad, so the geometry modes show movement
+  rather than a body.
 
 ## Where the paths come from
 

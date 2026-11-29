@@ -8,17 +8,18 @@ The decode and the sampling layer are described in
 [animation.md](animation.md). This page covers the windows, the controls and the
 state that ties them together.
 
-## Two entry points, one implementation
+## Three entry points, one implementation
 
 | Entry point | Opened from | What it owns |
 | ----------- | ----------- | ------------ |
 | Animation Viewer | An animation dictionary row in the explorer | Its own window, its own picker, its own playback panel and its own viewport |
 | Model Viewer animation workflow | The `Animate` button of a loaded model | The model's existing viewport, geometry, materials, textures and skeleton, plus a picker and a panel |
+| Drawable Dictionary Viewer | The `Animate` button of a displayed member | The member's viewport and skeleton, plus a picker and a panel |
 
-Both hold the same two entities. `AnimationPicker` decodes a dictionary and
+Each holds the same two entities. `AnimationPicker` decodes a dictionary and
 selects a clip binding. `PlaybackPanel` owns the session, the clock, the timeline
-and the pose it pushes into a viewport. Neither window reimplements the other's
-half.
+and the pose it pushes into a viewport. No window reimplements another's half,
+and no window owns a second clock, sampler or session.
 
 ## Opening a dictionary
 
@@ -125,13 +126,21 @@ track, `unresolved, ambiguous or not skeletal` otherwise, and `no target
 attached` when nothing is attached.
 
 The filter matches the index, the target key, the channel key, the channel name
-and the bone name. Selecting a track reads the stored value at the current
-playhead, using the source sample the pose came from, so the number on screen is
-the number the pose used:
+and the bone name. Selecting a track reads two numbers and names which rule
+produced the second one:
 
 ```text
-track 12 . stored source sample 113 at 3.766667 s: quaternion [0.998, ...]
+track 12 . stored sample 113 at 3.766667 s: quaternion [0.998, ...] .
+applied rotation (0.99996, 0.00008, 0.00790, 0.00000) translation (0.00000, 0.00000, 0.00000) .
+stored rule: nearest stored sample
 ```
+
+The first value is the stored sample the evaluation started from. The `applied`
+value is the local delta the sampled pose holds, read from the pose the viewport
+received, so it is the number the renderer used and not a second interpolation
+computed in the inspector. A track that resolved to no bone says `applied to no
+bone`, and under the smooth rule the line ends with `smooth rule: generic
+interpolation between stored samples, not native playback`.
 
 ## Attaching a target
 
@@ -140,14 +149,40 @@ for a drawable dictionary. `Attach` loads it and builds the session. `Detach`
 removes it and restores authored rendering.
 
 A model or a skeleton is enough. Attaching shows the skeleton overlay and hides
-the meshes, so the viewer plays skeleton-only: bones move, no geometry is drawn.
-The 596-bone reference model carries a 25-vertex placeholder instead of a body,
-and drawing it would only hide the bones. Skinned playback belongs to the Model
-Viewer, which uses the geometry and materials it already uploaded.
+the meshes, so the viewer starts in skeleton-only mode. The 596-bone reference
+model carries a 25-vertex proxy instead of a body, and drawing it first would
+only hide the bones; the display bar turns the geometry on.
 
 The attached line reports the name, the bone count and the root count, and the
 resource identity beneath it. A resource with no skeleton is refused with `the
 resource carries no skeleton, so it cannot drive animation poses`.
+
+## Display modes
+
+Three modes cover the combinations the viewer needs, and a bar above the
+viewport selects them:
+
+| Button | Meshes | Skeleton overlay | Use |
+| ------ | ------ | ---------------- | --- |
+| `Skeleton` | hidden | shown | Bone-by-bone inspection, the default |
+| `Geometry` | shown | hidden | The skinned model on its own |
+| `Geometry + Skeleton` | shown | shown | Geometry with the bones over it |
+
+A mode is two visibility writes and nothing else. Switching keeps the selected
+clip, the binding, the playhead, the sampled pose, the camera and the per-mesh
+visibility choices, because none of them is touched. The pose the viewport holds
+is the same pose before and after the switch.
+
+A target with a skeleton and no mesh reports `This target carries no mesh
+geometry; only the skeleton can be shown.` and leaves the two geometry buttons
+disabled. That is the case for a skeleton-only resource, and it does not stop
+playback.
+
+`Reset View` frames what is drawn. In `Skeleton` mode only the animated bone
+positions contribute, so a proxy mesh several times larger than the skeleton
+cannot decide the framing. In the geometry modes the visible geometry
+contributes too, and with the overlay on the bones stay in frame as well.
+After `Detach` the framing returns to the authored geometry.
 
 Order does not matter. A clip selected before a target exists is rebuilt when the
 target arrives, and a target attached first is used as soon as a clip is chosen.
@@ -234,21 +269,71 @@ and resume pair does not drift.
 ## Scheduling and lifecycle
 
 The panel requests animation frames only while the session is playing. A paused,
-stopped, unloaded or detached panel renders when something else redraws the
+stopped, ended or unloaded panel renders when something else redraws the
 window and does nothing in between: no sampling, no pose upload, no frame
-request.
+request. A camera drag or a visibility toggle may legitimately request a frame,
+because those change the picture rather than the pose.
 
 Sampling and upload are throttled to one per 8 ms. The throttle does not quantise
 the clock; it only stops a burst of unrelated redraws from sampling the same
 instant again.
+
+Source decoding is bounded the same way the dictionary member loads are. The
+picker runs one decode and keeps at most one waiting request; a newer selection
+replaces the waiting one and cancels the running one, so a click burst cannot
+spawn a decoder per click. The picker prints `N source decode(s) requested` with
+`one running, one waiting` while that is the case.
 
 A picker selection carries a generation. A slower background decode that
 finishes after a newer selection cannot replace it, and a new clip resets the
 playhead to the new clip start and displays its first valid pose, so a pose from
 an unrelated binding cannot survive the change.
 
+Both windows show the work they did, so the idle claim is observable rather than
+asserted. The playback panel prints:
+
+```text
+work: 1 session build(s) . 12 sample(s) . 12 upload(s) . 10 frame request(s)
+```
+
+The Animation Viewer's status bar adds what the viewport and the render thread
+did:
+
+```text
+24 frame(s) submitted, 24 completed . 1 scene upload(s), 24 pose update(s)
+```
+
+One scene upload for any number of frames is the immutable-geometry claim in one
+line: the geometry is uploaded when the render thread starts, and a playback
+frame rewrites only the joint matrices and the bone positions.
+
 Closing the Animation Viewer sets its cancel flag, so an in-flight dictionary
 load stops instead of holding the window alive.
+
+## Drawable Dictionary playback
+
+The Drawable Dictionary Viewer hosts the same picker and the same panel. Its
+`Animate` button closes like the Model Viewer's, and the displayed member is the
+target:
+
+- A member with a skeleton gets the full workflow: attach an animation resource,
+  choose a clip, choose a binding, inspect the binding diagnostics, play, and
+  exit back to the authored member.
+- A member without a skeleton says `This member carries no skeleton, so no native
+  animation can pose it. The member stays inspectable as a static model.`
+- A member whose geometry influences are rejected still animates its skeleton,
+  because the pose and the skinning request are separate: the unnormalised
+  primitive stays authored and only a verified primitive is drawn skinned.
+
+A session belongs to one member. Selecting another member releases the pose,
+drops the session, invalidates the member generation and clears the binding
+diagnostics before the replacement member is attached, so no sampler built for
+one member's bones can outlive it. A clip synchronised for a member that has
+since been replaced is dropped rather than rebound to the new skeleton; the user
+selects a binding again.
+
+`Hide Animation` closes the section and restores the authored member.
+`Exit Animation` removes the clip and the pose but keeps the section open.
 
 ## Pose ownership
 
@@ -275,17 +360,37 @@ its authored state.
   binding.
 - Smooth interpolation is a caller policy, not a native statement.
 - Root motion is not separated from bone motion.
-- A drawable dictionary attached to the Animation Viewer is loaded for its
-  skeleton. Playback of animation inside drawable dictionaries is not wired.
+- Deformation is explicit-only. A primitive whose weight stream is rejected is
+  not deformed, and with no deformable primitive the geometry stays authored
+  while the skeleton still animates.
 
 ## Verification
 
 Automated checks and the manual script live beside this page:
 
-- `cargo test --workspace` covers the clock, the session, the picker and the
-  panel without a GPU, a window or a game install.
+- `cargo test --workspace` covers the clock, the session, the picker, the decode
+  queue, the display modes and the member ownership without a GPU, a window or a
+  game install.
 - The ignored tests in `apps/desktop/src/files/animation.rs` run the decoder, the
   session and the skinning path on real resources. They print the numbers this
   page quotes.
 - [manual-acceptance.md](manual-acceptance.md) lists the resources and the
   expected results for a hand check.
+
+### Verified reference records
+
+The three bindings of `pack:/walk_right_rf_90.clip` in
+`anim.rpf!159!100` were decoded and bound through the desktop session:
+
+| Binding | Record | Rate | Clip | Source | Samples | Interval | Slice | Tracks resolved |
+| ------- | ------ | ---- | ---- | ------ | ------- | -------- | ----- | --------------- |
+| 0 | `0xDFC80BC1` at `+0xA0C0` | 1.000000 | 1.833333 s | 4.700000 s | 142 | 0.033333 s | 86..=141 | 92 of 95 recognised, 65 bones |
+| 1 | `0x0D936757` at `+0xA130` | 1.018182 | 1.833333 s | 4.800000 s | 73 | 0.066667 s | 44..=72 | 6 of 6 |
+| 2 | `0x3848BCC5` at `+0xA1A0` | 1.036364 | 1.833333 s | 4.900000 s | 50 | 0.100000 s | 30..=49 | 38 of 38 |
+
+Two points are worth remembering. The rate is the binding's and the sampler
+applies it once, so all three bindings cover the same 1.833333 s of clip time
+over different source spans. And a key is not an identity: `0x0D936757` is a
+73-sample record at `+0xA130` here and a 522-sample record at `+0xA6F80` in
+`anim.rpf!159!140`, so a decoded source is always identified by its resource and
+record offset.
