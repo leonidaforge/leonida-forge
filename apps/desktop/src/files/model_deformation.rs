@@ -849,3 +849,242 @@ fn reports_deformation_measurements() {
 const SKINNED_VERTEX_BYTES: usize = 4 * 4 + 4 * 3 + 4 * 4 + 4 * 4 + 4 * 4;
 /// Size of one overlay vertex.
 const OVERLAY_VERTEX_BYTES: usize = 6 * 4;
+
+/// Actual native animation poses against the GPU skinning pipeline.
+///
+/// The manual-pose cases above prove the deformation path. This check proves
+/// the same path with poses the animation sampler produced: the native
+/// dictionary, one explicit binding, the model skeleton, clip-local times at
+/// the first, an interior and the final stored sample, and then the CPU
+/// reference against the probe and the skinned raster.
+#[test]
+#[ignore = "requires LF_TEST_ANIMATION, LF_TEST_MODEL and LF_TEST_EXECUTABLE"]
+fn an_animation_pose_matches_the_gpu_skin_pipeline() {
+    use lforge_animation::{AnimationSession, ClipSlice, SourceAnimation};
+
+    use crate::files::animation as animation_files;
+
+    let animation_path =
+        std::path::PathBuf::from(std::env::var("LF_TEST_ANIMATION").expect("LF_TEST_ANIMATION"));
+    let model_path =
+        std::path::PathBuf::from(std::env::var("LF_TEST_MODEL").expect("LF_TEST_MODEL"));
+    let executable = std::env::var("LF_TEST_EXECUTABLE").expect("LF_TEST_EXECUTABLE");
+    let access = Access::with(Arc::new(
+        crate::files::Executable::open(Path::new(&executable)).expect("executable"),
+    ));
+    let cancel = AtomicBool::new(false);
+    let out = std::env::var("LF_ANIMATION_GPU_OUT")
+        .ok()
+        .map(std::path::PathBuf::from);
+    if let Some(out) = &out {
+        std::fs::create_dir_all(out).expect("output directory");
+    }
+
+    let document =
+        animation_files::load_dictionary(&animation_path, &access, &cancel).expect("dictionary");
+    let clip = document
+        .dictionary
+        .clips
+        .iter()
+        .find(|clip| clip.name.as_deref() == Some("pack:/walk_right_rf_90.clip"))
+        .expect("the primary clip");
+    let loaded = crate::files::model::load_with_cancel(&model_path, &access, None, &cancel)
+        .expect("the reference model");
+    let scene = loaded.scene;
+    let skeleton = Arc::new(scene.skeleton.clone().expect("a skeleton"));
+    let policy = lforge_scene::DeformationPolicy::EXPLICIT;
+    let reference_pose = Pose::reference(&skeleton);
+    let reference_positions: Vec<glam::Vec3> = skeleton
+        .bones
+        .iter()
+        .map(|bone| bone.model_position)
+        .collect();
+
+    let mut renderer = Renderer::new().expect("a GPU adapter");
+    let info = renderer.adapter_info();
+    println!(
+        "  adapter: {} ({}, {:?})",
+        info.name, info.backend, info.device_type
+    );
+    // One upload for every binding and every sampled time: the geometry is
+    // immutable and only the joint matrices change.
+    let mut gpu = renderer.upload_scene(&scene).expect("upload");
+    let mut cpu_reference_uploads = 0usize;
+    let authored_bounds = scene.bounds.sanitized();
+    let authored_frame = render(
+        &mut renderer,
+        &gpu,
+        &{
+            let aspect = 900.0f32 / 700.0f32;
+            OrbitCamera::framing(authored_bounds, aspect)
+        },
+        Overlay::NONE,
+    );
+
+    let mut bindings_checked = 0usize;
+    for slot in 0..clip.bindings.len() {
+        let binding = clip.bindings[slot];
+        let Some(at) = binding.animation else {
+            continue;
+        };
+        let native = animation_files::decode_source(
+            &animation_path,
+            &access,
+            &cancel,
+            at,
+            binding.animation_key,
+        )
+        .expect("the bound source");
+        let source = Arc::new(SourceAnimation::from_native(&native).expect("a reusable source"));
+        let slice = ClipSlice::from_binding(&binding).expect("the binding's slice");
+        let session = AnimationSession::new(source, slice, skeleton.clone()).expect("a session");
+        let duration = session.duration();
+        let times = [0.0f32, duration * 0.5, duration];
+        let mut worst_position = 0.0f32;
+        let mut worst_normal = 0.0f32;
+        let mut worst_tangent = 0.0f32;
+        let mut compared = 0usize;
+        let mut moved_vertices = 0usize;
+        let mut raster_worst_pixels = 0usize;
+        let mut raster_worst_channel = 0u8;
+        let mut posed_pixels = 0usize;
+        for clip_time in times {
+            let sample = session.sample_at(clip_time).expect("a sampled pose");
+            let matrices = SkinningMatrices::build(&skeleton, &sample.pose).expect("matrices");
+            let posed_positions: Vec<glam::Vec3> = sample
+                .pose
+                .globals(&skeleton)
+                .expect("pose")
+                .into_iter()
+                .map(|bone| bone.model_position)
+                .collect();
+            let mut compared_here = 0usize;
+            for entry in &scene.influences {
+                if !policy.admits(&entry.influences) {
+                    continue;
+                }
+                let primitive = &scene.meshes[entry.mesh].primitives[entry.primitive];
+                let deformed = lforge_scene::deform_primitive_with(
+                    primitive,
+                    &entry.influences,
+                    &matrices,
+                    policy,
+                )
+                .expect("deformation");
+                for (index, vertex) in primitive.vertices.iter().enumerate() {
+                    if worst(vertex.position, deformed.positions[index]) > 1e-6 {
+                        moved_vertices += 1;
+                    }
+                }
+                let probes = probe_vertices(primitive, &entry.influences);
+                let samples = renderer
+                    .probe_skinning(matrices.matrices(), &probes)
+                    .expect("probe");
+                for (index, gpu_sample) in samples.iter().enumerate() {
+                    worst_position =
+                        worst_position.max(worst(gpu_sample.position, deformed.positions[index]));
+                    worst_normal =
+                        worst_normal.max(worst(gpu_sample.normal, deformed.normals[index]));
+                    if let Some(tangents) = &deformed.tangents {
+                        worst_tangent =
+                            worst_tangent.max(worst4(gpu_sample.tangent, tangents[index]));
+                    }
+                    compared_here += 1;
+                }
+            }
+            compared += compared_here;
+            renderer
+                .update_pose(&mut gpu, matrices.matrices(), &posed_positions)
+                .expect("pose upload");
+            let cpu_scene = cpu_reference_scene(&scene, &matrices, policy);
+            let cpu_gpu = renderer.upload_scene(&cpu_scene).expect("upload");
+            cpu_reference_uploads += 1;
+            let posed_bounds = scene
+                .posed_bounds_under(&sample.pose, policy)
+                .expect("posed bounds")
+                .map_or(authored_bounds, |bounds| bounds.sanitized());
+            let camera =
+                OrbitCamera::framing(authored_bounds.union(posed_bounds), 900.0f32 / 700.0f32);
+            let reference_frame = render(&mut renderer, &cpu_gpu, &camera, Overlay::NONE);
+            gpu.set_policy(policy);
+            gpu.set_pose_active(true);
+            let skinned_frame = render(&mut renderer, &gpu, &camera, Overlay::NONE);
+            let (differing, channel) = frame_delta(&reference_frame, &skinned_frame);
+            raster_worst_pixels = raster_worst_pixels.max(differing);
+            raster_worst_channel = raster_worst_channel.max(channel);
+            let (moved, _) = frame_delta(&authored_frame, &skinned_frame);
+            posed_pixels = posed_pixels.max(moved);
+            println!(
+                "  binding {slot} clip {clip_time:.6} s -> source {:.6} s sample {}: {compared_here} vertex(es), position {worst_position:.3e} m, normal {worst_normal:.3e}, tangent {worst_tangent:.3e}, raster {differing} of {} pixel(s) differ, channel {channel}",
+                sample.source_time,
+                sample.source_sample,
+                skinned_frame.width * skinned_frame.height
+            );
+            assert!(
+                worst_position < 1e-4 && worst_normal < 1e-4 && worst_tangent < 1e-3,
+                "binding {slot} at {clip_time}: probe {worst_position}, normal {worst_normal}, tangent {worst_tangent}"
+            );
+        }
+        // Reference restoration: reference matrices through the same pipeline
+        // must reproduce the authored frame exactly.
+        let reference_matrices =
+            SkinningMatrices::build(&skeleton, &reference_pose).expect("reference matrices");
+        renderer
+            .update_pose(
+                &mut gpu,
+                reference_matrices.matrices(),
+                &reference_positions,
+            )
+            .expect("reference upload");
+        gpu.set_pose_active(false);
+        let reset_frame = render(
+            &mut renderer,
+            &gpu,
+            &OrbitCamera::framing(authored_bounds, 900.0f32 / 700.0f32),
+            Overlay::NONE,
+        );
+        let (reset_delta, reset_channel) = frame_delta(&authored_frame, &reset_frame);
+        println!(
+            "  binding {slot}: {} vertex comparison(s), {moved_vertices} moved, worst raster {raster_worst_pixels} pixel(s) channel {raster_worst_channel}, {posed_pixels} pixel(s) moved from authored, reset {reset_delta} pixel(s) channel {reset_channel}",
+            compared
+        );
+        assert_eq!(
+            reset_delta, 0,
+            "binding {slot}: the reference frame differs from the authored frame"
+        );
+        if moved_vertices > 0 {
+            assert!(
+                posed_pixels > 0,
+                "binding {slot}: a moved vertex changed no pixel"
+            );
+        } else {
+            // The binding resolves tracks on bones this primitive does not
+            // weight, so the proxy stays where it is. A frame that differs from
+            // the authored one would mean an unrelated bone deformed it.
+            assert_eq!(
+                posed_pixels, 0,
+                "binding {slot}: an unmoved primitive changed the frame"
+            );
+        }
+        assert!(
+            raster_worst_pixels * 1000 <= (authored_frame.width * authored_frame.height) as usize
+                && raster_worst_channel <= 8,
+            "binding {slot}: the skinned raster differs from the CPU reference"
+        );
+        if let Some(out) = &out {
+            save(
+                &out.join(format!("binding{slot}-cpu-reference.png")),
+                &authored_frame,
+            )
+            .expect("write preview");
+        }
+        bindings_checked += 1;
+    }
+    println!(
+        "  uploads: 1 authored scene for the skinned pipeline, {cpu_reference_uploads} cpu-reference scene(s) for {bindings_checked} binding(s)"
+    );
+    assert_eq!(
+        bindings_checked, 3,
+        "the clip no longer binds three sources"
+    );
+}
