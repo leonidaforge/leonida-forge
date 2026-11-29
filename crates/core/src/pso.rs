@@ -1430,7 +1430,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
                         attribute(out, "block", link.target.block);
                         attribute(out, "offset", link.target.offset);
                         attribute(out, "record", link.target.record);
-                        close(out, "entry", depth + 1);
+                        out.push_str("/>\n");
                     }
                     close(out, "value", depth);
                 }

@@ -574,3 +574,60 @@ fn a_pool_block_keeps_its_own_type_apart_from_its_element_type() {
         .expect("the header element");
     assert_eq!(header.attribute("count"), Some("3"));
 }
+
+#[test]
+fn a_map_with_entries_renders_well_formed_xml() {
+    // The entries are links, and an element that carries attributes and no
+    // children has to close itself: a `</entry>` after bare attributes is not
+    // XML.
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a records block");
+    };
+    let link = |index: u32| lforge_rage9::psin::pso::RecordLink {
+        index,
+        target: lforge_rage9::psin::pso::Target {
+            block: 2,
+            record: index,
+            offset: index * 8,
+            structure: 0x2222_2222,
+        },
+    };
+    records[0].fields[0].value = Value::Map(Box::new(lforge_rage9::psin::pso::MapValue {
+        span: lforge_rage9::psin::pso::Span {
+            word: 6,
+            resolution: lforge_rage9::psin::pso::Resolution::Located(
+                lforge_rage9::psin::pso::Location {
+                    block: 2,
+                    offset: 0,
+                    len: 16,
+                },
+            ),
+            count: 2,
+            capacity: 2,
+            tail: 0,
+            leading: None,
+        },
+        key_descriptor: 0,
+        value_descriptor: 1,
+        entries: Ok(lforge_rage9::psin::pso::MapEntries {
+            structure: 0x2222_2222,
+            stride: 8,
+            links: vec![link(0), link(1)],
+        }),
+    }));
+    let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
+    let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
+    let entries: Vec<_> = parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("entry") && node.attribute("record").is_some())
+        .collect();
+    assert_eq!(entries.len(), 2, "{xml}");
+    assert_eq!(entries[0].attribute("record"), Some("0"));
+    assert_eq!(entries[1].attribute("offset"), Some("8"));
+    let value = parsed
+        .descendants()
+        .find(|node| node.attribute("kind") == Some("map"))
+        .expect("the map value");
+    assert_eq!(value.attribute("stride"), Some("8"));
+}
