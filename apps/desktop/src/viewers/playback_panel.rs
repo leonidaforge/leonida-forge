@@ -1,14 +1,20 @@
 //! Playback controls, timeline and sampling diagnostics for one window.
 //!
 //! One panel belongs to one window. It owns the [`AnimationSession`] and drives
-//! it from a monotonic [`Instant`], so the Animation Viewer and the Model
-//! Viewer's animation workflow share this control surface rather than each
-//! implementing a clock, a timeline and a binding selector.
+//! it from a monotonic [`Instant`], so the Animation Viewer, the Model Viewer
+//! and the Drawable Dictionary Viewer share this control surface rather than
+//! each implementing a clock, a timeline and a binding selector.
+//!
+//! The state a lifecycle test needs to observe lives in [`PlaybackCore`]: the
+//! clip, the session built against one skeleton, the last sample and the work
+//! counters. The panel adds the viewport, the pointer handling and the render
+//! calls around it. A test drives the core with an explicit clock instead of
+//! sleeping, so no assertion here waits on real time.
 //!
 //! The panel requests animation frames only while the session is playing. A
-//! paused, stopped or unloaded panel renders when something else changes the
-//! window and does nothing in between: no sampling, no pose upload and no frame
-//! requests.
+//! paused, stopped, ended or unloaded panel renders when something else changes
+//! the window and does nothing in between: no sampling, no pose upload and no
+//! frame requests.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +25,7 @@ use gpui::{
     rgb, size,
 };
 use lforge_animation::{AnimationSession, ClipSlice, SampleRule, SourceAnimation};
-use lforge_scene::Skeleton;
+use lforge_scene::{PoseDelta, Skeleton};
 
 use super::PoseFrame;
 use super::viewport::Viewport;
@@ -46,6 +52,14 @@ pub struct SampleInfo {
     pub unresolved_targets: usize,
     pub unsupported_channels: usize,
     pub interpolated: bool,
+    /// The rule the sample was taken under.
+    pub rule: SampleRule,
+    /// The local delta the pose applied, indexed like the source tracks.
+    ///
+    /// `None` for a track the binding did not resolve. The value is the one the
+    /// applied pose holds, so a track inspector can print what the pose used
+    /// without evaluating a second, independent interpolation.
+    pub applied: Vec<Option<PoseDelta>>,
 }
 
 /// The clip the owning view selected, kept until it is replaced.
@@ -55,39 +69,322 @@ pub struct PendingClip {
     pub label: String,
 }
 
-pub struct PlaybackPanel {
-    viewport: Option<Entity<Viewport>>,
+/// Work one panel did, so a lifecycle test can assert that an idle panel does
+/// none. Counters are monotonic and never reset while the panel lives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PanelCounters {    /// Sessions built for an attached target and a selected clip.
+    pub session_builds: u64,
+    /// Times a pose was sampled from the session.
+    pub sample_requests: u64,
+    /// Poses handed to a viewport.
+    pub uploads: u64,
+    /// Animation frames requested by the panel's own playback tick.
+    pub frame_requests: u64,
+}
+
+/// The sentence one host shows for a session's binding diagnostics.
+///
+/// The Animation Viewer, the Model Viewer's animation section and the Drawable
+/// Dictionary Viewer print the same words for the same numbers.
+pub fn binding_sentence(summary: &lforge_animation::SessionSummary) -> String {
+    if !summary.supported() {
+        return "no supported skeletal track resolves on this target".to_string();
+    }
+    if summary.partial() {
+        return format!(
+            "partial binding \u{00B7} {} of {} recognised skeletal track(s) resolved \u{00B7} {} unresolved \u{00B7} {} distinct unresolved target(s) \u{00B7} {} ambiguous",
+            summary.resolved_skeletal_tracks,
+            summary.recognised_skeletal_tracks,
+            summary.unresolved_skeletal_tracks,
+            summary.distinct_unresolved_targets,
+            summary.ambiguous_targets
+        );
+    }
+    format!(
+        "complete binding \u{00B7} {} of {} recognised skeletal track(s) resolved",
+        summary.resolved_skeletal_tracks, summary.recognised_skeletal_tracks
+    )
+}
+
+/// Everything a playback session owns that does not need a window.
+pub struct PlaybackCore {
     skeleton: Option<Arc<Skeleton>>,
     target_name: String,
     clip: Option<PendingClip>,
     session: Option<AnimationSession>,
     sample: Option<SampleInfo>,
     error: Option<String>,
-    /// Where the timeline bar was painted, in window coordinates.
-    timeline_bounds: Option<Bounds<Pixels>>,
-    scrubbing: bool,
-    resume_after_scrub: bool,
-    started: Instant,
-    last_sample_at: Option<Instant>,
-    revision: u64,
+    counters: PanelCounters,
 }
 
-impl PlaybackPanel {
+impl PlaybackCore {
     pub fn new() -> Self {
         Self {
-            viewport: None,
             skeleton: None,
             target_name: String::new(),
             clip: None,
             session: None,
             sample: None,
             error: None,
+            counters: PanelCounters::default(),
+        }
+    }
+
+    /// Attaches one skeleton and rebuilds the session against it.
+    ///
+    /// The skeleton is the identity of the binding: a session built for one
+    /// skeleton is never reused for another, because the bone indices a track
+    /// resolved to belong to that skeleton.
+    pub fn attach(&mut self, skeleton: Arc<Skeleton>, name: String) {
+        self.skeleton = Some(skeleton);
+        self.target_name = name;
+        self.rebuild();
+    }
+
+    /// Detaches the target. The clip stays selected, so reattaching a target
+    /// rebuilds the same clip against the new skeleton.
+    pub fn detach(&mut self) {
+        self.skeleton = None;
+        self.target_name.clear();
+        self.session = None;
+        self.sample = None;
+        self.error = None;
+    }
+
+    #[cfg(test)]
+    pub fn skeleton(&self) -> Option<&Arc<Skeleton>> {
+        self.skeleton.as_ref()
+    }
+
+    pub fn clip(&self) -> Option<&PendingClip> {
+        self.clip.as_ref()
+    }
+
+    #[cfg(test)]
+    pub fn source(&self) -> Option<&Arc<SourceAnimation>> {
+        self.clip.as_ref().map(|clip| &clip.source)
+    }
+
+    pub fn session(&self) -> Option<&AnimationSession> {
+        self.session.as_ref()
+    }
+
+    pub fn sample(&self) -> Option<&SampleInfo> {
+        self.sample.as_ref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn counters(&self) -> PanelCounters {
+        self.counters
+    }
+
+    pub fn has_clip(&self) -> bool {
+        self.clip.is_some()
+    }
+
+    /// Selects a clip slice. The playhead resets to the clip start.
+    pub fn set_clip(
+        &mut self,
+        source: Arc<SourceAnimation>,
+        slice: ClipSlice,
+        label: String,
+    ) -> Result<(), String> {
+        self.clip = Some(PendingClip {
+            source,
+            slice,
+            label,
+        });
+        self.rebuild();
+        match &self.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Removes the animation and its session.
+    pub fn clear_clip(&mut self) {
+        self.clip = None;
+        self.session = None;
+        self.sample = None;
+        self.error = None;
+    }
+
+    /// Builds the session for the selected clip and the attached skeleton.
+    fn rebuild(&mut self) {
+        self.session = None;
+        self.sample = None;
+        self.error = None;
+        let (Some(clip), Some(skeleton)) = (&self.clip, &self.skeleton) else {
+            return;
+        };
+        match AnimationSession::new(clip.source.clone(), clip.slice, skeleton.clone()) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.counters.session_builds = self.counters.session_builds.saturating_add(1);
+            }
+            Err(err) => self.error = Some(format!("this binding cannot be sampled: {err}")),
+        }
+    }
+
+    /// Samples the current playhead and builds the frame the pose produces.
+    ///
+    /// A failure leaves a reason in [`Self::error`] and stops the clock, so a
+    /// broken session cannot keep asking for frames.
+    pub fn resample(&mut self) -> Result<Arc<PoseFrame>, String> {
+        let (Some(session), Some(skeleton)) = (&self.session, &self.skeleton) else {
+            return Err("no session".to_string());
+        };
+        self.counters.sample_requests = self.counters.sample_requests.saturating_add(1);
+        let sample = match session.sample() {
+            Ok(sample) => sample,
+            Err(err) => return Err(self.fail(format!("sampling failed: {err}"))),
+        };
+        let frame = match PoseFrame::from_pose(skeleton, &sample.pose, self.counters.sample_requests)
+        {
+            Ok(frame) => frame,
+            Err(err) => {
+                return Err(self.fail(format!("the sampled pose cannot be built: {err}")));
+            }
+        };
+        let binding = session.binding();
+        let applied = (0..session.source().tracks.len())
+            .map(|index| {
+                binding
+                    .bones
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .and_then(|bone| sample.pose.delta(bone))
+            })
+            .collect();
+        self.sample = Some(SampleInfo {
+            clip_time: sample.clip_time,
+            source_time: sample.source_time,
+            source_sample: sample.source_sample,
+            driven_bones: sample.affected_bones.len(),
+            unresolved_targets: sample.unresolved_targets.len(),
+            unsupported_channels: sample.unsupported_channels.len(),
+            interpolated: session.rule() == SampleRule::Smooth,
+            rule: session.rule(),
+            applied,
+        });
+        self.error = None;
+        Ok(Arc::new(frame))
+    }
+
+    /// Records a fatal sampling error and stops the clock.
+    fn fail(&mut self, message: String) -> String {
+        if let Some(session) = &mut self.session {
+            session.stop();
+        }
+        self.error = Some(message.clone());
+        message
+    }
+
+    /// Moves the playhead to `clip_time`.
+    pub fn seek(&mut self, now: f64, clip_time: f32) {
+        if let Some(session) = &mut self.session {
+            session.seek(now, clip_time);
+        }
+    }
+
+    /// Advances the clock. Returns whether the position moved.
+    pub fn advance(&mut self, now: f64) -> bool {
+        self.session
+            .as_mut()
+            .is_some_and(|session| session.advance(now))
+    }
+
+    pub fn play(&mut self, now: f64) {
+        if let Some(session) = &mut self.session {
+            session.play(now);
+        }
+    }
+
+    pub fn pause(&mut self, now: f64) {
+        if let Some(session) = &mut self.session {
+            session.pause(now);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.stop();
+        }
+    }
+
+    pub fn set_speed(&mut self, now: f64, speed: f32) {
+        if let Some(session) = &mut self.session {
+            session.set_speed(now, speed);
+        }
+    }
+
+    pub fn set_looping(&mut self, looping: bool) {
+        if let Some(session) = &mut self.session {
+            session.set_looping(looping);
+        }
+    }
+
+    pub fn set_rule(&mut self, rule: SampleRule) {
+        if let Some(session) = &mut self.session {
+            session.set_rule(rule);
+        }
+    }
+
+    /// Steps one stored sample. Returns whether the step produced a sample.
+    pub fn step(&mut self, now: f64, direction: i32) -> bool {
+        let Some(session) = &mut self.session else {
+            return false;
+        };
+        match session.step_sample(now, direction) {
+            Ok(_) => true,
+            Err(err) => {
+                self.error = Some(format!("sampling failed: {err}"));
+                false
+            }
+        }
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|session| session.state().is_playing())
+    }
+}
+
+impl Default for PlaybackCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct PlaybackPanel {
+    core: PlaybackCore,
+    viewport: Option<Entity<Viewport>>,
+    /// Where the timeline bar was painted, in window coordinates.
+    timeline_bounds: Option<Bounds<Pixels>>,
+    scrubbing: bool,
+    resume_after_scrub: bool,
+    started: Instant,
+    /// A clock a test sets explicitly, so no assertion waits on real time.
+    manual_now: Option<f64>,
+    last_sample_at: Option<Instant>,
+}
+
+impl PlaybackPanel {
+    pub fn new() -> Self {
+        Self {
+            core: PlaybackCore::new(),
+            viewport: None,
             timeline_bounds: None,
             scrubbing: false,
             resume_after_scrub: false,
             started: Instant::now(),
+            manual_now: None,
             last_sample_at: None,
-            revision: 0,
         }
     }
 
@@ -103,9 +400,8 @@ impl PlaybackPanel {
         cx: &mut Context<Self>,
     ) {
         self.viewport = Some(viewport);
-        self.skeleton = Some(skeleton);
-        self.target_name = name;
-        self.rebuild(cx);
+        self.core.attach(skeleton, name);
+        self.apply_sample(cx);
         cx.notify();
     }
 
@@ -114,10 +410,7 @@ impl PlaybackPanel {
         if let Some(viewport) = self.viewport.take() {
             viewport.update(cx, |viewport, cx| viewport.set_animation_frame(None, cx));
         }
-        self.skeleton = None;
-        self.target_name.clear();
-        self.session = None;
-        self.sample = None;
+        self.core.detach();
         cx.notify();
     }
 
@@ -130,24 +423,14 @@ impl PlaybackPanel {
         label: String,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.clip = Some(PendingClip {
-            source,
-            slice,
-            label,
-        });
-        self.rebuild(cx);
-        match &self.error {
-            Some(error) => Err(error.clone()),
-            None => Ok(()),
-        }
+        let outcome = self.core.set_clip(source, slice, label);
+        self.apply_sample(cx);
+        outcome
     }
 
     /// Removes the animation and restores authored rendering.
     pub fn clear_clip(&mut self, cx: &mut Context<Self>) {
-        self.clip = None;
-        self.session = None;
-        self.sample = None;
-        self.error = None;
+        self.core.clear_clip();
         if let Some(viewport) = &self.viewport {
             viewport.update(cx, |viewport, cx| viewport.set_animation_frame(None, cx));
         }
@@ -155,114 +438,66 @@ impl PlaybackPanel {
     }
 
     pub fn has_clip(&self) -> bool {
-        self.clip.is_some()
+        self.core.has_clip()
     }
 
     pub fn session(&self) -> Option<&AnimationSession> {
-        self.session.as_ref()
+        self.core.session()
     }
 
     pub fn sample(&self) -> Option<&SampleInfo> {
-        self.sample.as_ref()
+        self.core.sample()
     }
 
     pub fn source(&self) -> Option<&Arc<SourceAnimation>> {
-        self.clip.as_ref().map(|clip| &clip.source)
+        self.core.clip().map(|clip| &clip.source)
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.core.error()
+    }
+
+    #[cfg(test)]
+    pub fn counters(&self) -> PanelCounters {
+        self.core.counters()
     }
 
     pub fn is_playing(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_some_and(|session| session.state().is_playing())
+        self.core.is_playing()
     }
 
     fn now(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
-    }
-
-    /// Builds the session for the selected clip and the attached skeleton.
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
-        self.sample = None;
-        self.error = None;
-        let (Some(clip), Some(skeleton)) = (&self.clip, &self.skeleton) else {
-            cx.notify();
-            return;
-        };
-        match AnimationSession::new(clip.source.clone(), clip.slice, skeleton.clone()) {
-            Ok(session) => {
-                self.session = Some(session);
-                self.push_sample(cx);
-            }
-            Err(err) => self.error = Some(format!("this binding cannot be sampled: {err}")),
-        }
-        cx.notify();
+        self.manual_now
+            .unwrap_or_else(|| self.started.elapsed().as_secs_f64())
     }
 
     /// Samples the current playhead and sends the pose to the viewport.
-    fn push_sample(&mut self, cx: &mut Context<Self>) {
-        let (Some(session), Some(viewport), Some(skeleton)) =
-            (&self.session, &self.viewport, &self.skeleton)
-        else {
+    fn apply_sample(&mut self, cx: &mut Context<Self>) {
+        let Ok(frame) = self.core.resample() else {
+            self.scrubbing = false;
+            self.resume_after_scrub = false;
+            cx.notify();
+            return;
+        };
+        let Some(viewport) = &self.viewport else {
             return;
         };
         let viewport = viewport.clone();
-        let skeleton = skeleton.clone();
-        match session.sample() {
-            Ok(sample) => {
-                self.revision = self.revision.wrapping_add(1);
-                match PoseFrame::from_pose(&skeleton, &sample.pose, self.revision) {
-                    Ok(frame) => {
-                        let frame = Arc::new(frame);
-                        viewport.update(cx, |viewport, cx| {
-                            viewport.set_animation_frame(Some(frame), cx)
-                        });
-                        self.sample = Some(SampleInfo {
-                            clip_time: sample.clip_time,
-                            source_time: sample.source_time,
-                            source_sample: sample.source_sample,
-                            driven_bones: sample.affected_bones.len(),
-                            unresolved_targets: sample.unresolved_targets.len(),
-                            unsupported_channels: sample.unsupported_channels.len(),
-                            interpolated: session.rule() == SampleRule::Smooth,
-                        });
-                        self.error = None;
-                    }
-                    Err(err) => {
-                        self.error = Some(format!("the sampled pose cannot be built: {err}"));
-                        self.fail(cx);
-                    }
-                }
-            }
-            Err(err) => {
-                self.error = Some(format!("sampling failed: {err}"));
-                self.fail(cx);
-            }
-        }
-    }
-
-    /// A fatal sampling error stops the clock and leaves the reason on screen.
-    fn fail(&mut self, cx: &mut Context<Self>) {
-        let now = self.now();
-        if let Some(session) = &mut self.session {
-            session.pause(now);
-        }
-        self.scrubbing = false;
-        self.resume_after_scrub = false;
-        cx.notify();
+        viewport.update(cx, |viewport, cx| {
+            viewport.set_animation_frame(Some(frame), cx)
+        });
+        self.core.counters.uploads = self.core.counters.uploads.saturating_add(1);
     }
 
     fn seek(&mut self, clip_time: f32, cx: &mut Context<Self>) {
         let now = self.now();
-        if let Some(session) = &mut self.session {
-            session.seek(now, clip_time);
-        }
-        self.push_sample(cx);
+        self.core.seek(now, clip_time);
+        self.apply_sample(cx);
         cx.notify();
     }
 
     fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        let Some(session) = &self.session else {
+        let Some(session) = self.core.session() else {
             return;
         };
         let duration = session.duration();
@@ -290,9 +525,7 @@ impl PlaybackPanel {
         if self.resume_after_scrub {
             self.resume_after_scrub = false;
             let now = self.now();
-            if let Some(session) = &mut self.session {
-                session.play(now);
-            }
+            self.core.play(now);
             cx.notify();
         }
     }
@@ -300,22 +533,20 @@ impl PlaybackPanel {
     /// Advances the clock and samples at most once per render.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.now();
-        let Some(session) = &mut self.session else {
-            return;
-        };
-        if !session.state().is_playing() {
+        if !self.core.is_playing() {
             return;
         }
-        session.advance(now);
+        self.core.advance(now);
         let due = self
             .last_sample_at
             .is_none_or(|last| last.elapsed() >= MIN_SAMPLE_INTERVAL);
         if due {
             self.last_sample_at = Some(Instant::now());
-            self.push_sample(cx);
+            self.apply_sample(cx);
         }
         // The next visual frame comes from the window's animation frame, which
         // the platform paces. Sampling and uploading are throttled above.
+        self.core.counters.frame_requests = self.core.counters.frame_requests.saturating_add(1);
         window.request_animation_frame();
     }
 }
@@ -331,7 +562,7 @@ impl Render for PlaybackPanel {
         self.tick(window, cx);
         let panel = cx.entity();
         let (state, position, duration, speed, looping, rule, has_session) =
-            match (&self.session, &self.clip) {
+            match (&self.core.session, &self.core.clip) {
                 (Some(session), _) => (
                     session.state().name(),
                     session.position(),
@@ -351,13 +582,13 @@ impl Render for PlaybackPanel {
                     false,
                 ),
             };
-        let playing = matches!(&self.session, Some(session) if session.state().is_playing());
+        let playing = matches!(&self.core.session, Some(session) if session.state().is_playing());
         let scrub_fraction = if duration > 0.0 {
             (position / duration).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let sample_ticks: Vec<f32> = match &self.session {
+        let sample_ticks: Vec<f32> = match &self.core.session {
             Some(session) if duration > 0.0 => {
                 let range = session.sample_range();
                 let count = *range.end() - *range.start() + 1;
@@ -382,13 +613,10 @@ impl Render for PlaybackPanel {
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             let now = this.now();
-                            let Some(session) = &mut this.session else {
-                                return;
-                            };
-                            if session.state().is_playing() {
-                                session.pause(now);
+                            if this.core.is_playing() {
+                                this.core.pause(now);
                             } else {
-                                session.play(now);
+                                this.core.play(now);
                             }
                             cx.notify();
                         }))
@@ -399,10 +627,8 @@ impl Render for PlaybackPanel {
                     .when(!has_session, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(session) = &mut this.session {
-                                session.stop();
-                            }
-                            this.push_sample(cx);
+                            this.core.stop();
+                            this.apply_sample(cx);
                             cx.notify();
                         }))
                     }),
@@ -413,8 +639,8 @@ impl Render for PlaybackPanel {
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             let start = this
-                                .session
-                                .as_ref()
+                                .core
+                                .session()
                                 .map(|session| session.sample_endpoints().0)
                                 .unwrap_or(0.0);
                             this.seek(start, cx);
@@ -427,16 +653,8 @@ impl Render for PlaybackPanel {
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             let now = this.now();
-                            let mut failed = None;
-                            if let Some(session) = &mut this.session
-                                && let Err(err) = session.step_sample(now, -1)
-                            {
-                                failed = Some(err);
-                            }
-                            if let Some(err) = failed {
-                                this.error = Some(format!("sampling failed: {err}"));
-                            }
-                            this.push_sample(cx);
+                            this.core.step(now, -1);
+                            this.apply_sample(cx);
                             cx.notify();
                         }))
                     }),
@@ -447,16 +665,8 @@ impl Render for PlaybackPanel {
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             let now = this.now();
-                            let mut failed = None;
-                            if let Some(session) = &mut this.session
-                                && let Err(err) = session.step_sample(now, 1)
-                            {
-                                failed = Some(err);
-                            }
-                            if let Some(err) = failed {
-                                this.error = Some(format!("sampling failed: {err}"));
-                            }
-                            this.push_sample(cx);
+                            this.core.step(now, 1);
+                            this.apply_sample(cx);
                             cx.notify();
                         }))
                     }),
@@ -467,8 +677,8 @@ impl Render for PlaybackPanel {
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
                             let end = this
-                                .session
-                                .as_ref()
+                                .core
+                                .session()
                                 .map(|session| session.sample_endpoints().1)
                                 .unwrap_or(0.0);
                             this.seek(end, cx);
@@ -484,10 +694,8 @@ impl Render for PlaybackPanel {
                     .when(!has_session, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(session) = &mut this.session {
-                                let looping = !session.looping();
-                                session.set_looping(looping);
-                            }
+                            let looping = !this.core.session().is_some_and(|session| session.looping());
+                            this.core.set_looping(looping);
                             cx.notify();
                         }))
                     }),
@@ -515,9 +723,7 @@ impl Render for PlaybackPanel {
                 .when(has_session, |el| {
                     el.on_click(cx.listener(move |this, _, _, cx| {
                         let now = this.now();
-                        if let Some(session) = &mut this.session {
-                            session.set_speed(now, value);
-                        }
+                        this.core.set_speed(now, value);
                         cx.notify();
                     }))
                 }),
@@ -545,17 +751,15 @@ impl Render for PlaybackPanel {
                     .when(!has_session, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                     .when(has_session, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(session) = &mut this.session {
-                                session.set_rule(value);
-                            }
-                            this.push_sample(cx);
+                            this.core.set_rule(value);
+                            this.apply_sample(cx);
                             cx.notify();
                         }))
                     }),
             );
         }
 
-        let status = match (&self.sample, &self.session) {
+        let status = match (&self.core.sample, &self.core.session) {
             (Some(sample), Some(session)) => format!(
                 "{:.3} / {:.3} s  \u{00B7}  source {:.3} s  \u{00B7}  sample {}  \u{00B7}  {}  \u{00B7}  {}  \u{00B7}  {:.2}x",
                 sample.clip_time,
@@ -570,7 +774,7 @@ impl Render for PlaybackPanel {
                 },
                 session.speed(),
             ),
-            _ => match &self.clip {
+            _ => match &self.core.clip {
                 Some(clip) => format!(
                     "{:.3} s of clip time  \u{00B7}  {}  \u{00B7}  attach a target to sample",
                     clip.slice.duration(),
@@ -598,10 +802,10 @@ impl Render for PlaybackPanel {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme::TEXT_MUTED))
-                    .child(if self.target_name.is_empty() {
+                    .child(if self.core.target_name.is_empty() {
                         "PLAYBACK".to_string()
                     } else {
-                        format!("PLAYBACK \u{00B7} {}", self.target_name)
+                        format!("PLAYBACK \u{00B7} {}", self.core.target_name)
                     }),
             )
             .child(transport)
@@ -631,11 +835,8 @@ impl Render for PlaybackPanel {
                             this.resume_after_scrub = this.is_playing();
                             if this.resume_after_scrub {
                                 let now = this.now();
-                                if let Some(session) = &mut this.session {
-                                    session.pause(now);
-                                }
-                            }
-                            this.scrubbing = true;
+                                this.core.pause(now);
+                            }                            this.scrubbing = true;
                             this.seek_fraction(fraction, cx);
                             cx.stop_propagation();
                         }),
@@ -722,13 +923,28 @@ impl Render for PlaybackPanel {
                     .text_xs()
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(status),
-            );
-        if let Some(error) = &self.error {
+            )
+            .child({
+                // The work this panel did. A paused panel leaves these numbers
+                // where they are, which is the idle claim in one line.
+                let counters = self.core.counters();
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_DISABLED))
+                    .child(format!(
+                        "work: {} session build(s) \u{00B7} {} sample(s) \u{00B7} {} upload(s) \u{00B7} {} frame request(s)",
+                        counters.session_builds,
+                        counters.sample_requests,
+                        counters.uploads,
+                        counters.frame_requests
+                    ))
+            });
+        if let Some(error) = self.error() {
             section = section.child(
                 div()
                     .text_xs()
                     .text_color(rgb(theme::ERROR))
-                    .child(error.clone()),
+                    .child(error.to_string()),
             );
         }
         section

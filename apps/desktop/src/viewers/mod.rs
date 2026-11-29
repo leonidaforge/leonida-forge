@@ -5,6 +5,8 @@ mod animation_picker;
 pub mod binary;
 mod bones;
 mod dictionary;
+#[cfg(test)]
+pub(crate) mod fixtures;
 mod image;
 pub mod metadata;
 mod model;
@@ -17,11 +19,15 @@ pub mod texture;
 mod viewport;
 
 pub use animation_picker::AnimationPicker;
+#[cfg(test)]
+pub use animation_picker::solo_binding;
 pub use binary::BinaryInspector;
 pub use bones::{BonePanel, BoneRow};
 pub use dictionary::DictionaryViewer;
 pub use image::ImageViewer;
 pub use model::ModelViewer;
-pub use playback_panel::PlaybackPanel;
+pub use playback_panel::{PlaybackPanel, binding_sentence};
+#[cfg(test)]
+pub use playback_panel::PlaybackCore;
 pub use pose::{PoseDisplay, PoseFrame};
 pub use renderer_demo::RendererDemo;
