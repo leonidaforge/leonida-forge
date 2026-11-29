@@ -28,6 +28,87 @@ use crate::ui::theme;
 const ROW_HEIGHT: f32 = 34.;
 const CLIP_LIST_HEIGHT: f32 = 200.;
 
+/// What a decode request does to a busy queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// Nothing is running, so the request starts at once.
+    Start,
+    /// A decode is running; this request replaces the waiting slot.
+    Wait,
+}
+
+/// What a finished decode may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishOutcome {
+    /// The result is the newest request and nothing waits behind it.
+    Apply,
+    /// A newer request waits: the result is dropped and `usize` starts.
+    Superseded(usize),
+    /// The result belongs to a request that was replaced or cleared.
+    Stale,
+}
+
+/// One running source decode and one waiting request.
+///
+/// This is the whole bound on background decoding: a click burst can run one
+/// decoder and queue one replacement, so the number of active decoders cannot
+/// grow with the click rate. The struct holds no GPUI state, so the bound is
+/// asserted directly in a test.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecodeQueue {
+    running: Option<u64>,
+    pending: Option<usize>,
+}
+
+impl DecodeQueue {
+    /// Records a new request for `slot`.
+    pub fn request(&mut self, slot: usize) -> RequestOutcome {
+        if self.running.is_some() {
+            self.pending = Some(slot);
+            RequestOutcome::Wait
+        } else {
+            RequestOutcome::Start
+        }
+    }
+
+    /// Records that the decode for `generation` started.
+    pub fn start(&mut self, generation: u64) {
+        self.running = Some(generation);
+    }
+
+    /// Records that the decode for `generation` finished.
+    pub fn finish(&mut self, generation: u64) -> FinishOutcome {
+        if self.running != Some(generation) {
+            return FinishOutcome::Stale;
+        }
+        self.running = None;
+        match self.pending.take() {
+            Some(next) => FinishOutcome::Superseded(next),
+            None => FinishOutcome::Apply,
+        }
+    }
+
+    /// Drops the running and the waiting request.
+    pub fn clear(&mut self) {
+        self.running = None;
+        self.pending = None;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running.is_some() || self.pending.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn running(&self) -> Option<u64> {
+        self.running
+    }
+
+    #[cfg(test)]
+    pub fn pending(&self) -> Option<usize> {
+        self.pending
+    }
+}
+
 /// One decoded slice, ready for a playback session.
 pub struct Selection {
     pub source: Arc<SourceAnimation>,
@@ -65,6 +146,12 @@ pub struct AnimationPicker {
     decoding: bool,
     decode_error: Option<String>,
     generation: u64,
+    /// One running decode and one waiting request.
+    queue: DecodeQueue,
+    /// Cancels the running decode when a newer selection arrives.
+    decode_cancel: Arc<AtomicBool>,
+    /// Sources this picker asked the decoder for.
+    decode_requests: u64,
     /// The compact layout hides the resource path row, for a host that already
     /// shows its own.
     compact: bool,
@@ -97,6 +184,9 @@ impl AnimationPicker {
             decoding: false,
             decode_error: None,
             generation: 0,
+            queue: DecodeQueue::default(),
+            decode_cancel: Arc::new(AtomicBool::new(false)),
+            decode_requests: 0,
             compact,
             cancel: Arc::new(AtomicBool::new(false)),
             _task: None,
@@ -140,6 +230,9 @@ impl AnimationPicker {
     /// segments.
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.decode_cancel.store(true, Ordering::Relaxed);
+        self.queue.clear();
+        self.decoding = false;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = cancel.clone();
         self.opened = Some(path.clone());
@@ -222,10 +315,10 @@ impl AnimationPicker {
         self.auto_selected = false;
         self.generation = self.generation.wrapping_add(1);
         let sampleable = self.sampleable_bindings(index);
-        if sampleable.len() == 1 {
+        if let Some(slot) = solo_binding(&sampleable) {
             // One sampleable binding needs no choice, but the selection is shown.
             self.auto_selected = true;
-            self.select_binding(sampleable[0], cx);
+            self.select_binding(slot, cx);
         } else {
             cx.notify();
         }
@@ -244,86 +337,158 @@ impl AnimationPicker {
         let Some(binding) = clip.bindings.get(slot).copied() else {
             return;
         };
-        let Some(at) = binding.animation else {
+        if binding.animation.is_none() {
             self.decode_error = Some("this binding names no animation".to_string());
             cx.notify();
             return;
-        };
-        let slice = match ClipSlice::from_binding(&binding) {
-            Ok(slice) => slice,
-            Err(err) => {
-                self.decode_error = Some(format!("this binding's interval is unusable: {err}"));
-                cx.notify();
-                return;
-            }
-        };
-        let Some(path) = self.opened.clone() else {
+        }
+        if let Err(err) = ClipSlice::from_binding(&binding) {
+            self.decode_error = Some(format!("this binding's interval is unusable: {err}"));
+            cx.notify();
+            return;
+        }
+        if self.opened.is_none() {
             self.decode_error = Some("the resource path is unknown".to_string());
             cx.notify();
             return;
-        };
+        }
         self.binding = Some(slot);
         self.selection = None;
-        self.decoding = true;
         self.decode_error = None;
+        self.request_decode(slot, cx);
+    }
+
+    /// Asks for one source decode, keeping at most one running and one waiting.
+    ///
+    /// A click burst therefore costs one decoder running to completion plus one
+    /// waiting request; the waiting slot is overwritten by each newer click, so
+    /// the number of background decoders cannot grow with the click rate.
+    fn request_decode(&mut self, slot: usize, cx: &mut Context<Self>) {
+        match self.queue.request(slot) {
+            RequestOutcome::Wait => {
+                // The running decode is no longer wanted; stopping it keeps the
+                // wait for the newest selection short.
+                self.decode_cancel.store(true, Ordering::Relaxed);
+                self.decoding = true;
+                cx.notify();
+            }
+            RequestOutcome::Start => self.start_decode(slot, cx),
+        }
+    }
+
+    /// Starts one decode for `slot`.
+    fn start_decode(&mut self, slot: usize, cx: &mut Context<Self>) {
+        let State::Ready(document) = &self.state else {
+            return;
+        };
+        let Some(clip_index) = self.clip else {
+            return;
+        };
+        let Some(clip) = document.dictionary.clips.get(clip_index) else {
+            return;
+        };
+        let Some(binding) = clip.bindings.get(slot).copied() else {
+            return;
+        };
+        let Some(at) = binding.animation else {
+            return;
+        };
+        let Ok(slice) = ClipSlice::from_binding(&binding) else {
+            return;
+        };
+        let Some(path) = self.opened.clone() else {
+            return;
+        };
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        self.queue.start(generation);
+        self.decoding = true;
+        self.decode_requests = self.decode_requests.saturating_add(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.decode_cancel = cancel.clone();
         let key = binding.animation_key;
         let rate = binding.rate;
         let access = self.access.clone();
         let clip_name = clip.name.clone();
         cx.notify();
         let decode = cx.background_spawn(async move {
-            let cancel = AtomicBool::new(false);
             animation::decode_source(&path, &access, &cancel, at, key)
         });
         cx.spawn(async move |this, cx| {
             let result = decode.await;
             this.update(cx, |this, cx| {
-                if generation != this.generation {
-                    // A newer clip or binding replaced this request.
-                    return;
-                }
-                this.decoding = false;
-                match result {
-                    Ok(animation) => match SourceAnimation::from_native(&animation) {
-                        Ok(source) => {
-                            let label = format!(
-                                "{}  \u{00B7}  binding {slot}  \u{00B7}  {key:#010x} at +{at:#x}",
-                                clip_name.as_deref().unwrap_or("unnamed clip")
-                            );
-                            this.selection = Some(Selection {
-                                source: Arc::new(source),
-                                slice,
-                                label,
-                                binding: slot,
-                                generation,
-                                rate,
-                                blocks: animation.blocks.clone(),
-                                timing_consistent: animation.timing_consistent,
-                            });
-                        }
-                        Err(err) => {
-                            this.decode_error = Some(format!("the source is unusable: {err}"))
-                        }
-                    },
-                    Err(err) => this.decode_error = Some(err),
-                }
-                cx.notify();
+                this.finish_decode(generation, slot, at, key, rate, slice, clip_name, result, cx)
             })
             .ok();
         })
         .detach();
     }
 
+    /// Applies or drops one finished decode, then starts the waiting request.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_decode(
+        &mut self,
+        generation: u64,
+        slot: usize,
+        at: u32,
+        key: u32,
+        rate: f32,
+        slice: ClipSlice,
+        clip_name: Option<String>,
+        result: Result<lforge_rage9::clip::Animation, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = self.queue.finish(generation);
+        // A result is only applied while it is still the newest request and
+        // nothing newer is waiting behind it.
+        let current = matches!(outcome, FinishOutcome::Apply) && generation == self.generation;
+        if current {
+            self.decoding = false;
+            match result {
+                Ok(animation) => match SourceAnimation::from_native(&animation) {
+                    Ok(source) => {
+                        let label = format!(
+                            "{}  \u{00B7}  binding {slot}  \u{00B7}  {key:#010x} at +{at:#x}",
+                            clip_name.as_deref().unwrap_or("unnamed clip")
+                        );
+                        self.selection = Some(Selection {
+                            source: Arc::new(source),
+                            slice,
+                            label,
+                            binding: slot,
+                            generation,
+                            rate,
+                            blocks: animation.blocks.clone(),
+                            timing_consistent: animation.timing_consistent,
+                        });
+                    }
+                    Err(err) => self.decode_error = Some(format!("the source is unusable: {err}")),
+                },
+                Err(err) => self.decode_error = Some(err),
+            }
+        }
+        cx.notify();
+        if let FinishOutcome::Superseded(next) = outcome {
+            self.start_decode(next, cx);
+        }
+    }
+
     /// Clears the clip and binding selection and the decoded source.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.decode_cancel.store(true, Ordering::Relaxed);
+        self.queue.clear();
+        self.decoding = false;
         self.clip = None;
         self.binding = None;
         self.selection = None;
         self.decode_error = None;
         self.generation = self.generation.wrapping_add(1);
         cx.notify();
+    }
+
+    /// Whether a decode is running or waiting.
+    pub fn decoding(&self) -> bool {
+        self.queue.busy()
     }
 
     fn clip_rows(
@@ -516,6 +681,22 @@ impl AnimationPicker {
                                 ),
                                 Err(err) => format!("slice unusable: {err}"),
                             }),
+                    )
+                    .child(
+                        // The decode bound in one line: one running, one waiting,
+                        // and a count that only grows with an actual decode.
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_DISABLED))
+                            .child(format!(
+                                "{} source decode(s) requested{}",
+                                self.decode_requests,
+                                if self.decoding() {
+                                    " \u{00B7} one running, one waiting"
+                                } else {
+                                    ""
+                                }
+                            )),
                     ),
             );
         }
@@ -626,8 +807,114 @@ impl Render for AnimationPicker {
     }
 }
 
+/// The binding a clip selects by itself, if it has exactly one.
+///
+/// A clip with several sampleable bindings returns `None`: choosing one of them
+/// is the user's decision, and the picker never guesses.
+pub fn solo_binding(sampleable: &[usize]) -> Option<usize> {
+    match sampleable {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
 impl Drop for AnimationPicker {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.decode_cancel.store(true, Ordering::Relaxed);
+        self.queue.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_idle_queue_starts_the_first_request() {
+        let mut queue = DecodeQueue::default();
+        assert_eq!(queue.request(0), RequestOutcome::Start);
+        queue.start(1);
+        assert_eq!(queue.running(), Some(1));
+        assert!(queue.busy());
+        assert_eq!(queue.finish(1), FinishOutcome::Apply);
+        assert!(!queue.busy());
+    }
+
+    #[test]
+    fn a_click_burst_keeps_one_running_and_one_waiting_request() {
+        let mut queue = DecodeQueue::default();
+        assert_eq!(queue.request(0), RequestOutcome::Start);
+        queue.start(1);
+        for slot in 1..100 {
+            assert_eq!(queue.request(slot), RequestOutcome::Wait);
+            // The bound is structural: one running generation, one pending slot.
+            assert_eq!(queue.running(), Some(1));
+            assert_eq!(queue.pending(), Some(slot));
+        }
+    }
+
+    #[test]
+    fn a_newer_request_replaces_the_waiting_one() {
+        let mut queue = DecodeQueue::default();
+        queue.request(0);
+        queue.start(7);
+        queue.request(1);
+        queue.request(2);
+        assert_eq!(queue.pending(), Some(2));
+    }
+
+    #[test]
+    fn a_superseded_decode_is_dropped_and_the_waiter_starts() {
+        let mut queue = DecodeQueue::default();
+        queue.request(0);
+        queue.start(1);
+        queue.request(3);
+        assert_eq!(queue.finish(1), FinishOutcome::Superseded(3));
+        assert_eq!(queue.running(), None);
+        assert_eq!(queue.pending(), None);
+        queue.start(2);
+        assert_eq!(queue.finish(2), FinishOutcome::Apply);
+    }
+
+    #[test]
+    fn a_completion_of_a_cancelled_request_is_stale() {
+        let mut queue = DecodeQueue::default();
+        queue.request(0);
+        queue.start(1);
+        queue.clear();
+        assert_eq!(queue.finish(1), FinishOutcome::Stale);
+        assert!(!queue.busy());
+    }
+
+    #[test]
+    fn clearing_drops_the_running_and_the_waiting_request() {
+        let mut queue = DecodeQueue::default();
+        queue.request(0);
+        queue.start(1);
+        queue.request(2);
+        queue.clear();
+        assert!(!queue.busy());
+        assert_eq!(queue.finish(1), FinishOutcome::Stale);
+    }
+
+    #[test]
+    fn a_finished_decode_without_a_waiter_is_applied_once() {
+        let mut queue = DecodeQueue::default();
+        queue.request(0);
+        queue.start(5);
+        assert_eq!(queue.finish(5), FinishOutcome::Apply);
+        // The same completion cannot be applied twice.
+        assert_eq!(queue.finish(5), FinishOutcome::Stale);
+    }
+
+    #[test]
+    fn only_a_clip_with_one_sampleable_binding_selects_it_by_itself() {
+        assert_eq!(solo_binding(&[0]), Some(0));
+        assert_eq!(solo_binding(&[2]), Some(2));
+        assert_eq!(solo_binding(&[]), None);
+        // The three-binding reference clip is the case that must not guess.
+        assert_eq!(solo_binding(&[0, 1, 2]), None);
+        assert_eq!(solo_binding(&[1, 2]), None);
     }
 }
