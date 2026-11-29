@@ -154,6 +154,14 @@ warnings` and `cargo test --workspace` pass. New coverage:
     --output ...\output\merged --merge ...\baseline-c24095f --overwrite --json
 ```
 
-The detached launcher is `reports/run-installation.vbs` under the analysis
-workspace. A console event aimed at the terminal a scan shares would otherwise
-kill it mid-write.
+The detached launcher is `reports/run-installation.ps1` under the analysis
+workspace. It starts the scan as its own process, refuses when a scan is
+already running against the same state (naming its process id), writes the
+log pair named after the state file, and takes `-Foreground` to run in the
+console instead. A console event aimed at the terminal a scan shares would
+otherwise kill it mid-write. An earlier VBScript launcher was dropped: it
+failed silently on a reserved identifier, which is exactly what a launcher
+must not do.
+
+Verified: the guard reports the live process, and a start against a throwaway
+state writes one valid JSON document and exits `complete`.
