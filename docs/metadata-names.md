@@ -6,7 +6,9 @@ Forge names them: the pieces that exist, the files the workflow writes, the
 population it measures and what the four resolution states mean.
 
 The format facts behind it are in the research repository
-(`formats/metadata/identifiers.md`). This file is the implementation.
+(`formats/metadata/identifiers.md`). This file is the implementation. What a
+block of a document holds, and which pool element widths the decoder accepts, is
+in [`metadata-pools.md`](metadata-pools.md).
 
 ## Pieces
 

@@ -1,0 +1,141 @@
+# Metadata pools
+
+A `PSIN` container and a `0DRP` resource store the same self-describing tables. A
+block of a document is either whole records of a structure the schema defines, or
+a pool of elements. This document is how Leonida Forge reads the pools: which
+element widths it accepts, how it reports an element it does not read, and how a
+block of array headers is validated.
+
+The format facts are in the research repository
+(`formats/metadata/psin/README.md`, `formats/metadata/odrp/README.md`); this file
+is the implementation.
+
+## What a block holds
+
+| Block content | When | Reported as |
+| ------------- | ---- | ----------- |
+| `Records` | the block's type names a structure, and the length is a whole number of its records | records |
+| `Pool` | the block's type is a text, hash, word or reference pool | pool entries |
+| `Elements` | the block's type establishes an element width, and every element reads as a scalar | elements |
+| `Words` | the block's type establishes an element width, and the element value is not read | elements, value not established |
+| `ArrayHeaders` | the block's type is `0x5c` and every header validates | array headers |
+| `Unsupported` | none of the above | the type, the length and the reason |
+
+A block type is not a field type. `0x10` is a text pool and a one-byte field,
+`0x16` is an eight-byte word pool and a four-byte field, and `0x4d` is a four-byte
+pool and an eight-byte field. `pool_element_width` therefore has its own table,
+and a block whose length is not a whole number of its width is not read as that
+pool at all: an entry in that table can only be wrong by being absent.
+
+## The shared reader
+
+`lforge_rage9::psin::pso::element_pool` reads an element pool for both forms. The
+resource form and the container form call it from their own block readers, so one
+pool cannot be read two ways. Everything it accepts is width-checked per block:
+
+- the length divides by the element width;
+- an array-header pool states the same count and capacity in every element, no
+  count exceeds `0x100000`, a null reference accompanies a zero count only, and
+  every non-null reference lands inside the block it names;
+- a block that fails any of these keeps its bytes and its reason.
+
+The element budget bounds how many elements are decoded. A block longer than the
+budget keeps its prefix, and the document records that the first *n* elements were
+decoded.
+
+## CLI
+
+```text
+lforge debug names metadata inventory <root> --exe <exe> --output <file> \
+    --recursive --storage
+lforge debug archive inspect <archive> --row <n> --exe <exe> --block-table \
+    --metadata-output <file>
+lforge debug archive inspect <archive> --row <n> --exe <exe> --sample <n> \
+    --metadata-output <file> [--metadata-xml]
+```
+
+`--storage` adds `storage` to the inventory document: per format, the block kinds,
+the unsupported blocks grouped by type word with every length and reason they were
+stored with, the field type words no width is established for, unresolved
+references and containers whose element type is not decoded.
+
+`--block-table` lists every block of one document with its storage class and no
+records, so a document of 192,488 records can be examined block by block. Without
+it, `--sample` bounds both which blocks carry their contents and which records are
+written.
+
+## What the documents state
+
+JSON, per block:
+
+```json
+{ "index": 94, "type": "0x0000005C", "kind": "array_headers",
+  "elementType": "0x005C", "width": 16, "total": 517, "decoded": 517,
+  "headers": [ { "count": 50, "capacity": 50, "reference": "0x00000002E100004B",
+                 "block": 75, "offset": 11792 } ] }
+
+{ "index": 42, "type": "0x00000031", "kind": "elements",
+  "elementType": "0x0031", "width": 16, "total": 48, "decoded": 48,
+  "valueKind": "not established",
+  "first": ["00000042000000420000000000000000"] }
+```
+
+XML states the same facts as attributes on the block element. The element type is
+`elementType`, never `type`: the block element already carries its own `type`, and
+a second attribute of that name would make the document invalid. `first` is the
+first eight elements only, so a report never grows with the block.
+
+Neither form gained a schema version. A consumer that switches on `kind` sees two
+additions, `elements` with `valueKind` and `array_headers`; a consumer that reads
+`type`/`offset`/`length` sees exactly what it saw before.
+
+## Desktop
+
+The Metadata Viewer lists a block as before and shows what it holds:
+
+| Content | Label | Detail |
+| ------- | ----- | ------ |
+| `Elements` | `block N · type 0x0031` | `48 × 16 B elements · 48 decoded` |
+| `Words` | `block N · type 0x0031` | `… · value not established` |
+| `ArrayHeaders` | `block N · array headers` | `type 0x005C · 517 headers · 517 decoded` |
+
+Expanding a `Words` block lists its elements as stored bytes; expanding an
+`ArrayHeaders` block lists each header's count, capacity and the block and offset
+its reference names. Both are bounded by `MAX_CHILDREN` and say how many rows were
+not listed.
+
+## What was measured
+
+`data.rpf`, every row of every archive, entered recursively:
+
+| | before | after |
+| - | -----: | ----: |
+| Documents decoded whole | 19,675 | 19,745 |
+| Documents partial | 72 | 2 |
+| Unsupported blocks, `PSIN` | 97 | 2 |
+| Unsupported blocks, `0DRP` | 4 | 0 |
+| Blocks read as element pools, `PSIN` | 0 | 95 |
+| Blocks read as element pools, `0DRP` | 3 | 7 |
+
+The two `PSIN` blocks that remain are one `0x17` block of 256 bytes and one `0x30`
+block of 64 bytes. Both are stored once in the whole population, and a single
+length admits every divisor it has, so no width is established for either.
+
+An illustrative pair of resources:
+
+| Resource | Before | After |
+| -------- | ------ | ----- |
+| `data.rpf!0xAFD1D892.zmt` | 4 unsupported blocks, status `partial` | 186 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 517 array headers |
+| `data.rpf!0x98531060A2A91C59.rpf!0x803E392C.zmt` | 4 unsupported blocks | 11 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 2,895 headers whose spans tile the `0x01` byte pool |
+
+## Limits
+
+- A `Words` block states its width and keeps its prefix; the element value is not
+  established and the model does not claim one.
+- Two block types remain unsupported, each stored once.
+- 169,313 arrays and maps in the `PSIN` population name an element or entry type
+  the schema does not decode. Their span resolves, so the block is reached, but
+  the elements are not read: that is a field type width, not a pool width, and it
+  is the remaining gap.
+- A `0DRP` document's `0x44` 16-byte text slot still holds bytes no string can be
+  read from.
