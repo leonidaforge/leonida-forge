@@ -11,8 +11,8 @@
 //! and decoded count. Pass [`usize::MAX`] to write every block.
 
 use lforge_rage9::psin::pso::{
-    ArrayElements, Content, Document, EnumValueMatch, Field, PoolEntry, Record, Reference,
-    ReferenceFault, Resolution, Scalar, Structure, Target, Value,
+    ArrayElements, ArrayHeader, Content, Document, EnumValueMatch, Field, PoolEntry, Record,
+    Reference, ReferenceFault, Resolution, Scalar, Structure, Target, Value,
 };
 use lforge_rage9::schema::{Candidate, Catalog, Resolution as NameResolution};
 use serde_json::{Map, Value as Json, json};
@@ -73,6 +73,21 @@ pub fn counts(document: &Document) -> Counts {
                 counts.elements += *total as usize;
                 counts.elements_decoded += entries.len();
             }
+            Content::Words {
+                width,
+                total,
+                bytes,
+                ..
+            } => {
+                counts.pool_blocks += 1;
+                counts.elements += *total as usize;
+                counts.elements_decoded += element_total(bytes, *width);
+            }
+            Content::ArrayHeaders { total, headers, .. } => {
+                counts.pool_blocks += 1;
+                counts.elements += *total as usize;
+                counts.elements_decoded += headers.len();
+            }
             Content::Unsupported(_) => counts.unsupported_blocks += 1,
         }
     }
@@ -89,6 +104,138 @@ pub(crate) fn hash64(value: u64) -> String {
 
 pub(crate) fn bytes_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02X}")).collect()
+}
+
+/// The JSON of a block whose element width is established and whose element
+/// value is not: the count and the width of the prefix are stated, and the
+/// prefix is shown as stored. Shared by both forms, so the two views of one
+/// pool cannot disagree.
+pub(crate) fn words_json(
+    document: &mut Json,
+    code: u16,
+    width: u32,
+    total: u32,
+    bytes: &[u8],
+    full: bool,
+) {
+    document["kind"] = json!("elements");
+    document["elementType"] = json!(format!("0x{code:04X}"));
+    document["width"] = json!(width);
+    document["total"] = json!(total);
+    document["decoded"] = json!(element_total(bytes, width));
+    document["valueKind"] = json!("not established");
+    if full {
+        document["first"] = json!(
+            elements_of(bytes, width)
+                .map(bytes_hex)
+                .collect::<Vec<String>>()
+        );
+    }
+}
+
+/// The JSON of an array-header pool. Every header states its count, the same
+/// capacity, and the reference its elements start at.
+pub(crate) fn headers_json(
+    document: &mut Json,
+    code: u16,
+    total: u32,
+    headers: &[ArrayHeader],
+    full: bool,
+) {
+    document["kind"] = json!("array_headers");
+    document["elementType"] = json!(format!("0x{code:04X}"));
+    document["width"] = json!(16);
+    document["total"] = json!(total);
+    document["decoded"] = json!(headers.len());
+    if full {
+        document["headers"] = json!(
+            headers
+                .iter()
+                .map(|header| json!({
+                    "count": header.count,
+                    "capacity": header.capacity,
+                    "reference": hash64(header.reference),
+                    "block": header.reference & 0xf_ffff,
+                    "offset": header.reference >> 20,
+                }))
+                .collect::<Vec<Json>>()
+        );
+    }
+}
+
+/// The XML attributes and children of a block kept as stored. `opened` says the
+/// element was left open, so the caller closes it.
+pub(crate) fn words_xml(
+    out: &mut String,
+    code: u16,
+    width: u32,
+    total: u32,
+    bytes: &[u8],
+    depth: usize,
+    include: bool,
+) -> bool {
+    attribute(out, "kind", "elements");
+    attribute(out, "elementType", format!("0x{code:04X}"));
+    attribute(out, "width", width);
+    attribute(out, "total", total);
+    attribute(out, "decoded", element_total(bytes, width));
+    attribute(out, "valueKind", "not established");
+    if !include || bytes.is_empty() {
+        return false;
+    }
+    out.push_str(">\n");
+    for chunk in elements_of(bytes, width) {
+        open(out, "entry", depth);
+        attribute(out, "bytes", bytes_hex(chunk));
+        out.push_str("/>\n");
+    }
+    true
+}
+
+/// The XML attributes and children of an array-header pool.
+pub(crate) fn headers_xml(
+    out: &mut String,
+    code: u16,
+    total: u32,
+    headers: &[ArrayHeader],
+    depth: usize,
+    include: bool,
+) -> bool {
+    attribute(out, "kind", "array_headers");
+    attribute(out, "elementType", format!("0x{code:04X}"));
+    attribute(out, "width", 16);
+    attribute(out, "total", total);
+    attribute(out, "decoded", headers.len());
+    if !include || headers.is_empty() {
+        return false;
+    }
+    out.push_str(">\n");
+    for header in headers {
+        open(out, "header", depth);
+        attribute(out, "count", header.count);
+        attribute(out, "capacity", header.capacity);
+        attribute(out, "reference", hash64(header.reference));
+        attribute(out, "block", header.reference & 0xf_ffff);
+        attribute(out, "offset", header.reference >> 20);
+        out.push_str("/>\n");
+    }
+    true
+}
+
+/// How many whole elements `bytes` holds at `width`.
+pub(crate) fn element_total(bytes: &[u8], width: u32) -> usize {
+    if width == 0 {
+        0
+    } else {
+        bytes.len() / width as usize
+    }
+}
+
+/// The first few elements of a block kept as stored, so a report shows the
+/// shape without carrying the whole block.
+fn elements_of(bytes: &[u8], width: u32) -> impl Iterator<Item = &[u8]> {
+    let width = width.max(1) as usize;
+    bytes.chunks_exact(width).take(8)
 }
 
 /// One candidate text as a document of its own: the spelling, the sources that
@@ -602,6 +749,17 @@ fn block_json(block: &lforge_rage9::psin::pso::Block, names: &Catalog, full: boo
                 );
             }
         }
+        Content::Words {
+            code,
+            width,
+            total,
+            bytes,
+        } => words_json(&mut document, *code, *width, *total, bytes, full),
+        Content::ArrayHeaders {
+            code,
+            total,
+            headers,
+        } => headers_json(&mut document, *code, *total, headers, full),
         Content::Unsupported(reason) => {
             document["kind"] = json!("unsupported");
             document["reason"] = json!(reason);
@@ -1251,7 +1409,9 @@ pub fn document_xml(
                 entries,
             } => {
                 attribute(&mut out, "kind", "elements");
-                attribute(&mut out, "type", format!("0x{code:04X}"));
+                // The block element already carries its own `type`, so the
+                // element type is named apart from it.
+                attribute(&mut out, "elementType", format!("0x{code:04X}"));
                 attribute(&mut out, "width", width);
                 attribute(&mut out, "total", total);
                 attribute(&mut out, "decoded", entries.len());
@@ -1268,6 +1428,29 @@ pub fn document_xml(
                     out.push_str("/>\n");
                 }
             }
+            Content::Words {
+                code,
+                width,
+                total,
+                bytes,
+            } => {
+                if words_xml(&mut out, *code, *width, *total, bytes, 2, index < sample) {
+                    close(&mut out, "block", 1);
+                } else {
+                    out.push_str("/>\n");
+                }
+            }
+            Content::ArrayHeaders {
+                code,
+                total,
+                headers,
+            } => {
+                if headers_xml(&mut out, *code, *total, headers, 2, index < sample) {
+                    close(&mut out, "block", 1);
+                } else {
+                    out.push_str("/>\n");
+                }
+            }
             Content::Unsupported(reason) => {
                 attribute(&mut out, "kind", "unsupported");
                 attribute(&mut out, "reason", reason.clone());
@@ -1275,7 +1458,6 @@ pub fn document_xml(
             }
         }
     }
-
     for issue in &document.issues {
         open(&mut out, "issue", 1);
         out.push('>');

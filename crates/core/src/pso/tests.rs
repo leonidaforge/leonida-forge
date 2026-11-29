@@ -3,8 +3,8 @@
 
 use super::*;
 use lforge_rage9::psin::pso::{
-    Block, Content, Document, EnumValue, Enumeration, Field, FieldValue, PoolEntry, Record, Scalar,
-    Structure, Value,
+    ArrayHeader, Block, Content, Document, EnumValue, Enumeration, Field, FieldValue, PoolEntry,
+    Record, Scalar, Structure, Value,
 };
 use lforge_rage9::rpf::names::StringTable;
 use lforge_rage9::schema::Catalog;
@@ -376,4 +376,89 @@ fn the_xml_names_a_hash_beside_it_and_keeps_the_hash_as_the_name() {
     assert_eq!(field.attribute("nameStatus"), Some("unique"));
     assert_eq!(field.attribute("resolvedName"), Some("fRainbow"));
     assert_eq!(field.attribute("nameSources"), Some("dictionary"));
+}
+
+/// A document whose blocks are the two pool shapes the container stores.
+fn pool_document() -> Document {
+    let mut document = document();
+    document.blocks.push(Block {
+        index: 3,
+        id: 0x31,
+        offset: 128,
+        len: 32,
+        content: Content::Words {
+            code: 0x31,
+            width: 16,
+            total: 2,
+            bytes: vec![0xAB; 32],
+        },
+    });
+    document.blocks.push(Block {
+        index: 4,
+        id: 0x5C,
+        offset: 160,
+        len: 16,
+        content: Content::ArrayHeaders {
+            code: 0x5C,
+            total: 1,
+            headers: vec![ArrayHeader {
+                count: 3,
+                capacity: 3,
+                reference: (5u64 << 20) | 2,
+            }],
+        },
+    });
+    document
+}
+
+#[test]
+fn the_pool_shapes_are_reported_with_their_bounds() {
+    let value = document_json(&pool_document(), &Catalog::new(), usize::MAX);
+    let words = &value["blocks"][2];
+    assert_eq!(words["kind"], "elements");
+    assert_eq!(words["elementType"], "0x0031");
+    assert_eq!(words["width"], 16);
+    assert_eq!(words["total"], 2);
+    assert_eq!(words["decoded"], 2);
+    assert_eq!(words["valueKind"], "not established");
+    let headers = &value["blocks"][3];
+    assert_eq!(headers["kind"], "array_headers");
+    assert_eq!(headers["elementType"], "0x005C");
+    assert_eq!(headers["headers"][0]["count"], 3);
+    assert_eq!(headers["headers"][0]["block"], 2);
+    assert_eq!(headers["headers"][0]["offset"], 5);
+    // The blocks are counted where the counts state them.
+    assert_eq!(value["counts"]["blocks"], 4);
+}
+
+#[test]
+fn a_pool_block_keeps_its_own_type_apart_from_its_element_type() {
+    // A block element already carries its own `type`; a second attribute of
+    // that name would make the document invalid XML.
+    let source = [("archive", "example.rpf".to_string())];
+    let text = document_xml(&pool_document(), &Catalog::new(), usize::MAX, &source);
+    let parsed = roxmltree::Document::parse(&text).expect("the XML parses");
+    let blocks: Vec<roxmltree::Node> = parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("block"))
+        .collect();
+    assert_eq!(blocks.len(), 4);
+    for block in &blocks {
+        let names: Vec<&str> = block
+            .attributes()
+            .map(|attribute| attribute.name())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), names.len(), "a repeated attribute: {names:?}");
+    }
+    assert_eq!(blocks[2].attribute("type"), Some("0x00000031"));
+    assert_eq!(blocks[2].attribute("elementType"), Some("0x0031"));
+    assert_eq!(blocks[3].attribute("kind"), Some("array_headers"));
+    let header = blocks[3]
+        .children()
+        .find(|node| node.has_tag_name("header"))
+        .expect("the header element");
+    assert_eq!(header.attribute("count"), Some("3"));
 }

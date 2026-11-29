@@ -637,3 +637,206 @@ fn half_precision_conversion_matches_known_values() {
     assert_eq!(half_to_f32(0x0001), 5.960_464_5e-8);
     assert_eq!(half_to_f32(0x3555), 0.333_251_95);
 }
+
+/// A block of `count` 16-byte array headers.
+fn headers(count: u32, capacity: u32, block: u32, offset: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16);
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&capacity.to_le_bytes());
+    out.extend_from_slice(&((u64::from(offset) << 20) | u64::from(block)).to_le_bytes());
+    out
+}
+
+/// The first block's content.
+fn content(payload: &[u8]) -> Content {
+    decode(payload).expect("the container decodes").blocks[0]
+        .content
+        .clone()
+}
+
+/// The second block's content.
+fn second(payload: &[u8]) -> Content {
+    decode(payload).expect("the container decodes").blocks[1]
+        .content
+        .clone()
+}
+
+#[test]
+fn a_boolean_pool_is_read_as_booleans() {
+    let payload = Builder::new().block(0x01, vec![1, 0, 1, 1]).build();
+    let Content::Elements {
+        code,
+        width,
+        total,
+        entries,
+    } = content(&payload)
+    else {
+        panic!("not read as elements");
+    };
+    assert_eq!(code, 0x01);
+    assert_eq!(width, 1);
+    assert_eq!(total, 4);
+    assert_eq!(
+        entries,
+        vec![
+            Scalar::Bool(true),
+            Scalar::Bool(false),
+            Scalar::Bool(true),
+            Scalar::Bool(true)
+        ]
+    );
+}
+
+#[test]
+fn a_one_byte_pool_whose_values_are_not_boolean_is_read_as_bytes() {
+    // A pool typed `0x01` whose bytes are not zero or one is not a boolean
+    // pool; the values are kept as the bytes they are.
+    let payload = Builder::new().block(0x01, vec![0, 1, 2, 3]).build();
+    let Content::Elements { entries, .. } = content(&payload) else {
+        panic!("not read as elements");
+    };
+    assert_eq!(entries[2], Scalar::U8(2));
+    assert_eq!(entries[3], Scalar::U8(3));
+}
+
+#[test]
+fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
+    // `0x31` stores three floats and a zero word per element; the width is
+    // established and the element value is not, so the bytes are kept.
+    let mut bytes = Vec::new();
+    for value in [32.0f32, 32.0] {
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0; 8]);
+    bytes.extend_from_slice(&bytes.clone());
+    let payload = Builder::new().block(0x31, bytes.clone()).build();
+    let Content::Words {
+        code,
+        width,
+        total,
+        bytes: kept,
+    } = content(&payload)
+    else {
+        panic!("not kept as stored");
+    };
+    assert_eq!(code, 0x31);
+    assert_eq!(width, 16);
+    assert_eq!(total, 2);
+    assert_eq!(kept, bytes);
+}
+
+#[test]
+fn a_width_four_pool_is_read_in_four_byte_elements() {
+    // The population's `0x4d` blocks are 8, 36, 64, 88, 132, ... bytes: the
+    // only width every one divides by is four.
+    let payload = Builder::new().block(0x4d, vec![0u8; 68]).build();
+    let Content::Words { width, total, .. } = content(&payload) else {
+        panic!("not kept as stored");
+    };
+    assert_eq!(width, 4);
+    assert_eq!(total, 17);
+}
+
+#[test]
+fn an_array_header_pool_is_read_as_headers() {
+    // Block 1 is the pool the headers point at; block 2 holds the headers.
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, [headers(3, 3, 1, 0), headers(5, 5, 1, 3)].concat())
+        .build();
+    let Content::ArrayHeaders {
+        code,
+        total,
+        headers,
+    } = second(&payload)
+    else {
+        panic!("not read as array headers");
+    };
+    assert_eq!(code, 0x5c);
+    assert_eq!(total, 2);
+    assert_eq!(headers.len(), 2);
+    assert_eq!(headers[0].count, 3);
+    assert_eq!(headers[0].reference >> 20, 0);
+    assert_eq!(headers[1].count, 5);
+    assert_eq!(headers[1].reference >> 20, 3);
+}
+
+#[test]
+fn an_empty_header_states_a_zero_count() {
+    // Every observed null reference accompanies a zero count, so a header that
+    // names nothing with a count is not a header.
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(0, 0, 0, 0))
+        .build();
+    let Content::ArrayHeaders { headers, .. } = second(&payload) else {
+        panic!("not read as array headers");
+    };
+    assert_eq!(headers[0].count, 0);
+    assert_eq!(headers[0].reference, 0);
+}
+
+#[test]
+fn a_header_pool_whose_reference_binds_nowhere_is_kept_as_stored() {
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(3, 3, 9, 0))
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+}
+
+#[test]
+fn a_header_pool_whose_reference_runs_past_its_block_is_kept_as_stored() {
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(3, 3, 1, 9))
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+}
+
+#[test]
+fn a_header_pool_whose_counts_disagree_is_kept_as_stored() {
+    let payload = Builder::new()
+        .block(0x11, vec![1u8; 8])
+        .block(0x5c, headers(3, 4, 1, 0))
+        .build();
+    assert!(matches!(second(&payload), Content::Words { .. }));
+}
+
+#[test]
+fn a_pool_whose_bytes_are_not_whole_elements_is_unsupported() {
+    let payload = Builder::new().block(0x31, vec![0u8; 17]).build();
+    let Content::Unsupported(reason) = content(&payload) else {
+        panic!("not unsupported");
+    };
+    assert!(reason.contains("0x00000031"), "{reason}");
+}
+
+#[test]
+fn a_pool_stops_at_the_element_limit_and_says_so() {
+    let payload = Builder::new().block(0x11, vec![7u8; 8]).build();
+    let limits = Limits {
+        elements: 3,
+        ..Limits::default()
+    };
+    let document = decode_with(&payload, limits).expect("the container decodes");
+    let Content::Elements { total, entries, .. } = &document.blocks[0].content else {
+        panic!("not read as elements");
+    };
+    assert_eq!(*total, 8);
+    assert_eq!(entries.len(), 3);
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("the first 3 were decoded")),
+        "{:?}",
+        document.issues
+    );
+}
+
+#[test]
+fn an_unknown_block_type_is_still_unsupported() {
+    let payload = Builder::new().block(0x30, vec![0u8; 64]).build();
+    assert!(matches!(content(&payload), Content::Unsupported(_)));
+}

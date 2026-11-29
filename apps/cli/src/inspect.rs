@@ -43,6 +43,9 @@ pub struct Options {
     pub sample: usize,
     /// Read every block's storage class instead of the first `sample`.
     pub blocks: bool,
+    /// List every block's storage class and no records or elements, so a large
+    /// document can be examined block by block.
+    pub block_table: bool,
     /// Decode every decodable block and report what failed.
     pub verify: bool,
     /// The RDS5 descriptor whose byte-level chain is reported.
@@ -670,7 +673,10 @@ fn write_metadata(
         .map_err(|err| format!("row {row} holds no metadata document this build decodes: {err}"))?;
     let empty = Catalog::new();
     let names = options.metadata_names.as_ref().unwrap_or(&empty);
-    let sample = if options.blocks {
+    let sample = if options.block_table {
+        // Every block is listed; no block carries its records or elements.
+        0
+    } else if options.blocks {
         usize::MAX
     } else {
         options.sample

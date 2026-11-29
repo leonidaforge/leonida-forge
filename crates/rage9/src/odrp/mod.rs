@@ -676,7 +676,7 @@ impl Reader<'_> {
             return self.read_records(&structure, offset, len, segment);
         }
         let Some(kind) = PoolKind::of(id) else {
-            if let Some(content) = self.read_typed_pool(id, bytes) {
+            if let Some(content) = self.read_element_pool(id, bytes) {
                 return Ok(content);
             }
             self.unsupported += 1;
@@ -713,33 +713,43 @@ impl Reader<'_> {
         })
     }
 
-    /// A block typed by a field code whose width the type table establishes.
-    /// Its elements are read as scalars; a type whose elements cannot all be
-    /// read is not a pool this decoder claims to understand.
-    fn read_typed_pool(&mut self, id: u32, bytes: &[u8]) -> Option<Content> {
-        let code = u16::try_from(id & 0xffff).ok()?;
-        let width = element_width(code, (id >> 16) as u16)?;
-        if width == 0 || !bytes.len().is_multiple_of(width as usize) {
-            return None;
+    /// A block typed by a code whose element width is established.
+    ///
+    /// The reading is the container's: [`crate::psin::pso::element_pool`] reads
+    /// the same element widths in both forms, and an array-header pool is only
+    /// read as headers when every reference it states binds.
+    fn read_element_pool(&mut self, id: u32, bytes: &[u8]) -> Option<Content> {
+        let lengths: Vec<u32> = self.blocks.iter().map(|block| block.len).collect();
+        let block_len = |number: u32| {
+            number
+                .checked_sub(1)
+                .and_then(|index| lengths.get(index as usize).copied())
+        };
+        let (content, total) =
+            crate::psin::pso::element_pool(id, bytes, self.limits.elements, &block_len)?;
+        let decoded = crate::psin::pso::element_count(&content);
+        if let Some(reason) = self.spend(decoded).err() {
+            return Some(Content::Unsupported(reason.to_string()));
         }
-        let total = bytes.len() / width as usize;
-        let count = total.min(self.limits.elements);
-        let mut entries = Vec::with_capacity(count);
-        for chunk in bytes.chunks_exact(width as usize).take(count) {
-            entries.push(read_scalar(chunk, code, (id >> 16) as u16)?);
-        }
-        if count < total {
+        if decoded < total as usize {
             self.truncated = true;
             self.issues.push(format!(
-                "block {id:#010x} holds {total} elements; the first {count} were decoded"
+                "block {id:#010x} holds {total} elements; the first {decoded} were decoded"
             ));
         }
-        Some(Content::Elements {
-            code,
-            width,
-            total: total as u32,
-            entries,
-        })
+        // An array-header pool names the blocks its headers point at, so those
+        // blocks are reached even though no decoded record names them.
+        if let Content::ArrayHeaders { headers, .. } = &content {
+            let numbers: Vec<u32> = headers
+                .iter()
+                .filter(|header| header.reference != 0)
+                .map(|header| (header.reference & 0xf_ffff) as u32)
+                .collect();
+            for number in numbers {
+                self.note_inbound(number);
+            }
+        }
+        Some(content)
     }
 
     fn read_records(

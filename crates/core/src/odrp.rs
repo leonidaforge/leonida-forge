@@ -73,6 +73,21 @@ pub fn counts(document: &Document) -> Counts {
                 counts.records += *total as usize;
                 counts.records_decoded += entries.len();
             }
+            Content::Words {
+                width,
+                total,
+                bytes,
+                ..
+            } => {
+                counts.element_blocks += 1;
+                counts.records += *total as usize;
+                counts.records_decoded += crate::pso::element_total(bytes, *width);
+            }
+            Content::ArrayHeaders { total, headers, .. } => {
+                counts.element_blocks += 1;
+                counts.records += *total as usize;
+                counts.records_decoded += headers.len();
+            }
             Content::Unsupported(_) => counts.unsupported_blocks += 1,
         }
     }
@@ -149,6 +164,17 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
                 );
             }
         }
+        Content::Words {
+            code,
+            width,
+            total,
+            bytes,
+        } => crate::pso::words_json(&mut document, *code, *width, *total, bytes, full),
+        Content::ArrayHeaders {
+            code,
+            total,
+            headers,
+        } => crate::pso::headers_json(&mut document, *code, *total, headers, full),
         Content::Unsupported(reason) => {
             document["kind"] = json!("unsupported");
             document["reason"] = json!(reason);
@@ -475,7 +501,9 @@ pub fn document_xml(
                     entries,
                 } => {
                     attribute(&mut out, "kind", "elements");
-                    attribute(&mut out, "type", format!("0x{code:04X}"));
+                    // The block element already carries its own `type`, so the
+                    // element type is named apart from it.
+                    attribute(&mut out, "elementType", format!("0x{code:04X}"));
                     attribute(&mut out, "width", width);
                     attribute(&mut out, "total", total);
                     attribute(&mut out, "decoded", entries.len());
@@ -487,6 +515,38 @@ pub fn document_xml(
                             attribute(&mut out, "text", scalar_text(entry));
                             out.push_str("/>\n");
                         }
+                        close(&mut out, "block", 2);
+                    } else {
+                        out.push_str("/>\n");
+                    }
+                }
+                Content::Words {
+                    code,
+                    width,
+                    total,
+                    bytes,
+                } => {
+                    if crate::pso::words_xml(
+                        &mut out,
+                        *code,
+                        *width,
+                        *total,
+                        bytes,
+                        3,
+                        index < sample,
+                    ) {
+                        close(&mut out, "block", 2);
+                    } else {
+                        out.push_str("/>\n");
+                    }
+                }
+                Content::ArrayHeaders {
+                    code,
+                    total,
+                    headers,
+                } => {
+                    if crate::pso::headers_xml(&mut out, *code, *total, headers, 3, index < sample)
+                    {
                         close(&mut out, "block", 2);
                     } else {
                         out.push_str("/>\n");

@@ -151,6 +151,10 @@ pub enum Command {
         /// Read every block's storage class instead of the first sample
         #[arg(long)]
         blocks: bool,
+        /// List every block's storage class and no records, so a large
+        /// document can be examined block by block
+        #[arg(long = "block-table", requires = "metadata_output")]
+        block_table: bool,
         /// Decode every decodable block and report what fails
         #[arg(long)]
         verify: bool,
@@ -432,6 +436,7 @@ pub fn run(command: Command) -> Result<(), String> {
             executable,
             sample,
             blocks,
+            block_table,
             verify,
             candidates,
             metadata_output,
@@ -448,6 +453,7 @@ pub fn run(command: Command) -> Result<(), String> {
             &crate::inspect::Options {
                 sample,
                 blocks,
+                block_table,
                 verify,
                 texture,
                 output,

@@ -583,6 +583,31 @@ impl<'a> Walker<'a> {
                 reason.clone(),
                 false,
             ),
+            Content::Words {
+                code,
+                width,
+                total,
+                bytes,
+            } => (
+                format!("block {}  \u{00B7}  type 0x{code:04X}", block.index),
+                format!(
+                    "{total} \u{00D7} {width} B elements  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    bytes.len() / (*width).max(1) as usize
+                ),
+                !bytes.is_empty(),
+            ),
+            Content::ArrayHeaders {
+                code,
+                total,
+                headers,
+            } => (
+                format!("block {}  \u{00B7}  array headers", block.index),
+                format!(
+                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    headers.len()
+                ),
+                !headers.is_empty(),
+            ),
         };
         let tone = match &block.content {
             Content::Unsupported(_) => Tone::Warning,
@@ -642,6 +667,29 @@ impl<'a> Walker<'a> {
                 ),
             ),
             Content::Unsupported(reason) => ("unsupported", reason.clone()),
+            Content::Words {
+                code,
+                width,
+                total,
+                bytes,
+            } => (
+                "elements",
+                format!(
+                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B  \u{00B7}  {} decoded  \u{00B7}  value not established",
+                    bytes.len() / (*width).max(1) as usize
+                ),
+            ),
+            Content::ArrayHeaders {
+                code,
+                total,
+                headers,
+            } => (
+                "array headers",
+                format!(
+                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
+                    headers.len()
+                ),
+            ),
         };
         let label = format!(
             "block {}  \u{00B7}  {segment} {:#x}  \u{00B7}  {kind}",
@@ -655,6 +703,8 @@ impl<'a> Walker<'a> {
             Content::Records { records, .. } => !records.is_empty(),
             Content::Pool { entries, .. } => !entries.is_empty(),
             Content::Elements { entries, .. } => !entries.is_empty(),
+            Content::Words { bytes, .. } => !bytes.is_empty(),
+            Content::ArrayHeaders { headers, .. } => !headers.is_empty(),
             Content::Unsupported(_) => false,
         };
         self.push(Row {
@@ -744,6 +794,62 @@ impl<'a> Walker<'a> {
                 }
             }
             Content::Unsupported(_) => {}
+            Content::Words { width, bytes, .. } => {
+                let width = (*width).max(1) as usize;
+                let count = bytes.len() / width;
+                for (index, chunk) in bytes.chunks_exact(width).take(MAX_CHILDREN).enumerate() {
+                    let text = bytes_text(chunk);
+                    self.push(Row {
+                        depth: base,
+                        label: format!("[{index}]"),
+                        copy: text.clone(),
+                        detail: text,
+                        expandable: false,
+                        tone: Tone::Muted,
+                    });
+                }
+                if count > MAX_CHILDREN {
+                    self.group(
+                        base,
+                        format!("… {} more elements", count - MAX_CHILDREN),
+                        String::new(),
+                        false,
+                    );
+                }
+            }
+            Content::ArrayHeaders { headers, .. } => {
+                for (index, header) in headers.iter().take(MAX_CHILDREN).enumerate() {
+                    let block = header.reference & 0xf_ffff;
+                    let offset = header.reference >> 20;
+                    let text = if header.reference == 0 {
+                        format!(
+                            "empty  \u{00B7}  count {} capacity {}",
+                            header.count, header.capacity
+                        )
+                    } else {
+                        format!(
+                            "count {} capacity {}  \u{00B7}  block {block} + {offset:#x}",
+                            header.count, header.capacity
+                        )
+                    };
+                    self.push(Row {
+                        depth: base,
+                        label: format!("[{index}]"),
+                        copy: text.clone(),
+                        detail: text,
+                        expandable: false,
+                        tone: Tone::Muted,
+                    });
+                }
+                if headers.len() > MAX_CHILDREN {
+                    self.group(
+                        base,
+                        format!("… {} more headers", headers.len() - MAX_CHILDREN),
+                        String::new(),
+                        false,
+                    );
+                }
+            }
         }
     }
 

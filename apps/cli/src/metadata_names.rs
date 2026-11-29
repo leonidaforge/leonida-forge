@@ -23,7 +23,9 @@ use clap::Subcommand;
 use lforge_binary::pe::ExecutableView;
 use lforge_core::metadata::{self, Document};
 use lforge_rage9::odrp::Document as OdrpDocument;
-use lforge_rage9::psin::pso::{ArrayElements, Content, PoolEntry, PoolKind, Record, Value};
+use lforge_rage9::psin::pso::{
+    ArrayElements, Content, PoolEntry, PoolKind, Record, Resolution, Value,
+};
 use lforge_rage9::rpf::names::{
     Limits as StringLimits, StringTable, extract_identifiers, extract_strings,
 };
@@ -76,6 +78,10 @@ pub enum Command {
         /// so a metadata payload is never missed because of its declared type
         #[arg(long, value_delimiter = ',')]
         types: Vec<u8>,
+        /// Collect what the decoded documents' blocks and fields hold, so an
+        /// unsupported type is reported with the storage shape it appeared in
+        #[arg(long)]
+        storage: bool,
         /// Enter archives stored inside rows
         #[arg(long)]
         recursive: bool,
@@ -160,6 +166,7 @@ pub fn run(command: Command) -> Result<(), String> {
             output,
             overwrite,
             types,
+            storage,
             recursive,
             max_archives,
             max_depth,
@@ -176,8 +183,9 @@ pub fn run(command: Command) -> Result<(), String> {
                 max_rows,
                 recursive,
             };
-            let (inventory, report) = collect(&root, exe.as_deref(), &types, limits, &cancel)?;
-            let document = inventory_json(&inventory, &report);
+            let (inventory, report, storage) =
+                collect(&root, exe.as_deref(), &types, limits, &cancel, storage)?;
+            let document = inventory_json(&inventory, &report, storage.as_ref());
             let bytes = serde_json::to_vec_pretty(&document)
                 .map_err(|err| format!("cannot serialise the inventory: {err}"))?;
             output::ensure_not_input(&output, &[root.as_path()])?;
@@ -187,7 +195,8 @@ pub fn run(command: Command) -> Result<(), String> {
                     .map_err(|err| output::write_error(&output, err))?;
                 Ok(bytes.len() as u64)
             })?;
-            let summary = inventory_summary(&inventory, &report, &output, written);
+            let summary =
+                inventory_summary(&inventory, &report, storage.as_ref(), &output, written);
             if json {
                 print_json(&summary)
             } else {
@@ -357,8 +366,10 @@ fn collect(
     types: &[u8],
     limits: WalkLimits,
     cancel: &AtomicBool,
-) -> Result<(Inventory, WalkReport), String> {
+    storage: bool,
+) -> Result<(Inventory, WalkReport, Option<StorageReport>), String> {
     let mut inventory = Inventory::new();
+    let mut collected = storage.then(StorageReport::default);
     let report = walk(
         root,
         executable,
@@ -371,6 +382,9 @@ fn collect(
                 row: reference.row,
                 format: document.format(),
             });
+            if let Some(collected) = collected.as_mut() {
+                collected.note(reference, document);
+            }
             match document {
                 Document::Pso(inner) => {
                     inventory.collect(&inner.structures, &inner.enums, resource);
@@ -382,7 +396,249 @@ fn collect(
             }
         },
     )?;
-    Ok((inventory, report))
+    Ok((inventory, report, collected))
+}
+
+/// What the population's blocks and fields hold.
+///
+/// Aggregated by format so an unsupported type is reported with the lengths,
+/// reasons and one resource it appeared in, rather than as a bare count. The
+/// walk already decodes every document; this only reads what the decoder
+/// established.
+#[derive(Debug, Default)]
+struct StorageReport {
+    decoded: u64,
+    partial: u64,
+    failed: u64,
+    formats: BTreeMap<&'static str, FormatStorage>,
+}
+
+#[derive(Debug, Default)]
+struct FormatStorage {
+    records: u64,
+    pools: u64,
+    elements: u64,
+    unsupported: u64,
+    unresolved: u64,
+    /// Arrays and maps whose element or entry type is not decoded: their span
+    /// resolved, so the block was reached, but the elements were not read.
+    undecoded_containers: u64,
+    truncated_documents: u64,
+    unsupported_types: BTreeMap<u32, UnsupportedType>,
+    unknown_fields: BTreeMap<u32, u64>,
+}
+
+/// One unsupported block type, with every storage shape it was observed in.
+#[derive(Debug, Default)]
+struct UnsupportedType {
+    blocks: u64,
+    lengths: BTreeMap<u32, u64>,
+    reasons: BTreeMap<String, u64>,
+    examples: Vec<String>,
+}
+
+/// The most resources named per unsupported type, so one large report cannot
+/// grow with the population.
+const MAX_EXAMPLES: usize = 6;
+
+impl StorageReport {
+    fn note(&mut self, reference: &DocumentRef<'_>, document: &Document) {
+        match document.status() {
+            "decoded" => self.decoded += 1,
+            "partial" => self.partial += 1,
+            _ => self.failed += 1,
+        }
+        let format = self.formats.entry(document.format()).or_default();
+        format.note_fields(match document {
+            Document::Pso(inner) => &inner.structures,
+            Document::Odrp(inner) => &inner.structures,
+            Document::Rbf0(_) => &[],
+        });
+        match document {
+            Document::Pso(inner) => {
+                for block in &inner.blocks {
+                    format.note_block(block.id, block.len, &block.content, reference);
+                }
+                let mut unresolved = 0;
+                let mut undecoded = 0;
+                for block in &inner.blocks {
+                    if let Content::Records { records, .. } = &block.content {
+                        for record in records {
+                            count_unresolved_record(record, &mut unresolved, &mut undecoded);
+                        }
+                    }
+                }
+                format.unresolved += unresolved;
+                format.undecoded_containers += undecoded;
+            }
+            Document::Odrp(inner) => {
+                for block in &inner.blocks {
+                    format.note_block(block.id, block.len, &block.content, reference);
+                }
+                format.unresolved += u64::from(inner.unresolved_references);
+                if inner.truncated {
+                    format.truncated_documents += 1;
+                }
+            }
+            Document::Rbf0(_) => {}
+        }
+    }
+}
+
+impl FormatStorage {
+    fn note_block(&mut self, id: u32, len: u32, content: &Content, reference: &DocumentRef<'_>) {
+        match content {
+            Content::Records { .. } => self.records += 1,
+            Content::Pool { .. } => self.pools += 1,
+            Content::Elements { .. } => self.elements += 1,
+            // A block kept as stored, or read as array headers, is a pool of
+            // established elements; it is counted with the element blocks.
+            Content::Words { .. } => self.elements += 1,
+            Content::ArrayHeaders { .. } => self.elements += 1,
+            Content::Unsupported(reason) => {
+                self.unsupported += 1;
+                let entry = self.unsupported_types.entry(id).or_default();
+                entry.blocks += 1;
+                *entry.lengths.entry(len).or_default() += 1;
+                *entry.reasons.entry(reason.clone()).or_default() += 1;
+                let example = format!("{}!{}", reference.archive, reference.row);
+                if entry.examples.len() < MAX_EXAMPLES && !entry.examples.contains(&example) {
+                    entry.examples.push(example);
+                }
+            }
+        }
+    }
+
+    /// A field whose type word no width is established for. A descriptor is
+    /// counted too: its type word is what an array of that element type cannot
+    /// be read from.
+    fn note_fields(&mut self, structures: &[lforge_rage9::psin::pso::Structure]) {
+        for structure in structures {
+            for field in &structure.fields {
+                if lforge_rage9::psin::pso::type_width(field.code(), field.upper()).is_none() {
+                    *self.unknown_fields.entry(field.type_word).or_default() += 1;
+                }
+            }
+        }
+    }
+}
+
+fn count_unresolved_record(record: &Record, unresolved: &mut u64, undecoded: &mut u64) {
+    for value in &record.fields {
+        count_unresolved_value(&value.value, unresolved, undecoded);
+    }
+}
+
+fn count_unresolved_value(value: &Value, unresolved: &mut u64, undecoded: &mut u64) {
+    match value {
+        Value::Reference(reference) => {
+            if reference.target.is_none() && reference.fault.is_some() {
+                *unresolved += 1;
+            }
+        }
+        Value::Text(text) => {
+            if matches!(text.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+        }
+        Value::Array(array) => {
+            if matches!(array.span.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+            match &array.elements {
+                Ok(ArrayElements::Reference { links }) => {
+                    for link in links {
+                        if link.target.is_none() && link.fault.is_some() {
+                            *unresolved += 1;
+                        }
+                    }
+                }
+                Ok(ArrayElements::Records { records }) => {
+                    for record in records {
+                        count_unresolved_record(record, unresolved, undecoded);
+                    }
+                }
+                Err(_) => *undecoded += 1,
+                _ => {}
+            }
+        }
+        Value::Map(map) => {
+            if matches!(map.span.resolution, Resolution::Fault(_)) {
+                *unresolved += 1;
+            }
+            match &map.entries {
+                Ok((_, records)) => {
+                    for record in records {
+                        count_unresolved_record(record, unresolved, undecoded);
+                    }
+                }
+                Err(_) => *undecoded += 1,
+            }
+        }
+        Value::Structure(record) => count_unresolved_record(record, unresolved, undecoded),
+        _ => {}
+    }
+}
+
+fn storage_json(storage: &StorageReport) -> Json {
+    let formats: serde_json::Map<String, Json> = storage
+        .formats
+        .iter()
+        .map(|(format, data)| {
+            let unsupported: Vec<Json> = data
+                .unsupported_types
+                .iter()
+                .map(|(id, entry)| {
+                    let lengths: BTreeMap<String, Json> = entry
+                        .lengths
+                        .iter()
+                        .map(|(len, count)| (len.to_string(), json!(count)))
+                        .collect();
+                    json!({
+                        "type": format!("0x{id:08X}"),
+                        "blocks": entry.blocks,
+                        "lengths": lengths,
+                        "reasons": entry.reasons,
+                        "examples": entry.examples,
+                    })
+                })
+                .collect();
+            let unknown: Vec<Json> = data
+                .unknown_fields
+                .iter()
+                .map(|(word, count)| {
+                    json!({
+                        "typeWord": format!("0x{word:08X}"),
+                        "code": format!("0x{:04X}", word & 0xffff),
+                        "qualifier": format!("0x{:04X}", word >> 16),
+                        "fields": count,
+                    })
+                })
+                .collect();
+            (
+                format.to_string(),
+                json!({
+                    "records": data.records,
+                    "pools": data.pools,
+                    "elements": data.elements,
+                    "unsupportedBlocks": data.unsupported,
+                    "unresolvedReferences": data.unresolved,
+                    "undecodedContainers": data.undecoded_containers,
+                    "truncatedDocuments": data.truncated_documents,
+                    "unsupportedTypes": unsupported,
+                    "unknownFieldTypes": unknown,
+                }),
+            )
+        })
+        .collect();
+    json!({
+        "documents": {
+            "decoded": storage.decoded,
+            "partial": storage.partial,
+            "failed": storage.failed,
+        },
+        "formats": formats,
+    })
 }
 
 /// Examines every row under `root`, calling `visit` with each document that
@@ -685,7 +941,11 @@ fn walk_json(report: &WalkReport) -> Json {
     })
 }
 
-fn inventory_json(inventory: &Inventory, report: &WalkReport) -> Json {
+fn inventory_json(
+    inventory: &Inventory,
+    report: &WalkReport,
+    storage: Option<&StorageReport>,
+) -> Json {
     let categories: BTreeMap<&str, Json> = inventory
         .by_category()
         .into_iter()
@@ -744,6 +1004,7 @@ fn inventory_json(inventory: &Inventory, report: &WalkReport) -> Json {
         "truncated": inventory.truncated(),
         "categories": categories,
         "walk": walk_json(report),
+        "storage": storage.map(storage_json),
         "resourceList": resources,
         "identifiers": identifiers,
     })
@@ -1341,6 +1602,7 @@ fn collect_odrp_texts(document: &OdrpDocument, sink: &mut dyn FnMut(&str)) {
 fn inventory_summary(
     inventory: &Inventory,
     report: &WalkReport,
+    storage: Option<&StorageReport>,
     output: &Path,
     written: u64,
 ) -> Json {
@@ -1371,6 +1633,7 @@ fn inventory_summary(
         "truncated": inventory.truncated(),
         "categories": categories,
         "walk": walk_json(report),
+        "storage": storage.map(storage_json),
     })
 }
 
