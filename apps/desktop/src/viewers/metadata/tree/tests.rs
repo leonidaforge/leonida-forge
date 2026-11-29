@@ -216,6 +216,70 @@ fn an_unresolved_field_keeps_its_bytes_in_the_detail() {
     assert_eq!(row.tone, Tone::Warning);
 }
 
+/// A kept array and an empty array are both rows of their own.
+///
+/// The two outcomes no sample of `data/ai/vehiclelayoutsets` produces: an
+/// element with an established stride whose value the decoder does not read
+/// keeps its bytes, and a container that states no element at all is read as
+/// empty whatever its element type is.
+#[test]
+fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let span = lforge_rage9::psin::pso::Span {
+        word: 0x0200_0000_0200,
+        resolution: lforge_rage9::psin::pso::Resolution::Located(
+            lforge_rage9::psin::pso::Location {
+                block: 1,
+                offset: 64,
+                len: 8,
+            },
+        ),
+        count: 2,
+        capacity: 2,
+        tail: 0,
+        leading: None,
+    };
+    records[0].fields[0].value = Value::Array(lforge_rage9::psin::pso::ArrayValue {
+        span,
+        descriptor: 0,
+        elements: Ok(ArrayElements::Kept {
+            code: 0x30,
+            width: 16,
+            evidence: lforge_rage9::psin::pso::WidthEvidence::Divisor,
+            bytes: vec![0; 32],
+        }),
+    });
+    records[0].fields[1].value = Value::Array(lforge_rage9::psin::pso::ArrayValue {
+        span: lforge_rage9::psin::pso::Span { count: 0, ..span },
+        descriptor: 1,
+        elements: Ok(ArrayElements::Empty { word: 0x31 }),
+    });
+    let tree = build(&document, &Catalog::new());
+    let kept = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("elements kept"))
+        .expect("the kept array row");
+    assert!(kept.label.starts_with("0xAAAA0001"), "{}", kept.label);
+    assert!(kept.detail.starts_with("array[2]"), "{}", kept.detail);
+    assert!(kept.detail.contains("0x0030"), "{}", kept.detail);
+    assert!(kept.detail.contains("16 B"), "{}", kept.detail);
+    assert!(kept.detail.contains("2 elements kept"), "{}", kept.detail);
+    assert!(kept.detail.contains("divisor"), "{}", kept.detail);
+    assert_eq!(kept.tone, Tone::Warning);
+    let empty = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("holds nothing"))
+        .expect("the empty array row");
+    assert!(empty.detail.starts_with("array[0]"), "{}", empty.detail);
+    assert!(empty.detail.contains("0x0031"), "{}", empty.detail);
+    assert_eq!(empty.tone, Tone::Muted);
+}
+
 #[test]
 fn issues_are_reported_as_rows() {
     let mut document = document();
