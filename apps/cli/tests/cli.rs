@@ -23,6 +23,27 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
+/// Collapses runs of spaces.
+///
+/// Help columns are aligned to the widest entry, so adding a command moves
+/// every description sideways without changing any of its words.
+fn collapsed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut space = false;
+    for ch in text.chars() {
+        if ch == ' ' {
+            if !space {
+                out.push(ch);
+            }
+            space = true;
+        } else {
+            out.push(ch);
+            space = false;
+        }
+    }
+    out
+}
+
 #[test]
 fn info_json_is_valid_and_complete() {
     let output = lforge(&["info", "--json"]);
@@ -79,16 +100,18 @@ fn command_and_option_descriptions_read_in_one_voice() {
     // Every description starts lower case, clap's own help flag and help
     // subcommand included, so the interface reads as one list of labels.
     let root = stdout(&lforge(&["--help"]));
+    let root_column = collapsed(&root);
     for line in [
         "\n  info     print application",
         "\n  archive  open, navigate",
         "\n  debug    diagnostic tools",
+        "\n  discovery scan archives",
         "\n  help     print this message",
         "-h, --help     print help",
         "-V, --version  print version",
     ] {
         assert!(
-            root.contains(line),
+            root_column.contains(&collapsed(line)),
             "the top-level help lacks {line:?}: {root}"
         );
     }
