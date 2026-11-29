@@ -57,6 +57,10 @@ same entry, so it is the line to compare if a name ever looks wrong.
 | Eighty-three-member dictionary | `data.rpf!0xD21145C64ADDC0C8.rpf!0xC6B6835BA02FDFAD.zdd`                          | `data.rpf!31!6`                                  | 4    |
 | One-hundred-and-eight-member dictionary | `data.rpf!0xD21145C64ADDC0C8.rpf!0xF073FD9111A4FB6E.zdd`                     | `data.rpf!31!8`                                  | 4    |
 | Texture dictionary    | `data.rpf!0x06D66D6DB5BFA8C1.rpf!0x017D774086E5C6BE.ztd`                                | `data.rpf!1!0`                                   | 5    |
+| Reference clip dictionary | `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0x559D556C608E3C24.zcd`         | `anim.rpf!159!100`                               | 67   |
+| Van exit dictionary  | `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0x199559D08BBFEF52.zcd`            | `anim.rpf!159!140`                               | 67   |
+| Two-block dictionary | `anim.rpf!anim/ingame/gameplay/vehicles/clip_car.rpf!0xBC48F896691FA193.zcd`            | `anim.rpf!159!180`                               | 67   |
+| Jump motion dictionary | `anim.rpf!anim/motions/gameplay/traversal/generic/jump.rpf!0xE4CFCAA3A1A454D6.zpm`     | `anim.rpf!2!0`                                   | 70   |
 | PSIN metadata sample  | `data.rpf!0x006DD6C9.zmt`                                                               | `data.rpf!41`                                    | 11   |
 | RBF0 metadata sample  | `data.rpf!data/ui/loose/helpDataset_core.zmt`                                            | `data.rpf!100`                                   | 11   |
 
@@ -404,6 +408,201 @@ is declared type 3 (`zft`), a fragment; the 596-bone member drawable is
 `packs.rpf!0x436BC7C5DE075758.rpf!0x03DFE5C59D87AD52.zdd` (row chain
 `packs.rpf!9!5`) is the dictionary, and it has one member rather than a member
 list to switch through.
+
+## Animation Viewer and native playback
+
+The features in this section are described in
+[animation-viewer.md](animation-viewer.md). Every number below was printed by an
+automated check on these resources, so a different number in the window is a
+finding.
+
+### The reference dictionary
+
+Open `anim.rpf!159!100`. A separate window opens with the clip browser on the
+left and `TARGET`, `SOURCE`, `BINDING`, `PLAYBACK` and `TRACKS` on the right.
+
+| Item | Expected |
+| ---- | -------- |
+| Header name | `gameplay@vehicles@car@align@suv@default@rear_left@normal@narrow_door` |
+| Header counts | 2 clip(s), 3 animation(s) |
+| Structure | `structurally complete`, `native page layout`, no decoder issue |
+| Clip list | `pack:/walk_right_rf_90.clip` with `1.833 s`, `Path`, 3 bindings, 3 sampleable |
+
+The clip list must populate before any binding is selected. Selecting a clip
+decodes nothing.
+
+### Binding selection is explicit
+
+Select `pack:/walk_right_rf_90.clip`. The `BINDINGS` list shows three rows, none
+of them selected, because a clip with several bindings does not pick one:
+
+| Binding | Stored interval | Rate | Clip duration |
+| ------- | --------------- | ---- | ------------- |
+| 0 | 2.866667 to 4.700000 s | 1.000000 | 1.833333 s |
+| 1 | 2.933333 to 4.800000 s | 1.018182 | 1.833333 s |
+| 2 | 3.000000 to 4.900000 s | 1.036364 | 1.833333 s |
+
+The second line of each row names the source record as `key 0x<key> at +0x<offset>`,
+so two bindings that share a key are still distinguishable.
+
+Find a clip with exactly one sampleable binding in the same dictionary. It
+selects itself and the sidebar says `one sampleable binding, selected
+automatically`.
+
+### Source time against clip time
+
+Select binding 0. `SOURCE . BINDING 0` reports:
+
+```text
+4.700000 s at rate 1.000000 . 4.700000 s of clip time
+142 sample(s) . 0.033333 s apart . 30.000 Hz . 143 track(s) . 1 block(s)
+timing consistent . blocks [142]
+```
+
+The slice line under the binding list reports
+`source samples 86..=141` and `clip 1.833333 s`. Rate 1.0 makes source seconds
+and clip seconds numerically equal here; binding 1 and 2 do not, which is why
+both columns exist.
+
+### Track inspector
+
+`TRACKS . 143` lists every track. Its header says `143 shown` with an empty
+filter.
+
+| Check | Expected |
+| ----- | -------- |
+| Track rows | Index, channel name, channel key, target key, value shape |
+| Filter `bone rotation` | Only bone rotation rows |
+| Filter a bone name after attaching | The rows that drive that bone |
+| Selection | The footer reads `track <n> . stored source sample <i> at <t> s: <value>` |
+| Unknown channels | 48 rows carry a channel key that is not rotation or translation |
+
+### Attaching a target
+
+Leave the target empty first. The centre of the window says `Attach a model or
+skeleton to play this clip.` and the `BINDING` section stays empty. Clips,
+bindings, source timing and tracks remain readable.
+
+Type `packs.rpf!0x7966580C5FE53CBD.rpf!0xC9888B65009B33B7.zft` and press
+`Attach`. The attached line reads `ambient_femalebody.#ft . 596 bone(s) . 16
+root(s)`. The viewport shows the skeleton and no mesh.
+
+`BINDING` reports a partial result, which is expected on this pair:
+
+```text
+partial binding . 92 of 95 recognised skeletal track(s) resolved . 3 unresolved .
+2 distinct unresolved target(s) . 0 ambiguous
+143 track(s): 64 rotation, 31 translation, 48 unknown channel . 65 driven bone(s) .
+0 duplicate mapping(s)
+```
+
+`Detach` removes the skeleton and restores the authored rendering.
+
+### Playback controls and the clock
+
+With binding 0 selected and the model attached, the status line under the
+buttons reads:
+
+```text
+0.000 / 1.833 s . source 2.867 s . sample 86 . ready . stored . 1.00x
+```
+
+| Action | Expected |
+| ------ | -------- |
+| `Play` | The skeleton moves and the numbers advance; the state reads `playing` |
+| `Pause` | The numbers stop and stay where they were |
+| `Stop` | Back to `0.000 / 1.833 s . source 2.867 s . sample 86 . ready` |
+| End glyph | `1.833 / 1.833 s . source 4.700 s . sample 141` |
+| Start glyph | Back to sample 86 |
+| Right glyph from the start | Sample 87, one stored sample forward |
+| Left glyph at the start | Stays on sample 86 and shows no error |
+| `1x`, `2x`, `0.5x` | Speed changes and the playhead does not jump |
+| `Loop` off, play to the end | State becomes `ended` and the final pose stays |
+| `Loop` on, play past the end | The playhead wraps to near 0 and keeps playing |
+
+The clock derives its position from monotonic time. A window that is slow to
+redraw must still reach the same playhead for the same elapsed time, so comparing
+a 1x run with a 2x run over ten seconds is a fair check: the 2x run reaches the
+end and the 1x run gets halfway.
+
+### Stored and smooth
+
+With `Stored` selected, stepping and scrubbing land on the stored samples the
+`SOURCE` line counts. With `Smooth` selected the pose between two samples is
+interpolated and the status line says `smooth`. The two differ visibly at a
+frame boundary: select sample 86, then switch the rule, and the pose changes
+only where the interpolation is active.
+
+`Smooth` is a caller policy, not a native statement, and the panel says so.
+
+### Timeline
+
+Click the timeline at 25, 50 and 75 percent. The playhead and the sample number
+follow. Drag while playing: playback suspends during the drag and resumes from
+the released position. Drag while paused: it stays paused on release.
+
+With the 56 stored samples that binding 0 spans, the bar shows one tick per
+sample. A slice that spans more than 120 samples shows no ticks.
+
+### A second dictionary and the same key twice
+
+Open `anim.rpf!159!180` and select the binding whose source record is `0xDFC80BC1`
+at `+0x6BBB0`. `SOURCE` reports `1,023 sample(s)`, `147 track(s)`, two blocks
+`[512] [512]` and `timing consistent`. Scrubbing across the block join shows the
+pose that repeats there, which is the frame the decoder dropped.
+
+Open `anim.rpf!159!140` and select the binding whose source record is
+`0x0D936757`. `SOURCE` reports `522 sample(s)`, `6 track(s)` and blocks
+`[272] [251]`. The same dictionary also holds `0x71512ED9` as a 38-frame record,
+while `anim.rpf!159!180` holds that key as a 469-frame record at `+0x6B9F0`. Both
+load, and neither replaces the other: the window identifies a source by resource
+and record offset, never by key alone.
+
+### A skeleton that shares no bone with the clip
+
+Attach `levels.rpf!levels/americas/props/furniture/am_ornaments.rpf!0x0781E13426B493CF.zft`
+instead. The attached line reads `mint_peacock_taxidermy_01.#ft . 10 bone(s) . 4
+primitive(s)`.
+
+`BINDING` reports `no supported skeletal track resolves on this target` in the
+error colour, the count of resolved tracks is 0, and playback leaves the pose at
+the reference pose. Nothing is forced onto bone 0 and nothing is guessed from a
+name.
+
+### A motion dictionary is not playable
+
+Open `anim.rpf!2!0`. The window lists 2 clip(s), both with form `Motion`, 0
+animation(s), and no binding can be selected. The binding list says `This clip
+names no animation this build decodes.` instead of guessing at data the decoder
+does not locate.
+
+### The Model Viewer workflow
+
+Open `packs.rpf!0x7966580C5FE53CBD.rpf!0xC9888B65009B33B7.zft` in the Model
+Viewer and press `Animate`. The side panel gains an `ANIMATION` section with the
+same clip browser and the same playback panel, applied to the geometry already
+loaded.
+
+| Action | Expected |
+| ------ | -------- |
+| Select binding 0 | The 25-vertex proxy moves with the clip; no second decode of the model |
+| `Exit Animation` | The pose disappears and the authored rendering returns |
+| `Stop` | The playhead returns to the first sample; the pose stays |
+| Pose a bone while animated | The pose controls refuse with `An animation owns the pose. Exit Animation before posing manually.` |
+| `Hide Animation` | The section closes and the pose is removed |
+| Partial binding | The sentence `Partial binding: 92 of 95 recognised skeletal track(s) resolved.` shows under the section |
+| A model with no skeleton | The section says `This model carries no skeleton, so no native animation can pose it.` |
+
+### Lifecycle
+
+- Pause the playback and leave the window alone. The window does not resample
+  and does not request frames; the status numbers stay put.
+- Select a second clip while a slow binding decode is still running. The newer
+  selection wins and the playhead resets to the new clip start.
+- Close the Animation Viewer while a dictionary is loading. It closes at once
+  and no error appears.
+- Open and close the viewer ten times. No stale pose is applied to a later
+  target, and the process stays responsive.
 
 ## Where the paths come from
 
