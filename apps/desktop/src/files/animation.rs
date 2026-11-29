@@ -501,6 +501,173 @@ mod tests {
         assert!(distinct > 0, "the clip moved nothing");
     }
 
+    /// Every verified binding of the reference clip, through the desktop
+    /// session owner the viewers use.
+    ///
+    /// This is the path the playback panel runs: the dictionary loader, one
+    /// decoded source per binding, `AnimationSession::new` against the model
+    /// skeleton, and the sampled deltas a viewport receives.
+    #[test]
+    #[ignore = "requires LF_TEST_ANIMATION, LF_TEST_MODEL and LF_TEST_EXECUTABLE"]
+    fn every_reference_binding_binds_through_the_desktop_session() {
+        use std::sync::Arc;
+
+        use lforge_animation::ClipSlice;
+        use lforge_scene::Pose;
+        use crate::viewers::PlaybackCore;
+
+        let animation_path =
+            PathBuf::from(std::env::var("LF_TEST_ANIMATION").expect("LF_TEST_ANIMATION"));
+        let model_path = PathBuf::from(std::env::var("LF_TEST_MODEL").expect("LF_TEST_MODEL"));
+        let executable = std::env::var("LF_TEST_EXECUTABLE").expect("LF_TEST_EXECUTABLE");
+        let access = Access::with(Arc::new(
+            crate::files::Executable::open(Path::new(&executable)).expect("executable"),
+        ));
+        let cancel = AtomicBool::new(false);
+
+        let document = load_dictionary(&animation_path, &access, &cancel).expect("dictionary");
+        let clip = document
+            .dictionary
+            .clips
+            .iter()
+            .find(|clip| clip.name.as_deref() == Some("pack:/walk_right_rf_90.clip"))
+            .expect("the primary clip");
+        // Three sampleable bindings: the picker must not choose one.
+        let sampleable: Vec<usize> = clip
+            .bindings
+            .iter()
+            .enumerate()
+            .filter(|(_, binding)| binding.animation.is_some())
+            .map(|(slot, _)| slot)
+            .collect();
+        assert_eq!(sampleable, vec![0, 1, 2]);
+        assert_eq!(crate::viewers::solo_binding(&sampleable), None);
+
+        let model = crate::files::model::load_with_cancel(&model_path, &access, None, &cancel)
+            .expect("the reference model");
+        let skeleton = Arc::new(model.scene.skeleton.clone().expect("a skeleton"));
+        let reference_pose = Pose::reference(&skeleton);
+
+        let expected = [
+            (0usize, 86usize, 141usize),
+            (1, 44, 72),
+            (2, 30, 49),
+        ];
+        for (slot, first_sample, last_sample) in expected {
+            let binding = clip.bindings[slot];
+            let native = decode_source(
+                &animation_path,
+                &access,
+                &cancel,
+                binding.animation.expect("a source record"),
+                binding.animation_key,
+            )
+            .expect("the bound source");
+            let source = Arc::new(
+                lforge_animation::SourceAnimation::from_native(&native)
+                    .expect("a reusable source"),
+            );
+            let slice = ClipSlice::from_binding(&binding).expect("the binding's slice");
+            let interval = native.sample_interval().expect("a sample interval");
+            println!(
+                "binding {slot}: key {:#010x} at +{:#x}, rate {:.6}, clip {:.6} s, source {:.6} s, {} sample(s) {:.6} s apart, samples {}..={}",
+                binding.animation_key,
+                binding.animation.expect("a record"),
+                binding.rate,
+                binding.duration(),
+                native.duration,
+                native.frame_count,
+                interval,
+                first_sample,
+                last_sample
+            );
+
+            let mut core = PlaybackCore::new();
+            core.attach(skeleton.clone(), "ambient_femalebody.#ft".to_string());
+            core.set_clip(source, slice, format!("binding {slot}"))
+                .expect("the binding binds to this skeleton");
+
+            let (range, duration, bones, summary, start_pose) = {
+                let session = core.session().expect("a session");
+                (
+                    session.sample_range(),
+                    session.duration(),
+                    session.binding().bones.clone(),
+                    session.summary(),
+                    session.sample_at(0.0).expect("a direct sample").pose,
+                )
+            };
+            assert_eq!(range, first_sample..=last_sample);
+            assert!((duration - 1.833_333).abs() < 1e-5);
+            assert_eq!(summary.total_tracks, native.tracks.len());
+            if slot == 0 {
+                // The primary binding binds the 143-track animation the
+                // acceptance numbers describe.
+                assert_eq!(summary.resolved_skeletal_tracks, 92);
+                assert_eq!(summary.unresolved_skeletal_tracks, 3);
+                assert_eq!(summary.unknown_channel_tracks, 48);
+                assert_eq!(summary.unique_driven_bones, 65);
+                assert!(summary.partial());
+            }
+
+            // The playhead starts on the first stored sample of the slice.
+            core.resample().expect("a frame");
+            let first = core.sample().expect("a sample").clone();
+            assert_eq!(first.source_sample, first_sample);
+            assert!((first.clip_time - 0.0).abs() < 1e-6);
+            assert_eq!(first.applied.len(), native.tracks.len());
+            println!(
+                "  summary: {} track(s), {} rotation, {} translation, {} unknown, {} resolved, {} driven bone(s), {} applied at the first sample",
+                summary.total_tracks,
+                summary.rotation_tracks,
+                summary.translation_tracks,
+                summary.unknown_channel_tracks,
+                summary.resolved_skeletal_tracks,
+                summary.unique_driven_bones,
+                first.applied.iter().filter(|delta| delta.is_some()).count()
+            );
+
+            // The pose the viewport receives carries that exact delta.
+            if summary.supported() {
+                assert!(
+                    first.applied.iter().any(Option::is_some),
+                    "binding {slot} resolved tracks but applied none"
+                );
+                assert_ne!(
+                    start_pose, reference_pose,
+                    "binding {slot} left the pose at rest"
+                );
+                let (track, delta) = first
+                    .applied
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, delta)| delta.map(|delta| (index, delta)))
+                    .expect("an applied delta");
+                let bone_index = bones[track].expect("a resolved bone");
+                assert_eq!(start_pose.delta(bone_index), Some(delta));
+            } else {
+                // A binding that resolves nothing is still valid data; it must
+                // leave the pose at the reference pose rather than force a bone.
+                assert!(first.applied.iter().all(Option::is_none));
+                assert!(start_pose.is_reference());
+            }
+
+            // The endpoint is the last stored sample, reached by the binding's
+            // own rate and not by a rounded duration.
+            core.seek(0.0, duration);
+            core.resample().expect("an endpoint frame");
+            let last = core.sample().expect("a sample").clone();
+            assert_eq!(last.source_sample, last_sample);
+            let expected_source = binding.start_time + duration * binding.rate;
+            assert!(
+                (last.source_time - expected_source).abs() < 1e-3,
+                "binding {slot}: {} against {expected_source}",
+                last.source_time
+            );
+            assert!(interval > 0.0);
+        }
+    }
+
     /// The other verified resources, through the same loader.
     ///
     /// ```text
