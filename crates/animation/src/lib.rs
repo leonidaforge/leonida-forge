@@ -53,6 +53,8 @@ const QUATERNION_TOLERANCE: f32 = 0.05;
 /// sampled bindings align exactly; the slack only absorbs the stored `f32`
 /// division.
 const SLICE_INDEX_TOLERANCE: f32 = 1e-3;
+/// Time slack for the same comparison, in seconds.
+const SLICE_TIME_TOLERANCE: f32 = 1e-4;
 
 /// Why a decoded source animation or a slice of one is unusable.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -382,6 +384,9 @@ impl ClipSlice {
     }
 
     /// The stored sample indices this slice covers, inclusive.
+    ///
+    /// An interval that reaches outside the source animation is rejected rather
+    /// than clamped: clamping would report a sample the binding never named.
     pub fn sample_range(
         &self,
         source: &SourceAnimation,
@@ -389,16 +394,43 @@ impl ClipSlice {
         let interval = source.interval().ok_or_else(|| ClipError::EmptySlice {
             detail: "the source animation has no usable sample interval".to_string(),
         })?;
-        let last_sample = source.sample_count().saturating_sub(1) as f32;
-        let first = (self.source_start / interval - SLICE_INDEX_TOLERANCE).ceil();
-        let last = (self.source_end / interval + SLICE_INDEX_TOLERANCE).floor();
-        if !first.is_finite() || !last.is_finite() || first < 0.0 || last < 0.0 {
+        let count = source.sample_count();
+        if count == 0 || source.duration <= 0.0 {
             return Err(ClipError::EmptySlice {
+                detail: "the source animation holds no sample".to_string(),
+            });
+        }
+        let duration = source.duration;
+        if self.source_start < -SLICE_TIME_TOLERANCE
+            || self.source_end > duration + SLICE_TIME_TOLERANCE
+        {
+            return Err(ClipError::Slice {
+                detail: format!(
+                    "interval {:.6}..{:.6} s is outside the source's 0..{duration:.6} s",
+                    self.source_start, self.source_end
+                ),
+            });
+        }
+        let last_sample = (count - 1) as f32;
+        let first = (self.source_start / interval - SLICE_INDEX_TOLERANCE)
+            .ceil()
+            .max(0.0);
+        let last = (self.source_end / interval + SLICE_INDEX_TOLERANCE).floor();
+        if !first.is_finite() || !last.is_finite() {
+            return Err(ClipError::Slice {
                 detail: format!("indices {first}..{last}"),
             });
         }
-        let first = (first as usize).min(last_sample as usize);
-        let last = (last as usize).min(last_sample as usize);
+        let first = first as usize;
+        let last = last as usize;
+        if last > last_sample as usize {
+            return Err(ClipError::Slice {
+                detail: format!(
+                    "the interval ends after the last stored sample {}",
+                    last_sample
+                ),
+            });
+        }
         if first > last {
             return Err(ClipError::EmptySlice {
                 detail: format!("the slice covers no sample of {last_sample}"),

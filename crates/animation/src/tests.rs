@@ -507,6 +507,31 @@ fn a_slice_must_stay_inside_its_source() {
     let nudged = ClipSlice::new(0.300_001, 0.599_999, 1.0).unwrap();
     assert_eq!(nudged.sample_range(&clip), Ok(3..=6));
 
+    // An interval outside the source is rejected, not clamped to its edge.
+    assert!(matches!(
+        ClipSlice::new(0.7, 0.9, 1.0).unwrap().sample_range(&clip),
+        Err(ClipError::Slice { .. })
+    ));
+    assert!(matches!(
+        ClipSlice::new(0.9, 1.0, 1.0).unwrap().sample_range(&clip),
+        Err(ClipError::Slice { .. })
+    ));
+    assert!(matches!(
+        ClipSlice::new(-0.1, 0.2, 1.0).unwrap().sample_range(&clip),
+        Err(ClipError::Slice { .. })
+    ));
+    let skeleton_for_bounds = skeleton();
+    assert_eq!(
+        Sampler::new(
+            &clip,
+            ClipSlice::new(0.9, 1.0, 1.0).unwrap(),
+            &skeleton_for_bounds
+        )
+        .unwrap_err()
+        .to_string(),
+        "the clip slice is unusable: interval 0.900000..1.000000 s is outside the source's 0..0.800000 s"
+    );
+
     let skeleton = skeleton();
     let slice = ClipSlice::new(0.3, 0.6, 1.0).unwrap();
     let part = Sampler::new(&clip, slice, &skeleton).unwrap();
