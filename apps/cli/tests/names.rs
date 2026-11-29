@@ -15,6 +15,12 @@ fn json(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// A JSON value for an expected field. The module already has a `json`
+/// function, so the `json!` macro cannot be used here.
+fn v<T: Into<Value>>(value: T) -> Value {
+    value.into()
+}
+
 fn sample_archives(dir: &Path) {
     let asset = hash64(b"synthetic/asset");
     let readme = joaat(b"readme");
@@ -245,5 +251,129 @@ fn harvest_reports_transform_skips() {
             .unwrap()
             .keys()
             .any(|reason| reason.contains("transform"))
+    );
+}
+
+#[test]
+fn explains_each_variant_of_a_reference_and_the_rows_it_addresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = write_archive(temp.path(), "fixture.exe", &common::minimal_pe());
+    let key = joaat(b"include/doc.meta");
+    let archive = write_archive(
+        temp.path(),
+        "pack.rpf",
+        &assemble(
+            &[Spec {
+                payload: b"<SSetupData/>".to_vec(),
+                hash: Some(hash64(b"include/doc.meta")),
+                key: Some(key),
+                type_id: 255,
+                ..spec(&[])
+            }],
+            &[],
+        ),
+    );
+    let report = json(&lforge(&[
+        "debug",
+        "names",
+        "explain",
+        "$(root)/include/doc.meta",
+        "--archive",
+        archive.to_str().unwrap(),
+        "--exe",
+        executable.to_str().unwrap(),
+        "--json",
+    ]));
+    let reference = &report["references"][0];
+    assert_eq!(reference["reference"], v("$(root)/include/doc.meta"));
+    let variants = reference["variants"].as_array().unwrap();
+    let matched: Vec<&Value> = variants
+        .iter()
+        .filter(|variant| variant["status"] == v("matched"))
+        .collect();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0]["expansion"], v("root_expanded"));
+    assert_eq!(matched[0]["algorithm"], v("key32"));
+    assert_eq!(matched[0]["key"], v(format!("0x{key:08X}")));
+    assert_eq!(matched[0]["no_type_fallback"], v(true));
+    assert_eq!(matched[0]["rows"][0]["row"], v(0));
+}
+
+#[test]
+fn scans_xml_references_into_corroborated_rows_deterministically() {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = write_archive(temp.path(), "fixture.exe", &common::minimal_pe());
+    let key = joaat(b"include/doc.meta");
+    let document = br#"<?xml version="1.0" encoding="UTF-8"?>
+<CDataFileMgr__ContentDef>
+  <includedChangesets>
+    <Item platform="xbsx"><loadPath>$(root)/include/doc.meta</loadPath></Item>
+  </includedChangesets>
+</CDataFileMgr__ContentDef>
+"#;
+    let archive = write_archive(
+        temp.path(),
+        "pack.rpf",
+        &assemble(
+            &[
+                Spec {
+                    payload: document.to_vec(),
+                    hash: Some(hash64(b"content")),
+                    type_id: 255,
+                    ..spec(&[])
+                },
+                Spec {
+                    payload: b"x".to_vec(),
+                    hash: Some(hash64(b"include/doc.meta")),
+                    key: Some(key),
+                    type_id: 255,
+                    ..spec(&[])
+                },
+            ],
+            &[],
+        ),
+    );
+    let first = temp.path().join("first.jsonl");
+    let second = temp.path().join("second.jsonl");
+    let run = |output: &Path| {
+        json(&lforge(&[
+            "debug",
+            "names",
+            "references",
+            "--archive",
+            archive.to_str().unwrap(),
+            "--exe",
+            executable.to_str().unwrap(),
+            "--output",
+            output.to_str().unwrap(),
+            "--json",
+        ]))
+    };
+    let report = run(&first);
+    assert_eq!(report["documents_parsed"], v(1));
+    assert_eq!(report["references"], v(1));
+    assert_eq!(report["matched"], v(1));
+    assert_eq!(report["matched_rows"], v(1));
+    assert_eq!(report["newly_resolved_rows"], v(1));
+    assert_eq!(report["corroborated_rows"], v(1));
+    assert_eq!(report["single_column_rows"], v(0));
+    assert_eq!(report["hash_collisions"], v(0));
+    assert_eq!(report["ambiguous_references"], v(0));
+    assert_eq!(report["conflicting"], v(0));
+    assert_eq!(report["conflicting_rows"], v(0));
+    assert_eq!(report["no_type_variants"], v(1));
+
+    let text = std::fs::read_to_string(&first).unwrap();
+    let record: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(record["status"], v("matched"));
+    assert_eq!(record["platform"], v("xbsx"));
+    assert_eq!(record["matches"][0]["rows"][0]["columns"], v("both"));
+    assert_eq!(record["matches"][0]["no_type_fallback"], v(true));
+
+    let again = run(&second);
+    assert_eq!(report, again);
+    assert_eq!(
+        std::fs::read(&first).unwrap(),
+        std::fs::read(&second).unwrap()
     );
 }

@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn labels_use_the_file_name() {
-        assert_eq!(label(Path::new("D:/GTA VI/levels.rpf")), "levels.rpf");
+        assert_eq!(label(Path::new("D:/synthetic/levels.rpf")), "levels.rpf");
         assert_eq!(label(Path::new("core_bvh4.rpf")), "core_bvh4.rpf");
     }
 

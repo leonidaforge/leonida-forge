@@ -48,6 +48,14 @@ pushed.
   type, without indexing the archive.
 - Index native hashes, harvest candidate strings from readable payloads and the
   local executable, and export validated LUT files with `lforge debug names`.
+- Explain one textual reference with `lforge debug names explain` and scan the
+  XML payloads of archives with `lforge debug names references`. Both report the
+  bounded variants of a reference, the engine key each resolves to, and the
+  rows it addresses; a scan record names the source archive and row, the element
+  and attribute, the platform, whether the no-type fallback was used, and
+  whether the matched row is corroborated by both stored columns. A path found
+  in several archives is reported as a repeated occurrence, apart from a genuine
+  key collision within one archive.
 - List, search and export deterministic manifests of authenticated native rows
   with `lforge archive ls`, `search` and `manifest`. Revalidate the bundled LUTs
   and compare them with a Research checkout with `lforge debug names audit`.

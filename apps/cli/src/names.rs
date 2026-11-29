@@ -136,7 +136,7 @@ pub enum Command {
         archive: Option<PathBuf>,
         /// The executable to recognize the metadata key provider in, when the
         /// archive's metadata is processed
-        #[arg(long, requires = "archive")]
+        #[arg(long = "exe", value_name = "PATH", requires = "archive")]
         executable: Option<PathBuf>,
         /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32]
         #[arg(long = "extension", value_parser = metadata::parse_extension)]
@@ -153,7 +153,7 @@ pub enum Command {
         #[arg(long = "archive", required = true)]
         archives: Vec<PathBuf>,
         /// The executable that authenticates processed metadata
-        #[arg(long)]
+        #[arg(long = "exe", value_name = "PATH")]
         executable: PathBuf,
         /// Where to write the JSONL reference report
         #[arg(long)]
