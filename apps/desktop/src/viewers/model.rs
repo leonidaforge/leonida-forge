@@ -678,19 +678,7 @@ impl ModelViewer {
                     } else {
                         theme::ERROR
                     }))
-                    .child(if !summary.supported() {
-                        "No recognised skeletal track resolves on this skeleton.".to_string()
-                    } else if summary.partial() {
-                        format!(
-                            "Partial binding: {} of {} recognised skeletal track(s) resolved.",
-                            summary.resolved_skeletal_tracks, summary.recognised_skeletal_tracks
-                        )
-                    } else {
-                        format!(
-                            "Complete binding: {} recognised skeletal track(s) resolved.",
-                            summary.resolved_skeletal_tracks
-                        )
-                    }),
+                    .child(super::binding_sentence(&summary)),
             );
         }
         section.into_any_element()

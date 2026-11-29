@@ -172,6 +172,46 @@ impl MemberSelection {
     }
 }
 
+/// Which member the window's animation state belongs to.
+///
+/// One window attaches one animation session at a time, and that session is
+/// bound to the skeleton of the member it was built for. The generation is
+/// bumped whenever the ownership changes, so a selection synchronised for the
+/// previous member cannot be applied to its replacement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemberAnimation {
+    member: Option<usize>,
+    generation: u64,
+}
+
+impl MemberAnimation {
+    /// Records the member the playback panel is attached to.
+    pub fn own(&mut self, member: usize) -> u64 {
+        self.member = Some(member);
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    /// Ends the session and invalidates every result of the previous member.
+    pub fn release(&mut self) {
+        self.member = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Whether `generation` still belongs to `member`.
+    pub fn holds(&self, member: usize, generation: u64) -> bool {
+        self.member == Some(member) && self.generation == generation
+    }
+
+    pub fn member(&self) -> Option<usize> {
+        self.member
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
 pub struct DictionaryViewer {
     name: String,
     state: State,
@@ -185,6 +225,16 @@ pub struct DictionaryViewer {
     bones_scroll: UniformListScrollHandle,
     bone_filter: Entity<ui::text_field::TextField>,
     list_scroll: UniformListScrollHandle,
+    /// Whether the animation workflow is open in this window.
+    animation_open: bool,
+    animation_picker: Entity<super::AnimationPicker>,
+    animation_panel: Entity<super::PlaybackPanel>,
+    /// The picker generation the panel was last synchronised with.
+    animation_synced: Option<u64>,
+    /// The member, and its generation, the synchronised clip belongs to.
+    animation_member: Option<(usize, u64)>,
+    /// The member the animation state belongs to.
+    animation_owner: MemberAnimation,
     path: PathBuf,
     access: Access,
     gta_root: Option<PathBuf>,
@@ -217,6 +267,15 @@ impl DictionaryViewer {
         let bone_filter =
             cx.new(|cx| ui::text_field::TextField::new("Filter bones, indices, keys", cx));
         cx.observe(&bone_filter, |_, _, cx| cx.notify()).detach();
+        let animation_picker =
+            cx.new(|cx| super::AnimationPicker::new(access.clone(), gta_root.clone(), false, cx));
+        let animation_panel = cx.new(|_| super::PlaybackPanel::new());
+        cx.observe(&animation_picker, |this, _, cx| {
+            this.sync_animation(cx);
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&animation_panel, |_, _, cx| cx.notify()).detach();
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
@@ -251,6 +310,12 @@ impl DictionaryViewer {
             bones_scroll: UniformListScrollHandle::new(),
             bone_filter,
             list_scroll: UniformListScrollHandle::new(),
+            animation_open: false,
+            animation_picker,
+            animation_panel,
+            animation_synced: None,
+            animation_member: None,
+            animation_owner: MemberAnimation::default(),
             path,
             access,
             gta_root,
@@ -327,6 +392,13 @@ impl DictionaryViewer {
         if !self.selection.accept(generation) {
             // A newer selection is already pending, or the window closed.
             return;
+        }
+        // A new member has its own skeleton. The previous member's animation
+        // session, binding diagnostics and picker selection end here, before
+        // anything of the replacement member exists, so no stale pose can
+        // reach a sampler bound to the old bones.
+        if self.animation_synced.is_some() || self.animation_panel.read(cx).has_clip() {
+            self.reset_animation(cx);
         }
         match loaded {
             Ok(loaded) => {
@@ -435,12 +507,212 @@ impl DictionaryViewer {
                     summary,
                     diagnostics,
                 };
+                // The animation workflow follows the member: a target that
+                // changed under it would bind one member's clip to another
+                // member's skeleton.
+                if self.animation_open {
+                    self.attach_animation(cx);
+                }
             }
             Err(reason) => {
                 self.member = MemberLoad::Failed(reason);
             }
         }
         cx.notify();
+    }
+
+    /// Attaches the shared playback panel to the displayed member.
+    fn attach_animation(&mut self, cx: &mut Context<Self>) {
+        let MemberLoad::Ready {
+            viewport, summary, ..
+        } = &self.member
+        else {
+            return;
+        };
+        let viewport = viewport.clone();
+        let Some(skeleton) = viewport.read(cx).skeleton().cloned() else {
+            return;
+        };
+        let name = format!("member {} {}", summary.index, summary.name);
+        self.animation_owner.own(summary.index);
+        self.animation_panel.clone().update(cx, |panel, cx| {
+            panel.attach(viewport, Arc::new(skeleton), name, cx)
+        });
+        self.animation_synced = None;
+        self.sync_animation(cx);
+    }
+
+    /// Ends the member's animation: the pose, the session and the selection.
+    fn reset_animation(&mut self, cx: &mut Context<Self>) {
+        self.animation_owner.release();
+        self.animation_member = None;
+        self.animation_picker
+            .clone()
+            .update(cx, |picker, cx| picker.clear_selection(cx));
+        self.animation_panel
+            .clone()
+            .update(cx, |panel, cx| panel.clear_clip(cx));
+        self.animation_panel
+            .clone()
+            .update(cx, |panel, cx| panel.detach(cx));
+        self.animation_synced = None;
+    }
+
+    /// Closes the animation workflow and returns the member to its authored
+    /// state.
+    fn exit_animation(&mut self, cx: &mut Context<Self>) {
+        self.reset_animation(cx);
+        self.animation_open = false;
+        cx.notify();
+    }
+
+    /// Moves the picker's decoded selection into the playback panel.
+    ///
+    /// A new generation replaces the previous clip: the panel pauses, resets
+    /// the playhead to the new clip start and displays its first valid pose.
+    fn sync_animation(&mut self, cx: &mut Context<Self>) {
+        // A selection is only applied to the member the panel is attached to.
+        // A member that is still loading owns no session, so the clip waits in
+        // the picker rather than binding to the previous member's bones.
+        let owner = self.animation_owner.member();
+        let selection = self.animation_picker.read(cx).selection().map(|selection| {
+            (
+                selection.source.clone(),
+                selection.slice,
+                selection.label.clone(),
+                selection.generation,
+            )
+        });
+        match selection {
+            Some((source, slice, label, generation)) => {
+                let Some(member) = owner else {
+                    return;
+                };
+                // A clip synchronised for a member that has since been replaced
+                // belongs to no session and is dropped rather than rebound.
+                if let Some((previous, previous_generation)) = self.animation_member
+                    && !self
+                        .animation_owner
+                        .holds(previous, previous_generation)
+                {
+                    self.animation_member = None;
+                    self.animation_synced = None;
+                    return;
+                }
+                if self.animation_synced == Some(generation) {
+                    return;
+                }
+                self.animation_synced = Some(generation);
+                self.animation_member = Some((member, self.animation_owner.generation()));
+                if let Err(err) = self
+                    .animation_panel
+                    .clone()
+                    .update(cx, |panel, cx| panel.set_clip(source, slice, label, cx))
+                {
+                    log::warn!("dictionary member clip rejected: {err}");
+                }
+            }
+            None => {
+                if self.animation_synced.is_some() {
+                    self.animation_synced = None;
+                    self.animation_panel
+                        .clone()
+                        .update(cx, |panel, cx| panel.clear_clip(cx));
+                }
+            }
+        }
+    }
+
+    /// Timing, binding diagnostics and the transport for the displayed member.
+    fn animation_section(&self, cx: &Context<Self>) -> gpui::AnyElement {
+        if !self.animation_open {
+            return div().into_any_element();
+        }
+        let MemberLoad::Ready { viewport, .. } = &self.member else {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(animation_heading())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("Select a member to animate it."),
+                )
+                .into_any_element();
+        };
+        if viewport.read(cx).skeleton().is_none() {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(theme::BORDER))
+                .child(animation_heading())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child("This member carries no skeleton, so no native animation can pose it. The member stays inspectable as a static model."),
+                )
+                .into_any_element();
+        }
+        let summary = self
+            .animation_panel
+            .read(cx)
+            .session()
+            .map(|session| session.summary());
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(theme::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_3()
+                    .pt_2()
+                    .child(animation_heading())
+                    .child(
+                        ui::small_button("dictionary-animation-exit", "Exit Animation")
+                            .when(!self.animation_panel.read(cx).has_clip(), |el| {
+                                el.text_color(rgb(theme::TEXT_DISABLED))
+                            })
+                            .when(self.animation_panel.read(cx).has_clip(), |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.reset_animation(cx);
+                                    cx.notify();
+                                }))
+                            }),
+                    ),
+            )
+            .child(self.animation_picker.clone())
+            .child(self.animation_panel.clone());
+        if let Some(summary) = summary {
+            section = section.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(if summary.supported() {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::ERROR
+                    }))
+                    .child(super::binding_sentence(&summary)),
+            );
+        }
+        section.into_any_element()
     }
 
     /// The member indices the filter leaves visible.
@@ -521,6 +793,27 @@ impl DictionaryViewer {
                             viewport
                                 .clone()
                                 .update(cx, |viewport, cx| viewport.toggle_skeleton(cx));
+                        }
+                    }))
+                })
+            })
+            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(rgb(theme::BORDER)))
+            .child({
+                let ready = matches!(&self.member, MemberLoad::Ready { .. });
+                let open = self.animation_open;
+                ui::button(
+                    "dictionary-animation-toggle",
+                    if open { "Hide Animation" } else { "Animate" },
+                )
+                .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                .when(ready, |el| {
+                    el.on_click(cx.listener(move |this, _, _, cx| {
+                        if open {
+                            this.exit_animation(cx);
+                        } else {
+                            this.animation_open = true;
+                            this.attach_animation(cx);
+                            cx.notify();
                         }
                     }))
                 })
@@ -723,6 +1016,7 @@ impl DictionaryViewer {
             .border_l_1()
             .border_color(rgb(theme::BORDER));
         panel = panel.child(self.skeleton_section(cx));
+        panel = panel.child(self.animation_section(cx));
         panel
             .child(
                 div()
@@ -1052,8 +1346,16 @@ fn dictionary_diagnostics(info: &lforge_model::DictionaryInfo, exact_layout: boo
     lines
 }
 
-fn format_count(value: usize) -> String {
-    let digits = value.to_string();
+/// The heading every state of the animation section uses.
+fn animation_heading() -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child("ANIMATION")
+}
+
+fn format_count(value: usize) -> String {    let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, character) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
@@ -1204,8 +1506,44 @@ mod tests {
     }
 
     #[test]
-    fn counts_are_grouped_for_display() {
-        assert_eq!(format_count(0), "0");
+    fn an_animation_belongs_to_the_member_it_was_attached_to() {
+        let mut owner = MemberAnimation::default();
+        assert_eq!(owner.member(), None);
+        let generation = owner.own(3);
+        assert_eq!(owner.member(), Some(3));
+        assert!(owner.holds(3, generation));
+        assert!(!owner.holds(3, generation.wrapping_add(1)));
+        assert!(!owner.holds(4, generation));
+    }
+
+    #[test]
+    fn replacing_the_member_invalidates_the_previous_generation() {
+        let mut owner = MemberAnimation::default();
+        let first = owner.own(0);
+        let second = owner.own(1);
+        assert_ne!(first, second);
+        assert!(!owner.holds(0, first), "the replaced member owns nothing");
+        assert!(owner.holds(1, second));
+    }
+
+    #[test]
+    fn releasing_the_animation_invalidates_the_generation_it_held() {
+        let mut owner = MemberAnimation::default();
+        let generation = owner.own(2);
+        owner.release();
+        assert_eq!(owner.member(), None);
+        assert!(
+            !owner.holds(2, generation),
+            "a released session keeps no ownership"
+        );
+        // A later attachment is a new generation, never the released one.
+        let next = owner.own(2);
+        assert_ne!(next, generation);
+        assert!(owner.holds(2, next));
+    }
+
+    #[test]
+    fn counts_are_grouped_for_display() {        assert_eq!(format_count(0), "0");
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1000), "1,000");
         assert_eq!(format_count(12_480), "12,480");
