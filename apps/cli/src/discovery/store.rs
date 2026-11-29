@@ -959,9 +959,7 @@ impl Store {
         .map_err(|err| format!("cannot reopen the archive: {err}"))?;
         let done = {
             let mut query = tx
-                .prepare(
-                    "SELECT ordinal FROM entry WHERE archive = ?1 AND status = ?2",
-                )
+                .prepare("SELECT ordinal FROM entry WHERE archive = ?1 AND status = ?2")
                 .map_err(|err| format!("cannot prepare the entry lookup: {err}"))?;
             let rows = query
                 .query_map(params![id, status::SCANNED], |row| row.get::<_, i64>(0))

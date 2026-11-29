@@ -315,7 +315,10 @@ fn a_flush_writes_each_text_once_and_keeps_its_key() {
     store
         .add_batch(
             entry,
-            &[text("levels/props/a.rpf", "value"), text("levels/props/a.rpf", "value")],
+            &[
+                text("levels/props/a.rpf", "value"),
+                text("levels/props/a.rpf", "value"),
+            ],
             &[stored(key)],
         )
         .unwrap();
