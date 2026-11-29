@@ -178,6 +178,13 @@ clip stores a near-identity root rotation, and the delta then turns the body by
 two animations therefore agree with the absolute-local reading and exclude the
 relative one.
 
+Three animations were sampled against that skeleton: `0xDFC80BC1` at `+0xA0C0`
+of `0x559D556C608E3C24.zcd`, `0x0D936757` at `+0xA6F80` of
+`0x199559D08BBFEF52.zcd` and `0x71512ED9` at `+0x6B9F0` of
+`0xBC48F896691FA193.zcd`. The research repository lists them with their
+selectors and counts under `formats/animations/`, because a key alone does not
+identify an animation.
+
 ## `.zpm` motion clips
 
 A `.zpm` dictionary stores `.motion` clips whose record keeps a key where a
@@ -231,9 +238,12 @@ knows the exact boundary.
 ## Verification
 
 The decoded samples are checked against a second implementation of the same
-format notes (`probe_anim.py` in the analysis tree, which reads blocks, the
-index table and every channel class independently of the Rust code) rather than
-against the Rust decoder alone:
+format notes rather than against the Rust decoder alone. That reader is
+`tools/animations/` in the research repository: it decodes blocks, the index
+table and every channel class in Python, stitches blocks itself, and shares no
+code with this workspace. `animation-consumer --dump-samples` writes every stored
+sample of a source timeline, and the Python checker compares it component by
+component:
 
 | Animation | Samples | Tracks | Components compared | Worst deviation |
 | --------- | ------- | ------ | ------------------- | --------------- |
@@ -244,9 +254,12 @@ The only components above 1e-05 are reconstructed fourth quaternion components
 near zero, where `sqrt(1 - x^2 - y^2 - z^2)` is ill-conditioned: the largest
 such component shifts the orientation by 0.0026 degrees. Bone rotation channels
 show no consecutive step above 90 degrees on the 142-frame animation (largest
-53.99 degrees at 30 Hz). The 1,023-frame animation jumps at ten indices, all
-multiples of 93 of its eleven equal segments, which is its own take-bank
-structure rather than decode noise.
+53.99 degrees at 30 Hz). The 1,023-frame animation jumps on six rotation tracks
+at ten indices, all multiples of 93 of its 1,023 samples. Eleven segments of one
+take bank is the cheapest reading of that pattern; no stored field names a
+segment, so it stays an interpretation. The source timeline is delivered whole,
+without segments, offsets or smoothing, and a caller that samples across one of
+those indices gets the snap.
 
 ## Current scope
 
