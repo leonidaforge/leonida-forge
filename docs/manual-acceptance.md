@@ -621,9 +621,9 @@ technical fallback; nothing here needs them or a extracted file.
 
 | Item | Value |
 | ---- | ----- |
-| Revision | `6ff1f99` |
+| Revision | `00c745c` |
 | Executable | `E:\source\leonidaforge\worktrees\animation-viewer-playback\leonida-forge\target\release\leonida-forge.exe` |
-| SHA-256 | `DB674B155C404C7A36163E4E8BDC5C46127D374470FEA8F4638672D3E3EE3AD3` |
+| SHA-256 | `F9D37C0DAD685DC8A4513DC1EF8D739CE91D1BE879EF058EA3A23E88C38BD853` |
 | Size | 28,526,592 bytes |
 | Build | `cargo build --release -p lforge-desktop` from that worktree |
 | Game root | `D:\GTA VI`, read only |
