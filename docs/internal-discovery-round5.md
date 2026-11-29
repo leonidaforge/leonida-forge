@@ -68,7 +68,12 @@ archive path namespaces, and a 32-bit metadata word is not a path key.
 ## Reporting
 
 - Active time was counted twice: each archive added its own elapsed time and
-  the invocation added the whole run again. One measurement per invocation now.
+  the invocation added the whole run again. One measurement per invocation now,
+  recorded after each source so an interval is added once and a killed run
+  still reports the time it worked.
+- Root status was written only at the end of an invocation, so a killed run
+  left every root `pending`. Each root now carries the outcome of its own scan
+  as soon as it has one.
 - `status` reads every counter inside one transaction, so a commit from a live
   writer cannot make two counters disagree.
 - One inventory row per root file, written before anything is scanned, so a
@@ -165,3 +170,25 @@ must not do.
 
 Verified: the guard reports the live process, and a start against a throwaway
 state writes one valid JSON document and exits `complete`.
+
+Three pieces, and each exists for a reason a failure taught:
+
+| Piece | Role |
+| ----- | ---- |
+| `reports\run-installation.ps1` | builds the command, refuses a duplicate writer, prints the exact command line before running it |
+| `reports\run-installation.cmd` | runs the script with both streams captured, so the scheduler's task is the scan rather than its orphaned parent |
+| scheduled task `lforge-discovery` | owns the process, so terminal cleanup cannot reach it |
+
+Two launcher defects cost a run each, and both are worth remembering.
+
+- A scan started under the terminal that launched it dies when that terminal
+  is cleaned up, with no message and no summary. Hence the scheduled task.
+- Hand-quoting the arguments broke the baseline. PowerShell keeps a written
+  quote pair on a token that contains a space and re-escapes it on one that
+  does not, so `"C:\...\baseline-c24095f"` reached the binary with the quote
+  characters in the value and the baseline was rejected as "not a directory
+  holding rpf9-*.lut files". Arguments are passed as plain values now, and
+  PowerShell quotes the native command line itself.
+
+The script prints the command line before running it, so this class of defect
+is one look at the log away instead of invisible.
