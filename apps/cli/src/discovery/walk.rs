@@ -110,6 +110,9 @@ pub struct Progress {
     pub nested_archives: u64,
     pub entries: u64,
     pub bytes: u64,
+    /// Byte runs this invocation excluded for being shorter than the scanner's
+    /// minimum length. They were never candidates.
+    pub excluded_short: u64,
     pub current_archive: String,
 }
 
@@ -424,6 +427,7 @@ impl<'a> Walker<'a> {
                 Ok(Some(found)) => {
                     bytes += found.bytes;
                     self.progress.bytes += found.bytes;
+                    self.progress.excluded_short += found.excluded_short;
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,
@@ -546,6 +550,7 @@ impl<'a> Walker<'a> {
         match outcome {
             Ok(Some(found)) => {
                 self.progress.bytes += found.bytes;
+                self.progress.excluded_short += found.excluded_short;
                 self.store.finish_entry(
                     entry_id,
                     status::SCANNED,
@@ -719,6 +724,7 @@ impl<'a> Walker<'a> {
                 (Some(outcome), _) => {
                     bytes += outcome.bytes;
                     self.progress.bytes += outcome.bytes;
+                    self.progress.excluded_short += outcome.excluded_short;
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,
@@ -943,6 +949,7 @@ impl<'a> Walker<'a> {
                 Ok(Some(found)) => {
                     bytes += found.bytes;
                     self.progress.bytes += found.bytes;
+                    self.progress.excluded_short += found.excluded_short;
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,

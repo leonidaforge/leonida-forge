@@ -13,9 +13,12 @@
 //! comparing it with a stored key is what does.
 //!
 //! Only text shaped like a name or a path is kept, and only ASCII text: a run of
-//! bytes that happens to decode as letters is not evidence. The count of runs
-//! the shape policy rejected is reported per payload, so the exclusion is
-//! visible rather than silent.
+//! bytes that happens to decode as letters is not evidence. Two counts make the
+//! exclusions visible rather than silent. `excluded_short` is the number of
+//! sequences shorter than the configured minimum: the length limit excluded
+//! them, which is a limit and not a rejection. `rejected` is the number of
+//! sequences at least that long that failed the shape rule or were not ASCII:
+//! those were plausible and were filtered out.
 //!
 //! CDATA content is extracted, but `roxmltree` reports it as a text node, so
 //! [`Origin::Text`] covers both and the distinction is not preserved.
@@ -166,8 +169,13 @@ pub struct Extracted {
     pub warnings: Vec<String>,
     /// Set when `Limits::max_strings` cut the result short.
     pub truncated: bool,
-    /// Runs that failed [`candidate_shape`] or were not ASCII.
+    /// Sequences at least `Limits::min_len` bytes long that failed
+    /// [`candidate_shape`] or were not ASCII. A run shorter than the minimum is
+    /// counted in `excluded_short` instead, because the length limit excluded
+    /// it rather than a filter rejecting it.
     pub rejected: u64,
+    /// Sequences shorter than `Limits::min_len`, which were never candidates.
+    pub excluded_short: u64,
 }
 
 /// Chooses a parser from the payload's leading bytes and its extension. The
@@ -259,6 +267,7 @@ pub struct Scanner {
     out: Vec<Candidate>,
     truncated: bool,
     rejected: u64,
+    excluded_short: u64,
 }
 
 impl Scanner {
@@ -273,6 +282,7 @@ impl Scanner {
             out: Vec::new(),
             truncated: false,
             rejected: 0,
+            excluded_short: 0,
         }
     }
 
@@ -301,9 +311,16 @@ impl Scanner {
         self.truncated
     }
 
-    /// Runs the shape policy rejected.
+    /// Sequences at least the minimum length that the shape policy rejected,
+    /// or that were not ASCII.
     pub fn rejected(&self) -> u64 {
         self.rejected
+    }
+
+    /// Sequences shorter than the configured minimum, which were never
+    /// candidates.
+    pub fn excluded_short(&self) -> u64 {
+        self.excluded_short
     }
 
     fn at_limit(&mut self) -> bool {
@@ -417,6 +434,10 @@ impl Scanner {
             self.truncated = true;
             return;
         }
+        if text.len() < self.limits.min_len {
+            self.excluded_short += 1;
+            return;
+        }
         if !acceptable(text, &self.limits) || !candidate_shape(text) {
             self.rejected += 1;
             return;
@@ -438,6 +459,7 @@ fn scan_whole(encoding: Encoding, bytes: &[u8], limits: Limits, out: &mut Extrac
     out.candidates.extend(scanner.drain());
     out.truncated |= scanner.truncated();
     out.rejected += scanner.rejected();
+    out.excluded_short += scanner.excluded_short();
 }
 
 /// Whether `text` is a candidate: long enough, printable and not a number.
@@ -874,6 +896,9 @@ impl Collector {
             return;
         }
         if !acceptable(text, &self.limits) {
+            // A parsed document's names are data, not scanned runs, so a name
+            // that is too short is still a rejection rather than an exclusion
+            // by length.
             self.rejected += 1;
             return;
         }

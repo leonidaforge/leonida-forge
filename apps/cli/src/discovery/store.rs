@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS run (
     active_seconds     REAL NOT NULL DEFAULT 0,
     pipeline           INTEGER NOT NULL DEFAULT 0,
     roots              TEXT NOT NULL DEFAULT '',
-    inventory_complete INTEGER NOT NULL DEFAULT 0
+    inventory_complete INTEGER NOT NULL DEFAULT 0,
+    excluded_short     INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS archive (
@@ -191,6 +192,9 @@ pub struct RunRow {
     pub pipeline: i64,
     pub roots: String,
     pub inventory_complete: bool,
+    /// Sequences shorter than the scanner's minimum length, which were never
+    /// candidates and are not counted as rejections.
+    pub excluded_short: u64,
 }
 
 /// One text candidate with the context it was found in.
@@ -358,7 +362,10 @@ pub struct Stats {
     pub hashes_by_method: BTreeMap<String, u64>,
     pub hashes_by_confidence: BTreeMap<String, u64>,
     pub strings: u64,
+    /// Byte runs at least the minimum length that the shape policy rejected.
     pub strings_rejected: u64,
+    /// Byte runs shorter than the minimum length, which were never candidates.
+    pub excluded_short: u64,
     pub path_like_strings: u64,
     pub matched_strings: u64,
     pub matches: u64,
@@ -690,6 +697,23 @@ impl Store {
             )
             .map_err(|err| format!("cannot record the active time: {err}"))?;
         self.run.active_seconds += seconds.max(0.0);
+        Ok(())
+    }
+
+    /// Records how many byte runs this invocation excluded for being shorter
+    /// than the scanner's minimum length. They were never candidates, so they
+    /// are a limit rather than a filter and are counted apart from rejections.
+    pub fn add_excluded_short(&mut self, count: u64) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.conn
+            .execute(
+                "UPDATE run SET excluded_short = excluded_short + ?1 WHERE id = ?2",
+                params![count as i64, self.run.id],
+            )
+            .map_err(|err| format!("cannot record the excluded runs: {err}"))?;
+        self.run.excluded_short += count;
         Ok(())
     }
 
@@ -1615,6 +1639,7 @@ impl Store {
             )
             .map(|value| value as u64)
             .map_err(|err| format!("cannot sum the rejected runs: {err}"))?;
+        stats.excluded_short = count("SELECT excluded_short FROM run WHERE id = ?1")?;
         stats.matches = count("SELECT COUNT(*) FROM match WHERE run = ?1")?;
         stats.matched_strings =
             count("SELECT COUNT(DISTINCT candidate) FROM match WHERE run = ?1")?;
@@ -2198,7 +2223,7 @@ fn ensure_hash_identity(conn: &Connection) -> Result<(), String> {
 fn find_unfinished(conn: &Connection) -> Result<Option<RunRow>, String> {
     conn.query_row(
         "SELECT id, root, started_at, finished_at, status, active_seconds, pipeline, roots, \
-         inventory_complete FROM run
+         inventory_complete, excluded_short FROM run
          WHERE finished_at IS NULL
          ORDER BY id DESC LIMIT 1",
         [],
@@ -2211,7 +2236,7 @@ fn find_unfinished(conn: &Connection) -> Result<Option<RunRow>, String> {
 fn latest_run(conn: &Connection) -> Result<Option<RunRow>, String> {
     conn.query_row(
         "SELECT id, root, started_at, finished_at, status, active_seconds, pipeline, roots, \
-         inventory_complete FROM run
+         inventory_complete, excluded_short FROM run
          ORDER BY id DESC LIMIT 1",
         [],
         read_run,
@@ -2231,6 +2256,7 @@ fn read_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRow> {
         pipeline: row.get(6)?,
         roots: row.get(7)?,
         inventory_complete: row.get::<_, i64>(8)? != 0,
+        excluded_short: row.get::<_, i64>(9)? as u64,
     })
 }
 
@@ -2251,6 +2277,7 @@ fn create_run(conn: &Connection, root: &str) -> Result<RunRow, String> {
         pipeline: PIPELINE_VERSION,
         roots: String::new(),
         inventory_complete: false,
+        excluded_short: 0,
     })
 }
 
@@ -2270,6 +2297,7 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         ("hash", "kind", "TEXT NOT NULL DEFAULT 'stored'"),
         ("match", "text", "TEXT NOT NULL DEFAULT ''"),
         ("entry", "rejected", "INTEGER NOT NULL DEFAULT 0"),
+        ("run", "excluded_short", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (table, column, declaration) in additions {
         if !has_column(conn, table, column)? {

@@ -108,8 +108,10 @@ pub struct Outcome {
     pub format: String,
     pub strings: u64,
     pub hashes: u64,
-    /// Runs that failed the candidate shape policy.
+    /// Runs at least the minimum length that the shape policy rejected.
     pub rejected: u64,
+    /// Sequences shorter than the minimum, which were never candidates.
+    pub excluded_short: u64,
     pub bytes: u64,
     /// Time spent in the format-aware extraction.
     pub extract_seconds: f64,
@@ -212,6 +214,7 @@ pub fn scan_input(
             strings,
             hashes,
             rejected: extracted.rejected,
+            excluded_short: extracted.excluded_short,
             bytes,
             extract_seconds,
             persist_seconds,
@@ -312,6 +315,7 @@ pub fn scan_input(
         strings,
         hashes: extra.len() as u64,
         rejected: scanner.rejected() + wide.rejected(),
+        excluded_short: scanner.excluded_short() + wide.excluded_short(),
         bytes,
         extract_seconds,
         persist_seconds,
@@ -423,6 +427,7 @@ fn scan_binary(
         strings,
         hashes,
         rejected: scanner.rejected() + wide.rejected(),
+        excluded_short: scanner.excluded_short() + wide.excluded_short(),
         bytes,
         extract_seconds,
         persist_seconds,
@@ -538,6 +543,13 @@ impl Wide {
             return 0;
         }
         self.scanners.iter().map(Scanner::rejected).sum()
+    }
+
+    fn excluded_short(&self) -> u64 {
+        if !self.active {
+            return 0;
+        }
+        self.scanners.iter().map(Scanner::excluded_short).sum()
     }
 }
 

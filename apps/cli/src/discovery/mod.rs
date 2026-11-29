@@ -471,6 +471,7 @@ fn scan(
     // elapsed time as well, which counted every nested archive twice.
     let active = started.elapsed().as_secs_f64();
     store.add_active(active)?;
+    store.add_excluded_short(progress.excluded_short)?;
     let stats = store.stats()?;
     let roots_complete = stats.roots == stats.roots_complete;
     let visited_everything = !cancelled
@@ -1356,6 +1357,7 @@ fn stats_json(stats: &Stats) -> Value {
             "path_like": stats.path_like_strings,
             "matched": stats.matched_strings,
             "rejected": stats.strings_rejected,
+            "excluded_short": stats.excluded_short,
         },
         "matches": {
             "records": stats.matches,
