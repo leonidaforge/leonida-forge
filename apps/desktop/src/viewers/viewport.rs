@@ -389,17 +389,14 @@ impl Viewport {
         let camera = OrbitCamera::framing(bounds, 1.0);
         let (responses, mut notifications) = ResponseQueue::new();
         let uploads = Arc::new(UploadCounters::default());
-        let (requests, status) = match spawn_render_thread(
-            scene.clone(),
-            responses.clone(),
-            uploads.clone(),
-        ) {
-            Ok(requests) => (Some(requests), RendererStatus::Starting),
-            Err(err) => (
-                None,
-                RendererStatus::Failed(format!("failed to start render thread: {err}")),
-            ),
-        };
+        let (requests, status) =
+            match spawn_render_thread(scene.clone(), responses.clone(), uploads.clone()) {
+                Ok(requests) => (Some(requests), RendererStatus::Starting),
+                Err(err) => (
+                    None,
+                    RendererStatus::Failed(format!("failed to start render thread: {err}")),
+                ),
+            };
 
         cx.spawn(async move |this, cx| {
             while notifications.next().await.is_some() {

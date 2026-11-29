@@ -512,9 +512,9 @@ mod tests {
     fn every_reference_binding_binds_through_the_desktop_session() {
         use std::sync::Arc;
 
+        use crate::viewers::PlaybackCore;
         use lforge_animation::ClipSlice;
         use lforge_scene::Pose;
-        use crate::viewers::PlaybackCore;
 
         let animation_path =
             PathBuf::from(std::env::var("LF_TEST_ANIMATION").expect("LF_TEST_ANIMATION"));
@@ -548,11 +548,7 @@ mod tests {
         let skeleton = Arc::new(model.scene.skeleton.clone().expect("a skeleton"));
         let reference_pose = Pose::reference(&skeleton);
 
-        let expected = [
-            (0usize, 86usize, 141usize),
-            (1, 44, 72),
-            (2, 30, 49),
-        ];
+        let expected = [(0usize, 86usize, 141usize), (1, 44, 72), (2, 30, 49)];
         for (slot, first_sample, last_sample) in expected {
             let binding = clip.bindings[slot];
             let native = decode_source(
@@ -564,8 +560,7 @@ mod tests {
             )
             .expect("the bound source");
             let source = Arc::new(
-                lforge_animation::SourceAnimation::from_native(&native)
-                    .expect("a reusable source"),
+                lforge_animation::SourceAnimation::from_native(&native).expect("a reusable source"),
             );
             let slice = ClipSlice::from_binding(&binding).expect("the binding's slice");
             let interval = native.sample_interval().expect("a sample interval");

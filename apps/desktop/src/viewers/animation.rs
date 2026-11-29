@@ -70,8 +70,14 @@ impl DisplayMode {
     /// keeps a mode switch from touching the pose, the clip or the playhead.
     pub fn calls(self) -> [(VisibilityTarget, bool); 2] {
         match self {
-            DisplayMode::SkeletonOnly => [(VisibilityTarget::Meshes, false), (VisibilityTarget::Skeleton, true)],
-            DisplayMode::Geometry => [(VisibilityTarget::Meshes, true), (VisibilityTarget::Skeleton, false)],
+            DisplayMode::SkeletonOnly => [
+                (VisibilityTarget::Meshes, false),
+                (VisibilityTarget::Skeleton, true),
+            ],
+            DisplayMode::Geometry => [
+                (VisibilityTarget::Meshes, true),
+                (VisibilityTarget::Skeleton, false),
+            ],
             DisplayMode::GeometryWithSkeleton => [
                 (VisibilityTarget::Meshes, true),
                 (VisibilityTarget::Skeleton, true),
@@ -396,9 +402,9 @@ impl AnimationViewer {
                     })
                     .when(!available, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                     .when(available, |el| {
-                        el.on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_display_mode(mode, cx)
-                        }))
+                        el.on_click(
+                            cx.listener(move |this, _, _, cx| this.set_display_mode(mode, cx)),
+                        )
                     }),
             );
         }

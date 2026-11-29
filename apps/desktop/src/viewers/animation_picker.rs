@@ -417,7 +417,9 @@ impl AnimationPicker {
         cx.spawn(async move |this, cx| {
             let result = decode.await;
             this.update(cx, |this, cx| {
-                this.finish_decode(generation, slot, at, key, rate, slice, clip_name, result, cx)
+                this.finish_decode(
+                    generation, slot, at, key, rate, slice, clip_name, result, cx,
+                )
             })
             .ok();
         })

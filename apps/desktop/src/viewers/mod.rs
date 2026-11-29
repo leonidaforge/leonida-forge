@@ -26,8 +26,8 @@ pub use bones::{BonePanel, BoneRow};
 pub use dictionary::DictionaryViewer;
 pub use image::ImageViewer;
 pub use model::ModelViewer;
-pub use playback_panel::{PlaybackPanel, binding_sentence};
 #[cfg(test)]
 pub use playback_panel::PlaybackCore;
+pub use playback_panel::{PlaybackPanel, binding_sentence};
 pub use pose::{PoseDisplay, PoseFrame};
 pub use renderer_demo::RendererDemo;

@@ -87,7 +87,10 @@ fn geometry_modes_need_geometry_and_the_skeleton_mode_does_not() {
     assert!(!DisplayMode::SkeletonOnly.needs_geometry());
     assert!(DisplayMode::Geometry.needs_geometry());
     assert_eq!(DisplayMode::SkeletonOnly.name(), "Skeleton");
-    assert_eq!(DisplayMode::GeometryWithSkeleton.name(), "Geometry + Skeleton");
+    assert_eq!(
+        DisplayMode::GeometryWithSkeleton.name(),
+        "Geometry + Skeleton"
+    );
 }
 
 #[test]
@@ -99,10 +102,6 @@ fn a_skeleton_only_target_still_offers_its_skeleton_mode() {
         DisplayMode::Geometry,
         DisplayMode::GeometryWithSkeleton,
     ];
-    let available: Vec<_> = modes
-        .into_iter()
-        .filter(|mode| mode.available(0))
-        .collect();
+    let available: Vec<_> = modes.into_iter().filter(|mode| mode.available(0)).collect();
     assert_eq!(available, vec![DisplayMode::SkeletonOnly]);
 }
-

@@ -275,7 +275,8 @@ impl DictionaryViewer {
             cx.notify();
         })
         .detach();
-        cx.observe(&animation_panel, |_, _, cx| cx.notify()).detach();
+        cx.observe(&animation_panel, |_, _, cx| cx.notify())
+            .detach();
         let task = cx.spawn(async move |this, cx| {
             let result = load.await;
             this.update(cx, |this, cx| {
@@ -591,9 +592,7 @@ impl DictionaryViewer {
                 // A clip synchronised for a member that has since been replaced
                 // belongs to no session and is dropped rather than rebound.
                 if let Some((previous, previous_generation)) = self.animation_member
-                    && !self
-                        .animation_owner
-                        .holds(previous, previous_generation)
+                    && !self.animation_owner.holds(previous, previous_generation)
                 {
                     self.animation_member = None;
                     self.animation_synced = None;
@@ -1355,7 +1354,8 @@ fn animation_heading() -> gpui::Div {
         .child("ANIMATION")
 }
 
-fn format_count(value: usize) -> String {    let digits = value.to_string();
+fn format_count(value: usize) -> String {
+    let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, character) in digits.chars().enumerate() {
         if index > 0 && (digits.len() - index).is_multiple_of(3) {
@@ -1543,7 +1543,8 @@ mod tests {
     }
 
     #[test]
-    fn counts_are_grouped_for_display() {        assert_eq!(format_count(0), "0");
+    fn counts_are_grouped_for_display() {
+        assert_eq!(format_count(0), "0");
         assert_eq!(format_count(999), "999");
         assert_eq!(format_count(1000), "1,000");
         assert_eq!(format_count(12_480), "12,480");

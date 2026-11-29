@@ -72,7 +72,8 @@ pub struct PendingClip {
 /// Work one panel did, so a lifecycle test can assert that an idle panel does
 /// none. Counters are monotonic and never reset while the panel lives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PanelCounters {    /// Sessions built for an attached target and a selected clip.
+pub struct PanelCounters {
+    /// Sessions built for an attached target and a selected clip.
     pub session_builds: u64,
     /// Times a pose was sampled from the session.
     pub sample_requests: u64,
@@ -242,13 +243,13 @@ impl PlaybackCore {
             Ok(sample) => sample,
             Err(err) => return Err(self.fail(format!("sampling failed: {err}"))),
         };
-        let frame = match PoseFrame::from_pose(skeleton, &sample.pose, self.counters.sample_requests)
-        {
-            Ok(frame) => frame,
-            Err(err) => {
-                return Err(self.fail(format!("the sampled pose cannot be built: {err}")));
-            }
-        };
+        let frame =
+            match PoseFrame::from_pose(skeleton, &sample.pose, self.counters.sample_requests) {
+                Ok(frame) => frame,
+                Err(err) => {
+                    return Err(self.fail(format!("the sampled pose cannot be built: {err}")));
+                }
+            };
         let binding = session.binding();
         let applied = (0..session.source().tracks.len())
             .map(|index| {
@@ -694,7 +695,8 @@ impl Render for PlaybackPanel {
                     .when(!has_session, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                     .when(has_session, |el| {
                         el.on_click(cx.listener(|this, _, _, cx| {
-                            let looping = !this.core.session().is_some_and(|session| session.looping());
+                            let looping =
+                                !this.core.session().is_some_and(|session| session.looping());
                             this.core.set_looping(looping);
                             cx.notify();
                         }))
