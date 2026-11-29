@@ -663,7 +663,11 @@ impl<'a> Walker<'a> {
                 opened.stream.as_ref(),
             );
             let payload = match state.state {
-                "stored" | "decoded" => entry
+                // `validated` means the chunk table was read and no chunk has
+                // been decoded yet. The payload reader still decodes it entry
+                // by entry, so it is attempted like a stored one instead of
+                // being reported as unreadable.
+                "stored" | "decoded" | "validated" => entry
                     .payload(&opened.source, alternates.sources())
                     .map_err(|err| err.to_string()),
                 "transform_available" => match opened.stream.as_ref() {
@@ -675,10 +679,15 @@ impl<'a> Walker<'a> {
                             .to_string(),
                     ),
                 },
-                _ => Err(state
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "the payload cannot be read".to_string())),
+                // An unknown state keeps its own name: a bare "cannot be read"
+                // hides which classification applied.
+                other => Err(format!(
+                    "the payload state is {other}: {}",
+                    state
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "no reason was recorded".to_string())
+                )),
             };
             let mut outcome = None;
             let mut failure: Option<(&'static str, String)> = None;
