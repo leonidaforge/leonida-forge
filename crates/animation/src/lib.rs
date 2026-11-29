@@ -640,7 +640,9 @@ pub struct Sample {
     pub clip_time: f32,
     /// The source-animation time the clip time maps to.
     pub source_time: f32,
-    /// The stored source sample index nearest \`source_time\`.
+    /// The stored source sample the evaluation starts from: the rounded sample
+    /// under [`SampleRule::Stored`], the lower sample of the pair under
+    /// [`SampleRule::Smooth`].
     pub source_sample: usize,
     /// The pose over the bound skeleton. Bones the clip does not drive keep
     /// their stored local transform.
@@ -663,7 +665,7 @@ pub struct Sampler<'a> {
 }
 
 impl<'a> Sampler<'a> {
-    /// Binds \`slice\` of \`source\` to \`skeleton\`.
+    /// Binds `slice` of `source` to `skeleton`.
     ///
     /// A native clip with several bindings yields one sampler per binding.
     /// Selecting or blending between binding slices is not implemented.
