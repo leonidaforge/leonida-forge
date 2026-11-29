@@ -25,6 +25,7 @@ use lforge_rage9::rpf::names::{Class, Key, Lut};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::CliError;
 use store::{DOCUMENT_SCHEMA, Stats, Store};
 
 #[derive(Subcommand)]
@@ -148,19 +149,69 @@ pub enum Command {
     },
 }
 
-pub fn run(command: Command) -> Result<(), String> {
+pub fn run(command: Command) -> Result<(), CliError> {
     let json = command.json();
-    let result = dispatch(command);
-    if let Err(err) = &result
-        && json
-    {
-        print_json(&json!({
-            "schema": DOCUMENT_SCHEMA,
-            "kind": "error",
-            "error": err,
-        }))?;
+    match dispatch(command) {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            // One document per invocation: a command that wrote its report
+            // before failing must not be followed by a second one, because a
+            // reader of stdout would then have two JSON values to parse.
+            if json && !failure.reported {
+                print_json(&json!({
+                    "schema": DOCUMENT_SCHEMA,
+                    "kind": "error",
+                    "error": failure.error.message,
+                }))?;
+            }
+            Err(failure.error)
+        }
     }
-    result
+}
+
+/// A command failure, and whether the command already wrote its report.
+struct Failure {
+    error: CliError,
+    reported: bool,
+}
+
+impl Failure {
+    fn failed(message: impl Into<String>) -> Self {
+        CliError::failure(message).into()
+    }
+
+    fn partial(message: impl Into<String>) -> Self {
+        CliError::partial(message).into()
+    }
+
+    /// Marks that the command wrote its report before returning this.
+    fn reported(self) -> Self {
+        Self {
+            reported: true,
+            ..self
+        }
+    }
+}
+
+impl From<CliError> for Failure {
+    fn from(error: CliError) -> Self {
+        Self {
+            error,
+            reported: false,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        CliError::failure(message).into()
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        CliError::failure(message).into()
+    }
 }
 
 impl Command {
@@ -177,7 +228,7 @@ impl Command {
     }
 }
 
-fn dispatch(command: Command) -> Result<(), String> {
+fn dispatch(command: Command) -> Result<(), Failure> {
     match command {
         Command::Scan {
             roots,
@@ -219,17 +270,19 @@ fn dispatch(command: Command) -> Result<(), String> {
             max_directory_depth,
             json,
         ),
-        Command::Status { state, json } => status(&state, json),
-        Command::Failures { state, limit, json } => failures(&state, limit, json),
-        Command::Retry { state, json } => retry(&state, json),
-        Command::Reconcile { state, json } => reconcile(&state, json),
+        Command::Status { state, json } => status(&state, json).map_err(Failure::from),
+        Command::Failures { state, limit, json } => {
+            failures(&state, limit, json).map_err(Failure::from)
+        }
+        Command::Retry { state, json } => retry(&state, json).map_err(Failure::from),
+        Command::Reconcile { state, json } => reconcile(&state, json).map_err(Failure::from),
         Command::Export {
             state,
             output,
             merge,
             overwrite,
             json,
-        } => export(&state, &output, merge.as_deref(), overwrite, json),
+        } => export(&state, &output, merge.as_deref(), overwrite, json).map_err(Failure::from),
         Command::Bench {
             payloads,
             state,
@@ -251,7 +304,8 @@ fn dispatch(command: Command) -> Result<(), String> {
             },
             max_entry_bytes,
             json,
-        ),
+        )
+        .map_err(Failure::from),
     }
 }
 
@@ -268,7 +322,7 @@ fn scan(
     limits: walk::Limits,
     max_directory_depth: usize,
     json: bool,
-) -> Result<(), String> {
+) -> Result<(), Failure> {
     let baseline_dir = baseline;
     let baseline = match baseline {
         Some(directory) => Some(read_baseline(directory)?),
@@ -425,15 +479,18 @@ fn scan(
     if complete {
         Ok(())
     } else if let Some(reason) = stopped {
-        Err(format!("the scan stopped: {reason}"))
+        Err(Failure::failed(format!("the scan stopped: {reason}")).reported())
     } else if visited_everything {
-        Err(format!(
+        // Partial completion: the installation was covered, but some entries
+        // could not be read, so the export is incomplete.
+        Err(Failure::partial(format!(
             "the scan is complete with failures: {} unreadable entries, {} archives with \
              failures; publish only a partial export",
             stats.failures, stats.archives_with_failures
         ))
+        .reported())
     } else {
-        Err(format!(
+        Err(Failure::partial(format!(
             "the scan is incomplete: {} inputs complete of {}, {} archives pending, {} failed, \
              discovery truncated: {}",
             stats.roots_complete,
@@ -442,6 +499,7 @@ fn scan(
             stats.archives_failed,
             discovered_truncated
         ))
+        .reported())
     }
 }
 

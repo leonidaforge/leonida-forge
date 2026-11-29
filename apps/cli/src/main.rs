@@ -69,7 +69,6 @@ enum Command {
     Discovery(discovery::Command),
 }
 
-<<<<<<< HEAD
 /// A command failure with the exit code that describes it.
 #[derive(Debug)]
 pub struct CliError {
@@ -134,7 +133,6 @@ fn ignore_console_interrupts() {
 #[cfg(not(windows))]
 fn ignore_console_interrupts() {}
 
-
 impl From<String> for CliError {
     fn from(message: String) -> Self {
         CliError::failure(message)
@@ -178,7 +176,7 @@ fn run() -> ExitCode {
         Command::Info { json } => info(json),
         Command::Archive { options, command } => archive::run(options, command),
         Command::Debug(command) => debug::run(command),
-        Command::Discovery(command) => discovery::run(command).map_err(CliError::from),
+        Command::Discovery(command) => discovery::run(command),
     };
     report(result)
 }

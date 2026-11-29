@@ -139,10 +139,15 @@ fn an_unsupported_entry_is_reported_and_does_not_stop_the_scan() {
     let work = temp.path().join("work");
     let lut = temp.path().join("lut");
 
-    let document = summary(&scan(&root, &state, &work, &lut));
+    // An entry that cannot be read does not stop the scan, but it does make
+    // the run a partial one: the installation was covered and one entry was
+    // not, and that difference must not be folded into a plain success.
+    let output = scan(&root, &state, &work, &lut);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let document: Value = serde_json::from_str(stdout(&output)).expect("a summary document");
     assert_eq!(document["stats"]["entries"]["failed"], 1, "{document}");
     assert_eq!(document["stats"]["entries"]["scanned"], 1);
-    assert_eq!(document["run"]["status"], "complete");
+    assert_eq!(document["run"]["status"], "complete_with_failures");
 
     let failures = lforge(&[
         "discovery",
@@ -196,7 +201,14 @@ fn export_writes_a_lut_that_the_existing_audit_reads() {
     let lut = temp.path().join("lut");
     summary(&scan(&root, &state, &work, &lut));
 
-    let audit = lforge(&["names", "audit", "--lut", lut.to_str().unwrap(), "--json"]);
+    let audit = lforge(&[
+        "debug",
+        "names",
+        "audit",
+        "--lut",
+        lut.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(audit.status.success(), "{}", stderr(&audit));
     let document: Value = serde_json::from_str(stdout(&audit)).unwrap();
     assert_eq!(document["ok"], true, "{document}");
