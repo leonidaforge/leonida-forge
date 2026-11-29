@@ -10,6 +10,7 @@ documented in the research repository under `formats/animations/`.
 | ----- | -------- | -------------- |
 | Native decoder | `crates/rage9/src/clip` | Reads the clip dictionary, enumerates clips and animation dictionaries, decodes one `crAnimation` on demand: blocks, channel classes, track samples |
 | Shared data | `crates/animation` | `SourceAnimation`, `ClipSlice`, `SourceTrack`, `Binding`, `Sampler`; no native bytes, no graphics, no UI |
+| Playback | `crates/animation/src/playback.rs`, `crates/animation/src/session.rs` | `PlaybackController` (monotonic clock) and `AnimationSession` (one binding, one skeleton, one playhead); no window, no renderer |
 | Pose | `crates/scene/src/pose.rs` | Per-bone local deltas over an immutable skeleton |
 | Skinning | `crates/scene/src/skin.rs` | `SkinningMatrices`, CPU deformation, influence policy |
 | Renderer | `crates/renderer` | GPU skinning, joint matrix buffer, skeleton overlay |
@@ -19,6 +20,14 @@ documented in the research repository under `formats/animations/`.
 decoded animation into a reusable timeline and evaluates poses from a slice of
 it. The renderer never parses an animation resource, and `lforge-animation` does
 not depend on the renderer, GPUI or a device.
+
+Playback is a clock, not a loop. `PlaybackController` derives the clip-local
+position from an anchor on every call, so a late frame cannot change the rate and
+a pause does not drift. Every method that observes time takes it as a parameter.
+`AnimationSession` pairs one `SourceAnimation`, one `ClipSlice`, one `Binding` and
+one skeleton with that clock, and `step_sample` moves the playhead onto a stored
+sample index rather than an arbitrary time. The windows are described in
+[animation-viewer.md](animation-viewer.md).
 
 ## Source animation, clip slice, and time
 
@@ -97,6 +106,13 @@ let sampler = lforge_animation::Sampler::new(&source, slice, &skeleton)?;
 let binding = sampler.binding();                                 // resolved/unresolved/ambiguous
 let sample = sampler.sample(&skeleton, 0.35, SamplePolicy::default())?;   // clip-local seconds
 let matrices = lforge_scene::SkinningMatrices::build(&skeleton, &sample.pose)?;
+
+// Playback: one binding, one skeleton, one clock.
+let mut session = lforge_animation::AnimationSession::new(std::sync::Arc::new(source), slice, skeleton.clone())?;
+session.play(0.0);                     // monotonic seconds
+session.advance(0.9);                  // position = anchor + elapsed * speed
+let sample = session.sample()?;        // the pose at the current playhead
+let summary = session.summary();       // resolved, unresolved, ambiguous, unknown
 ```
 
 `SourceAnimation::from_native` copies the decoded channels; sampling never
