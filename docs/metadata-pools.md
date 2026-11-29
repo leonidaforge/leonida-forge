@@ -23,25 +23,90 @@ is the implementation.
 
 A block type is not a field type. `0x10` is a text pool and a one-byte field,
 `0x16` is an eight-byte word pool and a four-byte field, and `0x4d` is a four-byte
-pool and an eight-byte field. `pool_element_width` therefore has its own table,
-and a block whose length is not a whole number of its width is not read as that
-pool at all: an entry in that table can only be wrong by being absent.
+pool and an eight-byte field. `pool_element_width` therefore has its own table.
+
+Divisibility is a necessary check, not a proof. A **wrong** width can divide every
+stored block length, and the block would then be read with the wrong element count.
+So every width carries the evidence it rests on, and that grade is reported with
+the block as `widthEvidence`:
+
+| Type | Width | Grade | Evidence |
+| ---- | ----: | ----- | -------- |
+| `0x01` | 1 | `verified` | array headers tile the pool at a one-byte stride; every byte is 0 or 1 |
+| `0x5c` | 16 | `verified` | the header layout every one of the 3,412 stored elements states consistently |
+| `0x08` | 8 | `fieldWidth` | the field type table assigns eight bytes; every length divides |
+| `0x11` | 1 | `fieldWidth` | the field table assigns one byte |
+| `0x15` | 4 | `fieldWidth` | the field table assigns four bytes |
+| `0x21` | 4 | `fieldWidth` | the field table assigns four bytes |
+| `0x32` | 12 | `fieldWidth` | the field table assigns twelve bytes |
+| `0x34` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
+| `0x44` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
+| `0x52` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
+| `0x4d` | 4 | `divisor` | the field table assigns eight bytes and four stored blocks are not divisible by eight |
+| `0x4f` | 8 | `divisor` | the field table states eight bytes only for qualifier `5`, and every stored pool carries qualifier `0` |
+| `0x31` | 16 | `divisor` | every stored block divides by sixteen; the element is two floats followed by eight bytes that are zero in every observed element, and what those eight bytes hold is not established |
+| `0x17` | 8 | `divisor` | not in the field table; 326 stored blocks divide by eight and not all by sixteen, and one block examined holds 8-byte values |
+| `0x42` | 8 | `divisor` | the reference width the resource form states, taken as the pool's |
+
+A block whose length is not a whole number of its type's width is refused, so a
+wrong entry cannot misread a block it does not divide. Nothing stronger is claimed:
+a `divisor` width is a candidate, not an established layout, and the block's bytes
+are preserved so a later reading can replace it.
 
 ## The shared reader
 
 `lforge_rage9::psin::pso::element_pool` reads an element pool for both forms. The
 resource form and the container form call it from their own block readers, so one
-pool cannot be read two ways. Everything it accepts is width-checked per block:
+pool cannot be read two ways. Everything it accepts is checked per block:
 
 - the length divides by the element width;
 - an array-header pool states the same count and capacity in every element, no
-  count exceeds `0x100000`, a null reference accompanies a zero count only, and
-  every non-null reference lands inside the block it names;
-- a block that fails any of these keeps its bytes and its reason.
+  count exceeds `0x100000`, and a null reference accompanies a zero count only;
+- every non-null header reference names a block whose element width is established,
+  and the span it states — `offset + count × stride` of that target — fits inside
+  that block. An offset alone is not enough: a count can run past the end of the
+  block it starts in.
 
-The element budget bounds how many elements are decoded. A block longer than the
-budget keeps its prefix, and the document records that the first *n* elements were
-decoded.
+The offset is read in 64 bits and the product is checked, so a large count or a
+high offset cannot wrap into a binding span.
+
+A block that fails any of these keeps its bytes and states why, as
+`Content::Words` plus a document issue — never silently as a word pool. Equality of
+the two header length words is a property of every observed header, not a proven
+format invariant, so a block that disagrees is demoted and reported rather than
+called malformed.
+
+The element budget bounds how many elements are decoded. A pool is cut by what the
+document budget has left and by the per-pool limit; the decoded prefix is kept, the
+document records that the first *n* elements were decoded, and the budget is not
+charged for a read it refused.
+
+## What a status means
+
+`Document::status()` is the one rule, and the CLI, JSON, XML and the viewer all
+read it rather than derive their own:
+
+- `decoded` — every block was read to its full extent, no reference binds nowhere,
+  the copied header's counts match, and no issue was recorded. An element width
+  that is only a `divisor` candidate does not by itself make a document partial:
+  the boundaries are established and the bytes are accounted for.
+- `partial` — a block could not be read, a reference binds nowhere, a limit cut the
+  document short, or an issue was recorded.
+- `failed` — the block table is empty when the header declares blocks.
+
+Because a document can be `decoded` while holding values whose meaning is unknown,
+the counts state what was read:
+
+| Field | Meaning |
+| ----- | ------- |
+| `records` / `recordsDecoded` | structure records the blocks hold, and the ones read |
+| `elements` / `elementsDecoded` | pool elements the blocks hold, and the ones read |
+| `valueKind: "not established"` | the element boundaries are known and the values are not |
+| `widthEvidence: "divisor"` | the element width rests on divisibility alone |
+
+A `Words` block, an undecoded array element and a budget-omitted prefix are
+therefore visible as such and never counted as interpreted values. What a value
+*means* is never claimed by any of them.
 
 ## CLI
 
@@ -70,13 +135,14 @@ JSON, per block:
 
 ```json
 { "index": 94, "type": "0x0000005C", "kind": "array_headers",
-  "elementType": "0x005C", "width": 16, "total": 517, "decoded": 517,
+  "elementType": "0x005C", "width": 16, "widthEvidence": "verified",
+  "total": 517, "decoded": 517,
   "headers": [ { "count": 50, "capacity": 50, "reference": "0x00000002E100004B",
                  "block": 75, "offset": 11792 } ] }
 
 { "index": 42, "type": "0x00000031", "kind": "elements",
-  "elementType": "0x0031", "width": 16, "total": 48, "decoded": 48,
-  "valueKind": "not established",
+  "elementType": "0x0031", "width": 16, "widthEvidence": "divisor",
+  "total": 48, "decoded": 48, "valueKind": "not established",
   "first": ["00000042000000420000000000000000"] }
 ```
 
@@ -86,8 +152,10 @@ a second attribute of that name would make the document invalid. `first` is the
 first eight elements only, so a report never grows with the block.
 
 Neither form gained a schema version. A consumer that switches on `kind` sees two
-additions, `elements` with `valueKind` and `array_headers`; a consumer that reads
-`type`/`offset`/`length` sees exactly what it saw before.
+additions, `elements` with `valueKind` and `widthEvidence`, and `array_headers`; a
+consumer that reads `type`/`offset`/`length` sees exactly what it saw before. The
+counts gained `elements` and `elementsDecoded`, and the resource form no longer
+counts pool elements as records.
 
 ## Desktop
 
@@ -95,9 +163,9 @@ The Metadata Viewer lists a block as before and shows what it holds:
 
 | Content | Label | Detail |
 | ------- | ----- | ------ |
-| `Elements` | `block N · type 0x0031` | `48 × 16 B elements · 48 decoded` |
+| `Elements` | `block N · type 0x0031` | `48 × 16 B elements (divisor) · 48 decoded` |
 | `Words` | `block N · type 0x0031` | `… · value not established` |
-| `ArrayHeaders` | `block N · array headers` | `type 0x005C · 517 headers · 517 decoded` |
+| `ArrayHeaders` | `block N · array headers` | `type 0x005C (verified) · 517 headers · 517 decoded` |
 
 Expanding a `Words` block lists its elements as stored bytes; expanding an
 `ArrayHeaders` block lists each header's count, capacity and the block and offset
