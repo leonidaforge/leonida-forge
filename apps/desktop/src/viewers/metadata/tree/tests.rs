@@ -221,7 +221,9 @@ fn issues_are_reported_as_rows() {
         .issues
         .push("the alignment padding after block 1 is not zero".to_string());
     let tree = build(&document, &Catalog::new());
-    assert_eq!(tree.status, "partial");
+    // A note records an anomaly in a block that was read whole. The status is
+    // structural, so it stays `decoded`; the note is still a row of its own.
+    assert_eq!(tree.status, "decoded");
     assert_eq!(tree.issues.len(), 1);
     assert!(
         tree.rows

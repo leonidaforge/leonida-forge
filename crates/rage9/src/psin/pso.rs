@@ -137,18 +137,21 @@ pub fn type_width(code: u16, upper: u16) -> Option<u32> {
 /// every stored block length. Each entry therefore states what its claim rests
 /// on, and the strength is reported beside the width:
 ///
-/// - [`WidthEvidence::Verified`]: an array's headers tile the pool at this
-///   stride, or the element layout was checked field by field. `0x01` is tiled
-///   by 2,895 headers of one container form resource at a stride of one byte;
-///   `0x5c` is the header layout every one of its 3,412 stored elements states
-///   consistently.
+/// - [`WidthEvidence::Verified`]: the element layout was checked on every
+///   element of every block of that type. Only `0x5c` meets that bar: every
+///   stored element is a header whose fields agree with each other, and every
+///   reference it states binds a span inside the block it names.
 /// - [`WidthEvidence::FieldWidth`]: the field type table assigns the same code
-///   this width, and every stored block length divides by it.
+///   this width, and every stored block length divides by it. `0x01` is one
+///   byte here and in the field table; that 2,895 headers of one resource tile
+///   such a pool at a stride of one byte corroborates the width on the
+///   population, but nothing re-checks it per block, and at width 1 the
+///   alignment test cannot fail.
 /// - [`WidthEvidence::Divisor`]: the field table assigns the same code another
 ///   width or none, so the width is only the divisor of every stored length.
 ///   `0x4d` is 4 here and 8 in a record; `0x31`, `0x17` and `0x42` carry no
-///   field width this table accepts, and `0x4f` is read only where the field
-///   table would read it.
+///   field width this table accepts, and `0x4f` takes its 16 and 8 only where
+///   the field table states them, with qualifier `0` read from the divisor.
 ///
 /// A block whose length is not a whole number of elements is not read as that
 /// pool. That does not make a wrong entry safe: a wrong width can divide every
@@ -159,8 +162,7 @@ pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
     let code = (id & 0xffff) as u16;
     let upper = (id >> 16) as u16;
     let (width, evidence) = match code {
-        // Tiled by the array headers of the container form at a one-byte stride.
-        TYPE_BOOL => (1, WidthEvidence::Verified),
+        TYPE_BOOL => (1, WidthEvidence::FieldWidth),
         TYPE_U8 => (1, WidthEvidence::FieldWidth),
         TYPE_U32 | TYPE_F32 => (4, WidthEvidence::FieldWidth),
         TYPE_U64 => (8, WidthEvidence::FieldWidth),
@@ -1257,15 +1259,22 @@ impl Document {
         )
     }
 
-    /// `decoded` when every record was read and nothing was left unsupported or
-    /// unexplained; `partial` otherwise.
+    /// `decoded` when every block was read to its full extent and nothing in it
+    /// was left unsupported; `partial` otherwise.
     ///
     /// One rule, stated here, so a view cannot claim more than the document
-    /// holds.
+    /// holds. The rule is structural, and the container form applies the same
+    /// one: a block read to its full extent counts even when its *values* were
+    /// not read — an opaque pool, a demoted header pool and a field whose type
+    /// has no width all keep their bytes and are reported by the counts. A note
+    /// in `issues` records an anomaly; it does not change the verdict, and a
+    /// pool whose decoded prefix is shorter than its element count does, because
+    /// that block was not read whole.
     pub fn status(&self) -> &'static str {
         let mut records = 0usize;
         let mut decoded = 0usize;
         let mut unsupported = 0usize;
+        let mut short = false;
         for block in &self.blocks {
             match &block.content {
                 Content::Records {
@@ -1276,14 +1285,23 @@ impl Document {
                     records += *total as usize;
                     decoded += held.len();
                 }
+                Content::Pool { total, entries, .. } => {
+                    short |= entries.len() < *total as usize;
+                }
+                Content::Elements { total, entries, .. } => {
+                    short |= entries.len() < *total as usize;
+                }
+                Content::ArrayHeaders { total, headers, .. } => {
+                    short |= headers.len() < *total as usize;
+                }
                 Content::Unsupported(_) => unsupported += 1,
-                _ => {}
+                Content::Words { .. } => {}
             }
         }
         let whole = decoded == records
             && unsupported == 0
-            && self.header_matches() != Some(false)
-            && self.issues.is_empty();
+            && !short
+            && self.header_matches() != Some(false);
         if whole { "decoded" } else { "partial" }
     }
 
@@ -1757,32 +1775,44 @@ fn read_block(
             }
         }
     };
-    reader_pool(bytes, kind, budget).map(|(total, entries)| Content::Pool {
-        kind,
-        total,
-        entries,
-    })
+    match reader_pool(bytes, kind, budget)? {
+        TypedPool::Entries(total, entries) => Ok(Content::Pool {
+            kind,
+            total,
+            entries,
+        }),
+        TypedPool::Refused(reason) => Ok(Content::Unsupported(format!(
+            "block {index} of type {id:#010x}: {reason}"
+        ))),
+    }
 }
 
-fn reader_pool(
-    bytes: &[u8],
-    kind: PoolKind,
-    budget: &mut Budget,
-) -> Result<(u32, Vec<PoolEntry>), Error> {
+/// What a typed pool's own bytes yielded, or why they did not divide into it.
+enum TypedPool {
+    Entries(u32, Vec<PoolEntry>),
+    Refused(String),
+}
+
+fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<TypedPool, Error> {
     if kind == PoolKind::Text {
         if bytes.is_empty() {
-            return Ok((0, Vec::new()));
+            return Ok(TypedPool::Entries(0, Vec::new()));
         }
         let text = bytes[bytes.len() - 1] == 0
             && bytes
                 .iter()
                 .all(|&byte| byte == 0 || (0x20..0x7f).contains(&byte));
         if !text {
-            return Ok((0, Vec::new()));
+            // The bytes are kept as stored. Reading them as text would be a
+            // claim the block does not support.
+            return Ok(TypedPool::Refused(
+                "the block does not hold NUL-terminated printable ASCII text".to_string(),
+            ));
         }
-        let pieces: Vec<&[u8]> = bytes.split(|&byte| byte == 0).collect();
-        // The final NUL leaves one empty piece.
-        let total = pieces.len() - 1;
+        // The final NUL terminates the last piece, so the count is the number of
+        // NULs. Counting them costs no allocation; splitting first would allocate
+        // one slice per terminator before the limit applied.
+        let total = bytes.iter().filter(|&&byte| byte == 0).count();
         let count = total.min(budget.limits.elements);
         budget.spend(count)?;
         if count < total {
@@ -1790,16 +1820,19 @@ fn reader_pool(
                 "a text pool holds {total} entries; the first {count} were decoded"
             ));
         }
-        let entries = pieces
-            .iter()
+        let entries = bytes
+            .split(|&byte| byte == 0)
             .take(count)
             .map(|piece| PoolEntry::Text(String::from_utf8_lossy(piece).into_owned()))
             .collect();
-        return Ok((total as u32, entries));
+        return Ok(TypedPool::Entries(total as u32, entries));
     }
     let stride = kind.stride().expect("a sized pool has a stride");
     if !bytes.len().is_multiple_of(stride) {
-        return Ok((0, Vec::new()));
+        return Ok(TypedPool::Refused(format!(
+            "the block's {} bytes are not a whole number of {stride} byte elements",
+            bytes.len()
+        )));
     }
     let total = bytes.len() / stride;
     let count = total.min(budget.limits.elements);
@@ -1816,9 +1849,9 @@ fn reader_pool(
             PoolKind::Hash32 => {
                 PoolEntry::Hash32(u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
             }
-            PoolKind::Word32 => PoolEntry::Word64(u64::from(u32::from_le_bytes(
-                chunk.try_into().expect("4 bytes"),
-            ))),
+            PoolKind::Word32 => {
+                PoolEntry::Word32(u32::from_le_bytes(chunk.try_into().expect("4 bytes")))
+            }
             PoolKind::Reference64 => {
                 PoolEntry::Reference(u64::from_le_bytes(chunk.try_into().expect("8 bytes")))
             }
@@ -1829,7 +1862,7 @@ fn reader_pool(
             PoolKind::Text => unreachable!("handled above"),
         });
     }
-    Ok((total as u32, entries))
+    Ok(TypedPool::Entries(total as u32, entries))
 }
 
 fn read_record(
@@ -1857,6 +1890,12 @@ fn read_record(
     }
     if active.contains(&(structure.name, at)) {
         return Err(malformed(format!("the structure at {at:#x} embeds itself")));
+    }
+    // An embedded record costs the same as a block's record, so one record that
+    // embeds the same structures many times cannot multiply the work past the
+    // document's budget. The container form spends the same node.
+    if depth > 0 {
+        budget.spend(1)?;
     }
     active.push((structure.name, at));
     let mut fields = Vec::with_capacity(structure.fields.len());

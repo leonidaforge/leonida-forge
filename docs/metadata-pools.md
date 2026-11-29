@@ -32,8 +32,8 @@ the block as `widthEvidence`:
 
 | Type | Width | Grade | Evidence |
 | ---- | ----: | ----- | -------- |
-| `0x01` | 1 | `verified` | array headers tile the pool at a one-byte stride; every byte is 0 or 1 |
-| `0x5c` | 16 | `verified` | the header layout every one of the 3,412 stored elements states consistently |
+| `0x5c` | 16 | `verified` | the header layout every one of the 3,412 stored elements states consistently, and every reference every one of them carries binds a span inside the block it names |
+| `0x01` | 1 | `fieldWidth` | the field type table assigns one byte; 2,895 headers of one resource tile such a pool at a stride of one byte, which corroborates the width but is a property of that resource, not a check the decoder can repeat — at width 1 the alignment test cannot fail |
 | `0x08` | 8 | `fieldWidth` | the field type table assigns eight bytes; every length divides |
 | `0x11` | 1 | `fieldWidth` | the field table assigns one byte |
 | `0x15` | 4 | `fieldWidth` | the field table assigns four bytes |
@@ -52,6 +52,12 @@ A block whose length is not a whole number of its type's width is refused, so a
 wrong entry cannot misread a block it does not divide. Nothing stronger is claimed:
 a `divisor` width is a candidate, not an established layout, and the block's bytes
 are preserved so a later reading can replace it.
+
+`verified` is reserved for a layout the decoder re-checks on every element of every
+block of that type. Only `0x5c` meets that bar, because `array_headers` validates
+each stored element and each reference it carries. A width that no stored length
+can contradict — width 1 above all — is `fieldWidth`: the evidence is the field
+table, not a test that passed.
 
 ## The shared reader
 
@@ -106,16 +112,28 @@ charged for a read it refused.
 
 ## What a status means
 
-`Document::status()` is the one rule, and the CLI, JSON, XML and the viewer all
-read it rather than derive their own:
+`Document::status()` is the one rule per form, and both forms apply the same one:
+the CLI, JSON, XML and the viewer all read it rather than derive their own.
 
-- `decoded` — every block was read to its full extent, no reference binds nowhere,
-  the copied header's counts match, and no issue was recorded. An element width
-  that is only a `divisor` candidate does not by itself make a document partial:
-  the boundaries are established and the bytes are accounted for.
-- `partial` — a block could not be read, a reference binds nowhere, a limit cut the
-  document short, or an issue was recorded.
+- `decoded` — every block was read to its full extent, no block is unsupported, no
+  decoded pool is shorter than its element count, and the copied header's counts
+  match where the form copies one. An element width that is only a `divisor`
+  candidate does not by itself make a document partial: the boundaries are
+  established and the bytes are accounted for.
+- `partial` — a block was not read, a decoded pool stops short of its element
+  count, or the copied header disagrees with the tables.
 - `failed` — the block table is empty when the header declares blocks.
+
+A note in `issues` records an anomaly in a block that was read whole — alignment
+padding that is not zero, a header pool kept as stored rather than demoted, a
+prefix cut by a limit. A note does not change the verdict; what the note describes
+is visible in the counts below, and the note itself is reported with the document.
+
+One condition differs between the forms, and it is stated rather than shared: the
+container form decodes every reference its blocks store, so a reference that binds
+nowhere makes it partial. The resource form counts those references instead — they
+are inside decoded records and their target is what failed, not the block — and
+reports the count beside the status.
 
 Because a document can be `decoded` while holding values whose meaning is unknown,
 the counts state what was read:
@@ -217,9 +235,9 @@ not listed.
 
 | | before | after |
 | - | -----: | ----: |
-| Documents decoded whole | 19,675 | 19,746 |
-| Documents partial | 72 | 1 |
-| Unsupported blocks, `PSIN` | 97 | 1 |
+| Documents decoded whole | 19,675 | 19,716 |
+| Documents partial | 72 | 31 |
+| Unsupported blocks, `PSIN` | 97 | 31 |
 | Unsupported blocks, `0DRP` | 4 | 0 |
 | Blocks read as element pools, `PSIN` | 0 | 96 |
 | Blocks read as element pools, `0DRP` | 3 | 7 |
@@ -227,6 +245,15 @@ not listed.
 The one `PSIN` block that remains is a `0x30` block of 64 bytes, stored once in the
 whole population. A single length admits every divisor it has, so no width is
 established for it.
+
+Reviewing the pool reader found a second class the earlier measurement hid. A typed
+pool whose own bytes do not divide into it — `0x10` text that is not
+NUL-terminated printable ASCII, or a sized pool whose length is not a whole number
+of its stride — used to be handed back as an empty pool: no reason, no counter, and
+the document still `decoded`. It is now reported as a block that was not read. Over
+the population that is 30 `0x10` blocks and 30 documents that move from `decoded` to
+`partial`, which is the count the table above would otherwise understate: 19,716
+decoded and 31 partial, not 19,746 and 1.
 
 The rows account for every resource the walk recognized:
 
@@ -241,8 +268,9 @@ The rows account for every resource the walk recognized:
 | Documents decoded or partial | 19,747 |
 
 19,803 − 56 = 19,747, and 19,747 = 2,517 `PSIN` + 1,462 `RBF0` + 15,768 `0DRP`. The
-earlier figure of 19,675 decoded came from the same walk before pool decoding; the
-difference is the 72 partial documents that turned into decoded ones.
+earlier figure of 19,675 decoded came from the same walk before pool decoding;
+72 documents were partial then and 31 are now, 30 of which the pool-shape review
+made visible rather than fixed away.
 
 The completeness counters over the same population, per format:
 
@@ -294,7 +322,9 @@ An illustrative pair of resources:
 - A `Words` block states its width and keeps its prefix; the element value is not
   established and the model does not claim one.
 - One block type is unsupported besides the `0x13` pools the wider scan found: a
-  single `0x30` block.
+  single `0x30` block — plus the 30 `0x10` text pools whose bytes are not
+  NUL-terminated printable ASCII, which are reported as not read rather than as
+  empty pools.
 - 169,313 arrays and maps in the `PSIN` population name an element or entry type
   the schema does not decode. Their span resolves, so the block is reached, but
   the elements are not read: that is a field type width, not a pool width, and it

@@ -1363,10 +1363,9 @@ impl Reader<'_> {
                 self.spend(count).map_err(|err| err.to_string())?;
                 let mut links = Vec::with_capacity(count);
                 for chunk in bytes.as_chunks::<8>().0.iter().take(count) {
+                    // `bind` owns the unresolved count: it adds one for each
+                    // fault it returns, so the caller must not add another.
                     let reference = self.bind(u64::from_le_bytes(*chunk));
-                    if reference.fault.is_some() {
-                        self.unresolved += 1;
-                    }
                     links.push(reference);
                 }
                 Ok(ArrayElements::Reference { links })
