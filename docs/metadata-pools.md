@@ -110,16 +110,31 @@ not listed.
 
 | | before | after |
 | - | -----: | ----: |
-| Documents decoded whole | 19,675 | 19,745 |
-| Documents partial | 72 | 2 |
-| Unsupported blocks, `PSIN` | 97 | 2 |
+| Documents decoded whole | 19,675 | 19,746 |
+| Documents partial | 72 | 1 |
+| Unsupported blocks, `PSIN` | 97 | 1 |
 | Unsupported blocks, `0DRP` | 4 | 0 |
-| Blocks read as element pools, `PSIN` | 0 | 95 |
+| Blocks read as element pools, `PSIN` | 0 | 96 |
 | Blocks read as element pools, `0DRP` | 3 | 7 |
 
-The two `PSIN` blocks that remain are one `0x17` block of 256 bytes and one `0x30`
-block of 64 bytes. Both are stored once in the whole population, and a single
-length admits every divisor it has, so no width is established for either.
+The one `PSIN` block that remains is a `0x30` block of 64 bytes, stored once in the
+whole population. A single length admits every divisor it has, so no width is
+established for it.
+
+A bounded scan of `packs.rpf` — 30,000 rows, 40 nested archives, truncated by the
+row budget — found two further types, and the same reading settles one of them:
+
+| Type | Blocks in the scanned rows | Lengths | Outcome |
+| ---- | -------------------------: | ------- | ------- |
+| `0x17` | 326 | 1,600 … 28,800, all divisible by 8 and not all by 16 | read as 8-byte elements |
+| `0x13` | 254 | 1,536 … 23,552, all divisible by 4 | **not read**: the element is either 2 or 4 bytes |
+
+`0x13` stays unsupported because its own bytes do not choose. Its values repeat in
+runs of equal `u16`, so a block divides into 4-byte elements whose halves are equal
+in 86.7% of cases, or into 2-byte elements whose neighbours are equal in 86.0% of
+cases. The field code of the same value is a `u16`, the divisor of every length is
+4, and neither settles it. What would: an array whose element descriptor is `0x13`
+and whose stated count divides the block's length exactly.
 
 An illustrative pair of resources:
 
@@ -132,7 +147,8 @@ An illustrative pair of resources:
 
 - A `Words` block states its width and keeps its prefix; the element value is not
   established and the model does not claim one.
-- Two block types remain unsupported, each stored once.
+- One block type is unsupported besides the `0x13` pools the wider scan found: a
+  single `0x30` block.
 - 169,313 arrays and maps in the `PSIN` population name an element or entry type
   the schema does not decode. Their span resolves, so the block is reached, but
   the elements are not read: that is a field type width, not a pool width, and it

@@ -159,6 +159,9 @@ pub fn pool_element_width(id: u32) -> Option<u32> {
         // Three floats and a zero word in every observed element; every block
         // length is a multiple of 16.
         0x31 => 16,
+        // Not in the field table. The 327 stored blocks divide by 8 and not by
+        // 16 (15,960 bytes is not), and the block examined holds 8-byte values.
+        0x17 => 8,
         // The resource form's text reference, 8 bytes (ODRP-F10).
         0x42 => 8,
         // Array headers, read as such below.
