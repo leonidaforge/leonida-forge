@@ -203,12 +203,14 @@ impl MetadataViewer {
         }
     }
 
-    fn key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let shortcut = keystroke.modifiers.control || keystroke.modifiers.platform;
         match keystroke.key.as_str() {
             "down" => self.move_by(1, cx),
             "up" => self.move_by(-1, cx),
+            "pagedown" => self.move_by(page_rows(window), cx),
+            "pageup" => self.move_by(-page_rows(window), cx),
             "left" => self.collapse_selected(cx),
             "right" => self.expand_selected(cx),
             "home" => self.select(0, cx),
@@ -335,6 +337,10 @@ impl Render for MetadataViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
         let visible = self.visible(cx);
+        // A filter can hide the row the selection pointed at. The selection
+        // must stay on a row that is actually shown, so copying and the next
+        // key press act on what the window displays.
+        clamp_selected(&mut self.selected, visible.len());
         let (status, summary, source, names) = match &self.state {
             State::Loading => (
                 "loading",
@@ -525,6 +531,24 @@ pub(crate) fn open(
         viewer
     }) {
         log::error!("failed to open metadata viewer: {err:#}");
+    }
+}
+
+/// The rows one Page Up or Page Down moves: the rows the viewport shows
+/// between the toolbar and the status bar, less one for context.
+fn page_rows(window: &Window) -> isize {
+    page_rows_for(f32::from(window.viewport_size().height))
+}
+
+fn page_rows_for(viewport_height: f32) -> isize {
+    let rows = ((viewport_height - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT) / ROW_HEIGHT).floor();
+    (rows as isize - 1).max(1)
+}
+
+/// Keeps the selected position inside a list of `visible` rows.
+fn clamp_selected(selected: &mut usize, visible: usize) {
+    if *selected >= visible {
+        *selected = visible.saturating_sub(1);
     }
 }
 
@@ -822,5 +846,25 @@ mod tests {
             }
             ContentArea::Rows => panic!("nothing is decoded yet"),
         }
+    }
+
+    #[test]
+    fn a_page_is_one_viewport_of_rows_less_one() {
+        // 760 - 40 toolbar - 26 status = 694 px of list, which is 31 rows.
+        assert_eq!(super::page_rows_for(760.), 30);
+        // A window too short for a viewport still pages by a row.
+        assert_eq!(super::page_rows_for(100.), 1);
+    }
+
+    #[test]
+    fn a_selection_beyond_the_shown_rows_moves_inside_them() {
+        let mut selected = 7;
+        super::clamp_selected(&mut selected, 3);
+        assert_eq!(selected, 2, "the last shown row stays selectable");
+        super::clamp_selected(&mut selected, 0);
+        assert_eq!(
+            selected, 0,
+            "an empty list leaves no selection past its end"
+        );
     }
 }
