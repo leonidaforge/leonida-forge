@@ -122,6 +122,57 @@ fn a_collapsed_record_hides_its_fields() {
     assert_eq!(tree.descendants(6), 2);
 }
 
+/// The filter the one-pass implementation replaced: a lowercased containment
+/// test and a backwards walk to each match's ancestors. The rewrite must
+/// return exactly these rows.
+fn visible_by_scan(tree: &Tree, filter: &str) -> Vec<usize> {
+    let needle = filter.trim().to_lowercase();
+    if needle.is_empty() {
+        return tree.visible(&HashSet::new(), filter);
+    }
+    let mut keep: HashSet<usize> = HashSet::new();
+    for (index, row) in tree.rows.iter().enumerate() {
+        if !(row.label.to_lowercase().contains(&needle)
+            || row.detail.to_lowercase().contains(&needle))
+        {
+            continue;
+        }
+        keep.insert(index);
+        let mut depth = row.depth;
+        let mut at = index;
+        while depth > 0 && at > 0 {
+            at -= 1;
+            let candidate = &tree.rows[at];
+            if candidate.depth < depth {
+                depth = candidate.depth;
+                keep.insert(at);
+            }
+        }
+    }
+    (0..tree.rows.len())
+        .filter(|index| keep.contains(index))
+        .collect()
+}
+
+/// The one-pass filter returns the rows the scan returned, on every form.
+#[test]
+fn the_one_pass_filter_matches_the_scan_it_replaced() {
+    let psin = build(&document(), &Catalog::new());
+    let rbf0 = build_rbf0(&rbf0_document());
+    let pmap = build_pmap(&pmap_document(), &Catalog::new());
+    let odrp = build_odrp(&resource_document(), &Catalog::new());
+    for tree in [&psin, &rbf0, &pmap, &odrp] {
+        for filter in ["", "0x", "a", "type", "field", "record", "value", "zzz"] {
+            assert_eq!(
+                tree.visible(&HashSet::new(), filter),
+                visible_by_scan(tree, filter),
+                "filter {filter:?} over {} rows",
+                tree.rows.len()
+            );
+        }
+    }
+}
+
 #[test]
 fn a_filter_keeps_the_matching_rows_and_their_ancestors() {
     let tree = build(&document(), &Catalog::new());
@@ -283,8 +334,6 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
     assert_eq!(empty.tone, Tone::Muted);
 }
 
-/// A map entry is a link. Copying it must identify its target block and
-/// record, not just the structure both entries share.
 /// Times the row build and the filter scan of one large decoded document, so
 /// the cost a window pays per keystroke can be measured without a window.
 /// Set `LF_TEST_METADATA_BLOB` to a stored payload.
@@ -313,9 +362,16 @@ fn profile_large_document_filter() {
             start.elapsed(),
             visible.len()
         );
+        assert_eq!(
+            visible,
+            visible_by_scan(&tree, filter),
+            "filter {filter:?} differs from the scan it replaced"
+        );
     }
 }
 
+/// A map entry is a link. Copying it must identify its target block and
+/// record, not just the structure both entries share.
 #[test]
 fn a_map_entry_copy_identifies_its_block_and_record() {
     use lforge_rage9::psin::pso::{
