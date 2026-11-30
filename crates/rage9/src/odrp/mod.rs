@@ -1058,9 +1058,20 @@ impl Reader<'_> {
                     None => Ok(self.unresolved(structure, field, segment, start, 16)),
                 }
             }
-            TYPE_INLINE_ARRAY | 0x53 | 0x54 => {
+            TYPE_INLINE_ARRAY | 0x53 => {
                 Ok(self.read_inline(structure, field, segment, start, depth, active))
             }
+            // `0x54` is the inline array whose elements are not placed: they do
+            // not start at the field's offset and nothing observed says where
+            // they do, so the field keeps its bytes.
+            0x54 => Ok(self.unresolved_in(
+                structure,
+                field,
+                segment,
+                start,
+                extent,
+                "inline_array_not_decoded",
+            )),
             TYPE_BITSET | 0x63 | 0x64 | 0x68 => {
                 // The bit set is sized by its declared bit count and the code's
                 // lane, and the same rule holds in both forms. A field whose

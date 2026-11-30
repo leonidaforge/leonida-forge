@@ -1471,6 +1471,24 @@ fn a_composite_element_code_is_read_at_the_block_width() {
 }
 
 #[test]
+fn a_composite_code_whose_selector_was_never_observed_stays_unresolved() {
+    // The families are rules about the observed pairs, not about the byte: a
+    // `0x4d` or `0x4f` code whose byte above the low one was never seen keeps
+    // its bytes and claims no width.
+    for code in [0x994du32, 0x774fu32] {
+        let payload = Builder::new()
+            .structure(ROOT, 8, vec![field(0xeeee_0001, 0, code as u16, 0)])
+            .block(ROOT, vec![1, 2, 3, 4, 5, 6, 7, 8])
+            .build();
+        let Value::Unresolved { category, raw, .. } = first_value(&payload) else {
+            panic!("{code:#x} is not read");
+        };
+        assert_eq!(category, "no_established_width");
+        assert_eq!(raw.len(), 8);
+    }
+}
+
+#[test]
 fn a_container_read_past_its_span_leaves_the_document_partial() {
     // Four elements are named and the block holds two, so the read is
     // truncated: the structural decode succeeded, and the document must not
@@ -1716,7 +1734,10 @@ fn a_capacity_first_map_links_the_entry_records() {
 }
 
 #[test]
-fn a_capacity_first_map_refuses_more_entries_than_its_capacity() {
+fn a_capacity_first_map_does_not_compare_its_first_word_with_the_length() {
+    // The first word of `0x73` is 32 in every non-empty map of the population
+    // and is not established as a bound on the entries, so a length that is
+    // larger than it is not a contradiction: both entries are read.
     let payload = Builder::new()
         .structure(ROOT, 16, capacity_first_map_fields())
         .structure(
@@ -1733,10 +1754,12 @@ fn a_capacity_first_map_refuses_more_entries_than_its_capacity() {
     let Value::Map(map) = first_value(&payload) else {
         panic!("a map");
     };
-    let Err(fault) = &map.entries else {
-        panic!("the map is refused");
+    assert_eq!(map.span.count, 2);
+    assert_eq!(map.span.capacity, 1);
+    let Ok(entries) = &map.entries else {
+        panic!("the entries are linked: {:?}", map.entries);
     };
-    assert_eq!(fault.kind, ContainerFaultKind::LengthCapacityDiffer);
+    assert_eq!(entries.links.len(), 2);
 }
 
 #[test]
@@ -1778,15 +1801,17 @@ fn a_map_entry_whose_record_was_not_decoded_is_unavailable() {
 }
 
 #[test]
-fn an_inline_array_of_references_is_read() {
-    // `0x53` is the same inline encoding as `0x50`: the qualifier is the
-    // descriptor index and the auxiliary word is the element count.
+fn an_inline_array_of_the_unplaced_code_keeps_its_bytes() {
+    // `0x54` is an inline array whose element storage does not start at the
+    // field's offset: its one observed field has eight bytes it cannot account
+    // for, and its element records read coherently only when they start there.
+    // One document is not enough to place them, so the bytes are kept.
     let payload = Builder::new()
         .structure(
             ROOT,
             32,
             vec![
-                qualified(0xeeee_0001, 0, 0x53, 1, 3),
+                qualified(0xeeee_0001, 0, 0x54, 1, 3),
                 Field {
                     name: DESCRIPTOR_NAME,
                     offset: 0,
@@ -1795,16 +1820,57 @@ fn an_inline_array_of_references_is_read() {
                 },
             ],
         )
-        .block(ROOT, vec![0; 32])
+        .block(ROOT, vec![1; 32])
+        .build();
+    let Value::Unresolved {
+        category,
+        raw,
+        code,
+        ..
+    } = first_value(&payload)
+    else {
+        panic!("an unresolved value");
+    };
+    assert_eq!(code, 0x54);
+    assert_eq!(category, "inline_array_not_decoded");
+    assert_eq!(raw.len(), 32);
+}
+
+#[test]
+fn an_inline_array_of_the_second_code_reads_from_the_field_offset() {
+    // `0x53` stores its elements where the field is. An `0x53` field also
+    // carries one word past them, which equals the count in every sample of the
+    // population; it is not part of the elements and does not shift them.
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            32,
+            vec![
+                qualified(0xeeee_0001, 0, 0x53, 1, 2),
+                Field {
+                    name: DESCRIPTOR_NAME,
+                    offset: 0,
+                    type_word: u32::from(TYPE_HASH32),
+                    auxiliary: 0,
+                },
+            ],
+        )
+        .block(ROOT, {
+            let mut bytes = vec![0u8; 32];
+            bytes[0..4].copy_from_slice(&7u32.to_le_bytes());
+            bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+            bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+            bytes
+        })
         .build();
     let Value::Array(array) = first_value(&payload) else {
         panic!("an array");
     };
-    let Ok(ArrayElements::Reference { links }) = &array.elements else {
-        panic!("references: {:?}", array.elements);
+    let Ok(ArrayElements::Hash32 { values }) = &array.elements else {
+        panic!("hash values: {:?}", array.elements);
     };
-    assert_eq!(links.len(), 3);
-    assert!(links.iter().all(|link| link.is_null()));
+    assert_eq!(values, &vec![7, 9]);
+    assert_eq!(array.span.count, 2);
 }
 
 #[test]
@@ -1816,7 +1882,7 @@ fn an_inline_array_keeps_elements_of_an_opaque_descriptor_width() {
             ROOT,
             8,
             vec![
-                qualified(0xeeee_0001, 0, 0x53, 1, 2),
+                qualified(0xeeee_0001, 0, TYPE_INLINE_ARRAY, 1, 2),
                 Field {
                     name: DESCRIPTOR_NAME,
                     offset: 0,

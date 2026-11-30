@@ -143,37 +143,56 @@ pub struct OpaqueWidth {
 /// The stored width of a type code whose value is not interpreted, when the
 /// examined population establishes one.
 ///
-/// Every width here was measured over the whole `data.rpf` population on
-/// 2026-11-29, not just on one field: the width is the extent of the great
-/// majority of fields of that type, and in every field whose extent is wider
-/// than the width the bytes past it are zero. The wider slot is therefore the
-/// value plus padding, and the width is the value's.
+/// Every width here was measured over every metadata document of `data.rpf` on
+/// 2026-11-30, and the measurement has three parts per type word: the extent the
+/// schema gives each field of that type, whether that extent is the width or is
+/// wider, and whether the bytes past the width are zero. In every type word
+/// below, no field's extent is narrower than the width, and every field whose
+/// extent is wider has an all-zero tail. The wider slot is therefore the value
+/// plus padding, and the width is the value's.
 ///
-/// - `0x14` is four bytes: 223,617 of 271,535 fields have a four-byte extent,
-///   and all 47,918 fields with a wider slot have zero bytes past byte four.
-/// - `0x0c` is four bytes (all 23,076 wider slots are zero beyond four),
-///   `0x4b` is four, `0x30` is eight, `0x17` is eight, `0x31` is sixteen,
-///   `0x35` is forty-eight, `0x36` is sixty-four, `0x0d` and `0x40` are
-///   sixteen, `0x5a` is eight and `0x76` is sixteen.
+/// - `0x14` is four bytes: 41,367 of its fields have a wider extent and every
+///   one of those tails is zero; the other 223,974 have a four-byte extent.
+/// - `0x0c` is four bytes: all 23,076 fields have a wider extent and every tail
+///   is zero, so the four-byte value is established by the tails alone.
+/// - `0x30` is eight (578 wider tails, all zero), `0x31` is sixteen (no wider
+///   slot), `0x35` is forty-eight, `0x36` is sixty-four, `0x17` is eight,
+///   `0x0d` and `0x40` and `0x76` are sixteen, `0x4b` is four, `0x5a` is eight
+///   (16,845 wider tails, all zero).
 /// - A composite code whose low byte is `0x4d` is four bytes and one whose low
 ///   byte is `0x4f` is eight, in every observed occurrence (`0x0e4d`, `0x044d`,
 ///   `0x084d`, `0x124d`, `0x1d4d`, `0x1e4d`, `0x0f4d`; `0x014f`, `0x024f`,
-///   `0x034f`, `0x054f`, `0x064f`, `0x074f`, `0x0f4f`). What the high byte
-///   selects is not established; the width is a property of the observed pair,
-///   stated as a rule because no observed occurrence contradicts it.
+///   `0x034f`, `0x054f`, `0x064f`, `0x074f`, `0x0f4f`). What the byte above the
+///   low one selects is not established, so the rule covers the observed pairs:
+///   a composite code whose byte is one of those is read at that width, and any
+///   other composite code is unresolved rather than assumed.
 ///
 /// A width here is a boundary, not a meaning: the bytes are kept and reported
-/// as opaque. Nothing is read as an integer, a hash or a float on this basis.
+/// as opaque. Nothing is read as an integer, a hash or a float on this basis,
+/// and no float or vector is claimed for `0x30` or `0x31` even though their
+/// widths are what two and four single-precision floats occupy.
 pub fn opaque_width(code: u16, upper: u16) -> Option<OpaqueWidth> {
     let _ = upper;
+    let family = code & 0xff;
+    let group = (code >> 8) as u8;
     let (width, evidence) = match code {
         0x14 | 0x0c | 0x4b => (4, WidthEvidence::Population),
         0x30 | 0x17 | 0x5a => (8, WidthEvidence::Population),
         0x31 | 0x0d | 0x40 | 0x76 => (16, WidthEvidence::Population),
         0x35 => (48, WidthEvidence::Population),
         0x36 => (64, WidthEvidence::Population),
-        _ if code >> 8 != 0 && code & 0xff == 0x4d => (4, WidthEvidence::Population),
-        _ if code >> 8 != 0 && code & 0xff == 0x4f => (8, WidthEvidence::Population),
+        _ if group != 0
+            && family == 0x4d
+            && matches!(group, 0x04 | 0x08 | 0x0e | 0x0f | 0x12 | 0x1d | 0x1e) =>
+        {
+            (4, WidthEvidence::Population)
+        }
+        _ if group != 0
+            && family == 0x4f
+            && matches!(group, 0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x0f) =>
+        {
+            (8, WidthEvidence::Population)
+        }
         _ => return None,
     };
     Some(OpaqueWidth { width, evidence })
@@ -1403,19 +1422,23 @@ pub enum SpanLayout {
     /// `{u32 length, u32 bucket count, u64 reference}`: `0x75`. The second
     /// word is not a capacity and is never compared with the length.
     LengthBuckets,
-    /// `{u32 capacity, u32 length, u64 reference}`: `0x73`.
+    /// `{u32 first word, u32 length, u64 reference}`: `0x73`. The first word is
+    /// the same in every non-empty observed map and is not established as a
+    /// capacity, so the length is not compared with it.
     CapacityFirst,
     /// `{u64 one, u64 reference, u16 length, u16 capacity, u32 zero}`: `0x71`.
     MapLeading,
-    /// The elements are stored in the record itself (`0x50`, `0x53`, `0x54`).
+    /// The elements are stored in the record itself: `0x50` only. `0x53` and
+    /// `0x54` are reported unread; see [`read_value`].
     Inline,
 }
 
 impl SpanLayout {
     /// Whether the second length word is a capacity the length may be checked
-    /// against. The `0x75` bucket count is not.
+    /// against. The `0x75` bucket count and the `0x73` first word are not:
+    /// neither is established as a bound on the entries.
     pub fn checks_capacity(self) -> bool {
-        !matches!(self, SpanLayout::LengthBuckets)
+        !matches!(self, SpanLayout::LengthBuckets | SpanLayout::CapacityFirst)
     }
 }
 
@@ -2814,9 +2837,28 @@ fn read_value(
                 None => Ok(unresolved(16)),
             }
         }
-        TYPE_INLINE_ARRAY | TYPE_INLINE_ARRAY_2 | TYPE_INLINE_ARRAY_3 => read_inline_array(
+        // `0x50` and `0x53` store their elements at the field's offset. An
+        // `0x53` field also carries one word past the elements, which equals
+        // the count in every sample of the population; it is not part of the
+        // elements and is left as it lies.
+        TYPE_INLINE_ARRAY | TYPE_INLINE_ARRAY_2 => read_inline_array(
             payload, document, structure, field, start, extent, budget, active, depth,
         ),
+        // `0x54` is an inline array whose element storage does not start at the
+        // field's offset: its one observed field has eight bytes it cannot
+        // account for, and its element records read coherently only when they
+        // start there. One document is not enough to place them, so the field
+        // keeps its bytes and says so.
+        TYPE_INLINE_ARRAY_3 => Ok(Value::Unresolved {
+            code,
+            upper: field.upper(),
+            auxiliary: field.auxiliary,
+            category: "inline_array_not_decoded",
+            raw: payload
+                .get(start as usize..start as usize + extent as usize)
+                .unwrap_or_default()
+                .to_vec(),
+        }),
         TYPE_ENUM8 | TYPE_ENUM16 | TYPE_ENUM32 => {
             let width = type_width(code, field.upper()).expect("enum width");
             if !bounded(width, budget) {
