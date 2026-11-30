@@ -3,8 +3,9 @@
 
 use super::*;
 use lforge_rage9::psin::pso::{
-    ArrayHeader, Block, Content, Document, EnumValue, Enumeration, Field, FieldValue, PoolEntry,
-    Record, Scalar, Structure, Value,
+    ArrayHeader, Bitset, Block, Content, Document, EnumValue, Enumeration, Field, FieldValue,
+    Location, MapEntries, MapValue, PoolEntry, Record, RecordLink, Resolution, Scalar, Span,
+    SpanLayout, Structure, Target, Value, WidthEvidence,
 };
 use lforge_rage9::rpf::names::StringTable;
 use lforge_rage9::schema::Catalog;
@@ -171,6 +172,7 @@ fn gap_document() -> Document {
         capacity: 0,
         tail: 0,
         leading: None,
+        layout: lforge_rage9::psin::pso::SpanLayout::LengthFirst,
     };
     let records = vec![record(
         64,
@@ -592,6 +594,7 @@ fn a_map_with_entries_renders_well_formed_xml() {
             offset: index * 8,
             structure: 0x2222_2222,
         },
+        decoded: true,
     };
     records[0].fields[0].value = Value::Map(Box::new(lforge_rage9::psin::pso::MapValue {
         span: lforge_rage9::psin::pso::Span {
@@ -607,6 +610,7 @@ fn a_map_with_entries_renders_well_formed_xml() {
             capacity: 2,
             tail: 0,
             leading: None,
+            layout: lforge_rage9::psin::pso::SpanLayout::MapLeading,
         },
         key_descriptor: 0,
         value_descriptor: 1,
@@ -614,6 +618,8 @@ fn a_map_with_entries_renders_well_formed_xml() {
             structure: 0x2222_2222,
             stride: 8,
             links: vec![link(0), link(1)],
+            available: 2,
+            unavailable: 0,
         }),
     }));
     let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
@@ -630,4 +636,124 @@ fn a_map_with_entries_renders_well_formed_xml() {
         .find(|node| node.attribute("kind") == Some("map"))
         .expect("the map value");
     assert_eq!(value.attribute("stride"), Some("8"));
+}
+
+#[test]
+fn an_opaque_value_is_reported_apart_from_an_unresolved_one() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a records block");
+    };
+    records[0].fields[2].value = Value::Opaque {
+        code: 0x0e4d,
+        upper: 0,
+        auxiliary: 0,
+        width: 4,
+        evidence: WidthEvidence::Population,
+        raw: vec![1, 2, 3, 4],
+    };
+    let json = document_json(&document, &Catalog::new(), usize::MAX);
+    let value = &json["blocks"][0]["records"][0]["fields"][2]["value"];
+    assert_eq!(value["kind"], "opaque");
+    assert_eq!(value["type"], "0x0E4D");
+    assert_eq!(value["width"], 4);
+    assert_eq!(value["widthEvidence"], "population");
+    assert_eq!(value["bytes"], "01020304");
+    let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
+    let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
+    let node = parsed
+        .descendants()
+        .find(|node| node.attribute("kind") == Some("opaque"))
+        .expect("an opaque node");
+    assert_eq!(node.attribute("width"), Some("4"));
+    assert_eq!(node.attribute("widthEvidence"), Some("population"));
+    assert_eq!(node.attribute("bytes"), Some("01020304"));
+    assert_eq!(counts(&document).opaque_fields, 1);
+}
+
+#[test]
+fn a_wide_bitset_serializes_every_byte() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a records block");
+    };
+    records[0].fields[2].value = Value::Bitset(Bitset {
+        bytes: vec![1; 28],
+        bit_count: Some(205),
+        width: 28,
+        lane: 4,
+        enumeration: 0x7777_7777,
+    });
+    let json = document_json(&document, &Catalog::new(), usize::MAX);
+    let value = &json["blocks"][0]["records"][0]["fields"][2]["value"];
+    assert_eq!(value["kind"], "bitset");
+    assert_eq!(value["bitsWide"], true);
+    assert_eq!(value["width"], 28);
+    assert_eq!(value["lane"], 4);
+    assert_eq!(value["bitCount"], 205);
+    assert_eq!(value["bytes"].as_str().expect("hex").len(), 56);
+    let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
+    let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
+    let node = parsed
+        .descendants()
+        .find(|node| node.attribute("kind") == Some("bitset"))
+        .expect("a bit set node");
+    assert_eq!(node.attribute("width"), Some("28"));
+    assert_eq!(node.attribute("bitsWide"), Some("true"));
+    assert_eq!(counts(&document).bitsets_wide, 1);
+}
+
+#[test]
+fn an_unavailable_map_entry_is_reported_in_both_views() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a records block");
+    };
+    let link = |index: u32, decoded: bool| RecordLink {
+        index,
+        target: Target {
+            block: 2,
+            record: index,
+            offset: index * 8,
+            structure: 0x2222_2222,
+        },
+        decoded,
+    };
+    records[0].fields[0].value = Value::Map(Box::new(MapValue {
+        span: Span {
+            word: 6,
+            resolution: Resolution::Located(Location {
+                block: 2,
+                offset: 0,
+                len: 16,
+            }),
+            count: 2,
+            capacity: 2,
+            tail: 0,
+            leading: None,
+            layout: SpanLayout::MapLeading,
+        },
+        key_descriptor: 0,
+        value_descriptor: 1,
+        entries: Ok(MapEntries {
+            structure: 0x2222_2222,
+            stride: 8,
+            links: vec![link(0, true), link(1, false)],
+            available: 1,
+            unavailable: 1,
+        }),
+    }));
+    let json = document_json(&document, &Catalog::new(), usize::MAX);
+    let entries = &json["blocks"][0]["records"][0]["fields"][0]["value"]["entries"];
+    assert_eq!(entries["available"], 1);
+    assert_eq!(entries["unavailable"], 1);
+    assert_eq!(entries["links"][1]["decoded"], false);
+    let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
+    let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
+    let entries: Vec<_> = parsed
+        .descendants()
+        .filter(|node| node.has_tag_name("entry"))
+        .collect();
+    assert_eq!(entries[1].attribute("decoded"), Some("false"));
+    assert_eq!(counts(&document).map_entries_unavailable, 1);
 }

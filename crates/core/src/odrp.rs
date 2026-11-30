@@ -55,6 +55,12 @@ pub struct Counts {
     /// whose value is kept as bytes.
     pub array_elements: usize,
     pub array_elements_kept: usize,
+    /// Field values whose stored width is established and whose meaning is not.
+    pub opaque_fields: usize,
+    /// Bit sets wider than one 64-bit word, kept whole.
+    pub bitsets_wide: usize,
+    /// Map entries whose target record was not decoded.
+    pub map_entries_unavailable: usize,
     /// Containers whose elements or entries were not read, by the stable
     /// category of the failure.
     pub container_faults: [usize; lforge_rage9::psin::pso::ContainerFaultKind::COUNT],
@@ -145,6 +151,9 @@ pub fn counts(document: &Document) -> Counts {
             counts.maps_decoded += gaps.maps_decoded;
             counts.array_elements += gaps.array_elements;
             counts.array_elements_kept += gaps.array_elements_kept;
+            counts.opaque_fields += gaps.opaque_fields;
+            counts.bitsets_wide += gaps.bitsets_wide;
+            counts.map_entries_unavailable += gaps.map_entries_unavailable;
             counts.undecoded_containers += gaps.undecoded_containers;
             for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
                 counts.container_faults[kind.index()] += gaps.container_faults[kind.index()];
@@ -713,6 +722,9 @@ fn counts_object(counts: &Counts) -> Json {
         "mapsDecoded": counts.maps_decoded,
         "arrayElements": counts.array_elements,
         "arrayElementsKept": counts.array_elements_kept,
+        "opaqueFields": counts.opaque_fields,
+        "bitsetsWide": counts.bitsets_wide,
+        "mapEntriesUnavailable": counts.map_entries_unavailable,
         "truncatedPools": counts.truncated_pools,
         "roots": counts.roots,
         "texts": counts.texts,

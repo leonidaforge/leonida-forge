@@ -26,13 +26,22 @@ pub use lforge_rage9::rbf0::Document as Rbf0Document;
 
 /// The schema of the JSON document each format writes.
 ///
+/// Version 3 reports three additions the earlier identifiers could not describe
+/// without lying about their bytes: a value whose stored width is established
+/// and whose meaning is not (`opaque`, with its width and evidence), a bit set
+/// kept whole rather than cut to one 64-bit word (`bytes`, `width`, `lane`), and
+/// a map entry that names a record the document did not decode (`decoded`).
+///
 /// Version 2 states four name states — `unresolved`, `unique`, `ambiguous` and
 /// `verified` — and carries each candidate's sources. Version 1 reported
 /// `resolved`, which could not tell a unique preimage from an established
-/// identity.
-pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/2";
+/// identity. The map `entries` representation also changed under version 2:
+/// nested entry records became `structure`, `stride` and `links`. That change
+/// was breaking and should have carried a version of its own; version 3 states
+/// the representation it actually serializes.
+pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/3";
 pub const RBF0_SCHEMA: &str = "leonida-forge.rbf0-document/1";
-pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/2";
+pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/3";
 
 /// A decoded metadata document.
 #[derive(Debug, Clone, PartialEq)]

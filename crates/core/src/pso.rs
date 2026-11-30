@@ -12,11 +12,12 @@
 
 use lforge_rage9::psin::pso::{
     ArrayElements, ArrayHeader, ContainerFault, ContainerFaultKind, Content, Document,
-    EnumValueMatch, Field, PoolEntry, Record, Reference, ReferenceFault, Resolution, Scalar,
-    Structure, Target, Value, WidthEvidence,
+    EnumValueMatch, Field, FieldValue, PoolEntry, Record, Reference, ReferenceFault, Resolution,
+    Scalar, Structure, Target, Value, WidthEvidence,
 };
 use lforge_rage9::schema::{Candidate, Catalog, Resolution as NameResolution};
 use serde_json::{Value as Json, json};
+use std::collections::BTreeMap;
 
 /// What the document holds, for a summary line.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -58,6 +59,14 @@ pub struct Counts {
     /// whose value is kept as bytes.
     pub array_elements: usize,
     pub array_elements_kept: usize,
+    /// Field values whose stored width is established and whose meaning is
+    /// not. These are not interpreted values; they are counted apart from the
+    /// values with no established width.
+    pub opaque_fields: usize,
+    /// Bit sets whose storage is wider than one 64-bit word, kept whole.
+    pub bitsets_wide: usize,
+    /// Map entries whose target record was not decoded.
+    pub map_entries_unavailable: usize,
     /// Containers whose elements or entries were not read, by the stable
     /// category of the failure. Indexed by
     /// [`ContainerFaultKind::index`].
@@ -221,12 +230,13 @@ pub(crate) fn count_value_gap(value: &Value, counts: &mut Counts, links: bool) {
                 counts.unresolved_references += 1;
             }
             match &map.entries {
-                Ok(_) => {
+                Ok(entries) => {
                     // The entries are the block's records, and the block's own
                     // content is counted where it is stored. Expanding them
                     // here would count every value inside them twice, and a map
                     // reached through an entry record would multiply.
                     counts.maps_decoded += 1;
+                    counts.map_entries_unavailable += entries.unavailable;
                 }
                 Err(fault) => {
                     counts.undecoded_containers += 1;
@@ -235,53 +245,358 @@ pub(crate) fn count_value_gap(value: &Value, counts: &mut Counts, links: bool) {
             }
         }
         Value::Structure(record) => count_value_gaps(record, counts, links),
+        Value::Opaque { .. } => counts.opaque_fields += 1,
+        Value::Bitset(bitset) if bitset.is_wide() => counts.bitsets_wide += 1,
         _ => {}
     }
 }
 
-/// The values a document's records hold whose type the decoder could not read,
-/// by complete type word and by the reason, for a survey of what is left.
-pub fn unresolved_type_words(
-    document: &Document,
-) -> std::collections::BTreeMap<(u32, &'static str), usize> {
-    fn walk(record: &Record, words: &mut std::collections::BTreeMap<(u32, &'static str), usize>) {
-        for value in &record.fields {
-            match &value.value {
-                Value::Unresolved {
-                    code,
-                    upper,
-                    category,
-                    ..
-                } => {
-                    let word = (u32::from(*upper) << 16) | u32::from(*code);
-                    *words.entry((word, *category)).or_insert(0) += 1;
+/// The most distinct values a survey lists per histogram, so one type word
+/// cannot grow a report with the population. The total is always exact; a
+/// histogram that hit the cap says how many distinct values it did not list.
+pub const SURVEY_DISTINCT: usize = 12;
+/// The most bytes of one unresolved value a survey keeps. The full stored
+/// length is stated beside them.
+pub const SURVEY_BYTES: usize = 32;
+/// The most occurrences a survey keeps per type word and category.
+pub const SURVEY_SAMPLES: usize = 4;
+
+/// One unresolved value, bounded, for a population survey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedSample {
+    pub structure: u32,
+    pub field: u32,
+    pub offset: u32,
+    /// The storage extent the schema gives the field, when it has one.
+    pub extent: Option<u32>,
+    pub auxiliary: u32,
+    /// The bytes the value's storage covers, which `raw` may be a prefix of.
+    pub raw_len: u32,
+    /// At most [`SURVEY_BYTES`] of the stored bytes, in stored order.
+    pub raw: Vec<u8>,
+}
+
+/// What a survey gathered for one complete type word and failure category.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
+pub struct UnresolvedEvidence {
+    /// Values counted. Exact, whatever the histograms dropped.
+    pub fields: usize,
+    /// The field storage extents, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub extents: BTreeMap<Option<u32>, usize>,
+    /// The auxiliary words, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub auxiliaries: BTreeMap<u32, usize>,
+    /// The owning structures, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub structures: BTreeMap<u32, usize>,
+    /// Distinct values dropped from each histogram, by histogram.
+    pub dropped_extents: usize,
+    pub dropped_auxiliaries: usize,
+    pub dropped_structures: usize,
+    /// For each candidate width, the values whose extent was wider than it and
+    /// whose bytes past it were all zero, and those with a nonzero byte past
+    /// it. A value narrower than its slot is padding only when the tail is
+    /// zero, so this is the evidence a narrower width rests on.
+    pub tails: BTreeMap<u32, (usize, usize)>,
+    /// A bounded sample of the occurrences, in walk order.
+    pub samples: Vec<UnresolvedSample>,
+}
+
+impl UnresolvedEvidence {
+    fn note(&mut self, sample: UnresolvedSample) {
+        self.fields += 1;
+        bump(&mut self.extents, sample.extent, &mut self.dropped_extents);
+        bump(
+            &mut self.auxiliaries,
+            sample.auxiliary,
+            &mut self.dropped_auxiliaries,
+        );
+        bump(
+            &mut self.structures,
+            sample.structure,
+            &mut self.dropped_structures,
+        );
+        for width in [1u32, 2, 4, 8, 16] {
+            // The whole value has to be in the sample, or the unsampled part of
+            // its tail could hide a nonzero byte.
+            if sample.raw_len > width && sample.raw_len as usize <= SURVEY_BYTES {
+                let entry = self.tails.entry(width).or_default();
+                if sample.raw[width as usize..].iter().all(|byte| *byte == 0) {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
                 }
-                Value::Structure(inner) => walk(inner, words),
-                Value::Array(array) => {
-                    if let Ok(ArrayElements::Records { records }) = &array.elements {
-                        for inner in records {
-                            walk(inner, words);
-                        }
-                    }
-                }
-                Value::Map(map) => {
-                    // A map's entries are links into a block, whose records the
-                    // walk reaches where they are stored.
-                    let _ = map;
-                }
-                _ => {}
+            }
+        }
+        if self.samples.len() < SURVEY_SAMPLES && !self.samples.contains(&sample) {
+            self.samples.push(sample);
+        }
+    }
+
+    /// Folds another survey of the same type word into this one.
+    pub fn merge(&mut self, other: &UnresolvedEvidence) {
+        self.fields += other.fields;
+        for (extent, count) in &other.extents {
+            bump_many(
+                &mut self.extents,
+                *extent,
+                *count,
+                &mut self.dropped_extents,
+            );
+        }
+        for (auxiliary, count) in &other.auxiliaries {
+            bump_many(
+                &mut self.auxiliaries,
+                *auxiliary,
+                *count,
+                &mut self.dropped_auxiliaries,
+            );
+        }
+        for (structure, count) in &other.structures {
+            bump_many(
+                &mut self.structures,
+                *structure,
+                *count,
+                &mut self.dropped_structures,
+            );
+        }
+        self.dropped_extents += other.dropped_extents;
+        self.dropped_auxiliaries += other.dropped_auxiliaries;
+        self.dropped_structures += other.dropped_structures;
+        for (width, (zero, nonzero)) in &other.tails {
+            let entry = self.tails.entry(*width).or_default();
+            entry.0 += zero;
+            entry.1 += nonzero;
+        }
+        for sample in &other.samples {
+            if self.samples.len() >= SURVEY_SAMPLES {
+                break;
+            }
+            if !self.samples.contains(sample) {
+                self.samples.push(sample.clone());
             }
         }
     }
-    let mut words = std::collections::BTreeMap::new();
-    for block in &document.blocks {
-        if let Content::Records { records, .. } = &block.content {
+}
+
+/// Counts one value into a bounded histogram of the most frequent keys.
+fn bump<K: Ord + Copy>(histogram: &mut BTreeMap<K, usize>, key: K, dropped: &mut usize) {
+    bump_many(histogram, key, 1, dropped);
+}
+
+/// Counts `count` values of one key into a bounded histogram of the most
+/// frequent keys. A key outside the most frequent [`SURVEY_DISTINCT`] is
+/// counted as dropped, so the total stays exact.
+fn bump_many<K: Ord + Copy>(
+    histogram: &mut BTreeMap<K, usize>,
+    key: K,
+    count: usize,
+    dropped: &mut usize,
+) {
+    if count == 0 {
+        return;
+    }
+    if let Some(existing) = histogram.get_mut(&key) {
+        *existing += count;
+        return;
+    }
+    if histogram.len() < SURVEY_DISTINCT {
+        histogram.insert(key, count);
+        return;
+    }
+    // Evict the least frequent key when the new key is more frequent than it.
+    let least = histogram
+        .iter()
+        .min_by_key(|(_, count)| **count)
+        .map(|(key, count)| (*key, *count));
+    match least {
+        Some((victim, victim_count)) if victim_count < count => {
+            histogram.remove(&victim);
+            histogram.insert(key, count);
+            *dropped += 1;
+        }
+        _ => *dropped += 1,
+    }
+}
+
+/// The unresolved values a document's records hold, by complete type word and
+/// by the reason, with bounded evidence for each: the storage extents it was
+/// stored in, its auxiliary words, its owning structures and sample bytes.
+///
+/// The walk follows embedded records and the records an inline array holds, so
+/// a value is counted where it is stored and once. A map's entries are links
+/// into a block, whose records the walk reaches where they are stored.
+pub fn unresolved_fields(document: &Document) -> BTreeMap<(u32, &'static str), UnresolvedEvidence> {
+    unresolved_in_contents(document.blocks.iter().map(|block| &block.content))
+}
+
+/// The same survey over any sequence of blocks' contents, so the resource form
+/// reports its values by the same rule as the container form.
+pub fn unresolved_in_contents<'a>(
+    contents: impl IntoIterator<Item = &'a Content>,
+) -> BTreeMap<(u32, &'static str), UnresolvedEvidence> {
+    let mut words = BTreeMap::new();
+    for content in contents {
+        if let Content::Records { records, .. } = content {
             for record in records {
-                walk(record, &mut words);
+                survey_record(record, &mut words);
             }
         }
     }
     words
+}
+
+fn survey_record(record: &Record, words: &mut BTreeMap<(u32, &'static str), UnresolvedEvidence>) {
+    for value in &record.fields {
+        survey_value(value, record.structure, words);
+    }
+}
+
+fn survey_value(
+    field_value: &FieldValue,
+    owner: u32,
+    words: &mut BTreeMap<(u32, &'static str), UnresolvedEvidence>,
+) {
+    match &field_value.value {
+        Value::Unresolved {
+            code,
+            upper,
+            auxiliary,
+            category,
+            raw,
+        } => {
+            let word = (u32::from(*upper) << 16) | u32::from(*code);
+            let sample = UnresolvedSample {
+                structure: owner,
+                field: field_value.field.name,
+                offset: field_value.field.offset,
+                extent: field_value.extent,
+                auxiliary: *auxiliary,
+                raw_len: raw.len() as u32,
+                raw: raw.iter().copied().take(SURVEY_BYTES).collect(),
+            };
+            words.entry((word, *category)).or_default().note(sample);
+        }
+        Value::Structure(inner) => survey_record(inner, words),
+        Value::Array(array) => {
+            if let Ok(ArrayElements::Records { records }) = &array.elements {
+                for inner in records {
+                    survey_record(inner, words);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One opaque representation a document holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpaqueField {
+    pub fields: usize,
+    pub width: u32,
+    pub evidence: WidthEvidence,
+}
+
+/// The opaque values a document holds, by complete type word.
+///
+/// An opaque value has an established stored width and no established meaning.
+/// It is reported apart from a value whose width is not established: the first
+/// is a boundary, the second is a gap.
+pub fn opaque_fields(document: &Document) -> BTreeMap<u32, OpaqueField> {
+    opaque_in_contents(document.blocks.iter().map(|block| &block.content))
+}
+
+/// The same survey over any sequence of blocks' contents.
+pub fn opaque_in_contents<'a>(
+    contents: impl IntoIterator<Item = &'a Content>,
+) -> BTreeMap<u32, OpaqueField> {
+    let mut words = BTreeMap::new();
+    for content in contents {
+        if let Content::Records { records, .. } = content {
+            for record in records {
+                survey_opaque_record(record, &mut words);
+            }
+        }
+    }
+    words
+}
+
+fn survey_opaque_record(record: &Record, words: &mut BTreeMap<u32, OpaqueField>) {
+    for field in &record.fields {
+        match &field.value {
+            Value::Opaque {
+                code,
+                upper,
+                width,
+                evidence,
+                ..
+            } => {
+                let word = (u32::from(*upper) << 16) | u32::from(*code);
+                let entry = words.entry(word).or_insert(OpaqueField {
+                    fields: 0,
+                    width: *width,
+                    evidence: *evidence,
+                });
+                entry.fields += 1;
+            }
+            Value::Structure(inner) => survey_opaque_record(inner, words),
+            Value::Array(array) => {
+                if let Ok(ArrayElements::Records { records }) = &array.elements {
+                    for inner in records {
+                        survey_opaque_record(inner, words);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Every stored field value a document holds, by complete type word and by the
+/// representation the decoder read it as. Descriptors occupy no storage and are
+/// not counted. The walk follows embedded records and inline records, so a value
+/// is counted once, where it is stored.
+pub fn field_kinds(document: &Document) -> BTreeMap<u32, BTreeMap<&'static str, usize>> {
+    field_kinds_in_contents(document.blocks.iter().map(|block| &block.content))
+}
+
+/// The same survey over any sequence of blocks' contents.
+pub fn field_kinds_in_contents<'a>(
+    contents: impl IntoIterator<Item = &'a Content>,
+) -> BTreeMap<u32, BTreeMap<&'static str, usize>> {
+    let mut words = BTreeMap::new();
+    for content in contents {
+        if let Content::Records { records, .. } = content {
+            for record in records {
+                survey_kinds_record(record, &mut words);
+            }
+        }
+    }
+    words
+}
+
+fn survey_kinds_record(record: &Record, words: &mut BTreeMap<u32, BTreeMap<&'static str, usize>>) {
+    for field in &record.fields {
+        if field.field.is_descriptor() {
+            continue;
+        }
+        let word = field.field.type_word;
+        *words
+            .entry(word)
+            .or_default()
+            .entry(field.value.kind())
+            .or_insert(0) += 1;
+        match &field.value {
+            Value::Structure(inner) => survey_kinds_record(inner, words),
+            Value::Array(array) => {
+                if let Ok(ArrayElements::Records { records }) = &array.elements {
+                    for inner in records {
+                        survey_kinds_record(inner, words);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The container failures by stable category, for a report or a document.
@@ -838,13 +1153,20 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
                         "block": link.target.block,
                         "offset": link.target.offset,
                         "record": link.target.record,
+                        "decoded": link.decoded,
                     })).collect::<Vec<Json>>(),
+                    "available": entries.available,
+                    "unavailable": entries.unavailable,
                 }),
             },
         }),
         Value::Bitset(bitset) => json!({
             "kind": "bitset",
-            "bits": hash64(bitset.bits),
+            "bits": hash64(bitset.bits()),
+            "bitsWide": bitset.is_wide(),
+            "bytes": bytes_hex(&bitset.bytes),
+            "width": bitset.width,
+            "lane": bitset.lane,
             "bitCount": bitset.bit_count,
             "enumeration": hash32(bitset.enumeration),
             "enumerationCandidates": named(names, bitset.enumeration),
@@ -896,6 +1218,24 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
             "auxiliary": hash32(*auxiliary),
             "bytes": bytes_hex(raw),
             "note": "the value is not read; the bytes of its storage extent are kept",
+        }),
+        Value::Opaque {
+            code,
+            upper,
+            auxiliary,
+            width,
+            evidence,
+            raw,
+        } => json!({
+            "kind": "opaque",
+            "type": format!("0x{code:04X}"),
+            "upper": upper,
+            "typeName": type_name(*code, *upper),
+            "auxiliary": hash32(*auxiliary),
+            "width": width,
+            "widthEvidence": evidence.name(),
+            "bytes": bytes_hex(raw),
+            "note": "the stored width is established; the value's meaning is not",
         }),
     }
 }
@@ -1430,8 +1770,11 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
                         attribute(out, "block", link.target.block);
                         attribute(out, "offset", link.target.offset);
                         attribute(out, "record", link.target.record);
+                        attribute(out, "decoded", link.decoded);
                         out.push_str("/>\n");
                     }
+                    attribute(out, "available", entries.available);
+                    attribute(out, "unavailable", entries.unavailable);
                     close(out, "value", depth);
                 }
             }
@@ -1439,7 +1782,11 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
         Value::Bitset(bitset) => {
             open(out, "value", depth);
             attribute(out, "kind", "bitset");
-            attribute(out, "bits", hash64(bitset.bits));
+            attribute(out, "bits", hash64(bitset.bits()));
+            attribute(out, "bitsWide", bitset.is_wide());
+            attribute(out, "bytes", bytes_hex(&bitset.bytes));
+            attribute(out, "width", bitset.width);
+            attribute(out, "lane", bitset.lane);
             if let Some(count) = bitset.bit_count {
                 attribute(out, "bitCount", count);
             }
@@ -1498,6 +1845,26 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
             }
             attribute(out, "category", *category);
             attribute(out, "auxiliary", hash32(*auxiliary));
+            attribute(out, "bytes", bytes_hex(raw));
+            out.push_str("/>\n");
+        }
+        Value::Opaque {
+            code,
+            upper,
+            auxiliary,
+            width,
+            evidence,
+            raw,
+        } => {
+            open(out, "value", depth);
+            attribute(out, "kind", "opaque");
+            attribute(out, "type", format!("0x{code:04X}"));
+            if *upper != 0 {
+                attribute(out, "upper", upper);
+            }
+            attribute(out, "auxiliary", hash32(*auxiliary));
+            attribute(out, "width", *width);
+            attribute(out, "widthEvidence", evidence.name());
             attribute(out, "bytes", bytes_hex(raw));
             out.push_str("/>\n");
         }
@@ -1567,6 +1934,13 @@ pub fn document_xml(
     attribute(&mut out, "mapsDecoded", counts.maps_decoded);
     attribute(&mut out, "arrayElements", counts.array_elements);
     attribute(&mut out, "arrayElementsKept", counts.array_elements_kept);
+    attribute(&mut out, "opaqueFields", counts.opaque_fields);
+    attribute(&mut out, "bitsetsWide", counts.bitsets_wide);
+    attribute(
+        &mut out,
+        "mapEntriesUnavailable",
+        counts.map_entries_unavailable,
+    );
     attribute(
         &mut out,
         "unresolvedReferences",
@@ -1837,6 +2211,9 @@ pub(crate) fn counts_object(counts: &Counts, distinct_roots: usize) -> Json {
         "mapsDecoded": counts.maps_decoded,
         "arrayElements": counts.array_elements,
         "arrayElementsKept": counts.array_elements_kept,
+        "opaqueFields": counts.opaque_fields,
+        "bitsetsWide": counts.bitsets_wide,
+        "mapEntriesUnavailable": counts.map_entries_unavailable,
         "unresolvedReferences": counts.unresolved_references,
         "truncatedPools": counts.truncated_pools,
         // A container's roots are the structure names nothing embeds. A

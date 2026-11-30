@@ -164,7 +164,7 @@ fn a_resource_row_exports_the_shared_metadata_document() {
     assert!(output.status.success(), "{}", stderr(&output));
 
     let export: Value = serde_json::from_slice(&std::fs::read(&output_json).unwrap()).unwrap();
-    assert_eq!(export["schema"], "leonida-forge.odrp-document/2");
+    assert_eq!(export["schema"], "leonida-forge.odrp-document/3");
     assert_eq!(export["source"]["format"], "0drp");
     assert_eq!(export["source"]["status"], "decoded");
     assert_eq!(export["source"]["row"], 0);
@@ -233,7 +233,7 @@ fn a_resource_row_exports_xml_that_names_itself_as_generated() {
     let xml = std::fs::read_to_string(&output_xml).unwrap();
     assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
     assert!(xml.contains("format=\"0drp\""));
-    assert!(xml.contains("schema=\"leonida-forge.odrp-document/2\""));
+    assert!(xml.contains("schema=\"leonida-forge.odrp-document/3\""));
     assert!(xml.contains("segment=\"graphics\""));
     assert!(xml.contains("kind=\"text\""));
     assert!(xml.contains("text=\"second\""));
