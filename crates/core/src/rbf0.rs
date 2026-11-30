@@ -491,6 +491,7 @@ pub fn document_xml(document: &Document, source: &[(&str, String)]) -> String {
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     open(&mut out, "rbf0", 0);
     attribute(&mut out, "generator", "leonida-forge");
+    attribute(&mut out, "schema", crate::metadata::RBF0_SCHEMA);
     attribute(&mut out, "format", "rbf0");
     attribute(&mut out, "status", document.status());
     attribute(&mut out, "versioned", document.header.versioned);

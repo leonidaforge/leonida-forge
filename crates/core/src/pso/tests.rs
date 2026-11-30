@@ -305,6 +305,8 @@ fn the_xml_view_is_well_formed_and_carries_the_same_facts() {
     let root = parsed.root_element();
     assert_eq!(root.tag_name().name(), "meta");
     assert_eq!(root.attribute("status"), Some("decoded"));
+    // A version-aware reader can tell the contract from the document itself.
+    assert_eq!(root.attribute("schema"), Some("leonida-forge.psin-document/3"));
     assert_eq!(root.attribute("records"), Some("2"));
     let source_element = root
         .children()

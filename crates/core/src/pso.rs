@@ -1912,6 +1912,8 @@ pub fn document_xml(
     let mut out = String::new();
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     open(&mut out, "meta", 0);
+    attribute(&mut out, "generator", "leonida-forge");
+    attribute(&mut out, "schema", crate::metadata::PSO_SCHEMA);
     attribute(&mut out, "format", "pso");
     attribute(&mut out, "status", status);
     attribute(&mut out, "structures", counts.structures);

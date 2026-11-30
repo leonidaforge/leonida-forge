@@ -156,6 +156,11 @@ map links with `decoded`, `available` and `unavailable`. Version 2 used the same
 identifier for two different map representations, which is the compatibility
 defect version 3 corrects. `leonida-forge.rbf0-document/1` is unchanged.
 
+Both views carry the contract at the root: the JSON document's `schema` field and
+the XML root element's `schema` attribute. A consumer must read it and reject a
+contract it does not know, because the same element name carries different
+representations across versions.
+
 ## Counts
 
 | Field | Meaning |

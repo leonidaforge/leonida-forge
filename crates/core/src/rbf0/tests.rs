@@ -168,7 +168,9 @@ fn xml_is_generated_and_keeps_the_names_as_attributes() {
     ];
     let xml = document_xml(&document, &source);
     assert!(xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"));
-    assert!(xml.contains(r#"<rbf0 generator="leonida-forge" format="rbf0" status="decoded""#));
+    assert!(xml.contains(
+        r#"<rbf0 generator="leonida-forge" schema="leonida-forge.rbf0-document/1" format="rbf0" status="decoded""#
+    ));
     assert!(xml.contains(r#"<source archive="data.rpf" row="41"/>"#));
     assert!(xml.contains(r#"<element index="0" name="screen""#));
     assert!(xml.contains(r#"<attribute index="1" name="kind""#));
