@@ -98,10 +98,10 @@ classification was wrong. An unrecognised state now reports its own name.
 
 | Input | Command | Decoded | Throughput |
 | ----- | ------- | ------- | ---------- |
-| `bench/payloads`, 12 payloads, fresh state | `discovery bench` | 7.4 MB | 13.1 MiB/s |
-| the same, populated state | `discovery bench` | 7.4 MB | 14.4 MiB/s |
-| `game_scarlett_master.exe` | `discovery scan` | 120.2 MB | 11.3 MiB/s |
-| `script.rpf` | `discovery scan` | 7.1 MiB | complete, 0 failures |
+| `bench/payloads`, 12 payloads, fresh state | `debug discovery bench` | 7.4 MB | 13.1 MiB/s |
+| the same, populated state | `debug discovery bench` | 7.4 MB | 14.4 MiB/s |
+| `game_scarlett_master.exe` | `debug discovery scan` | 120.2 MB | 11.3 MiB/s |
+| `script.rpf` | `debug discovery scan` | 7.1 MiB | complete, 0 failures |
 
 Stage times for the fresh bench run: extract 0.152 s, persist 0.249 s, flush
 0.024 s, reconcile 0.015 s, total 0.560 s. Persistence is the largest stage.
@@ -138,11 +138,36 @@ warnings` and `cargo test --workspace` pass. New coverage:
   reconciliation, merged LUT export, audit and the coverage reports depend on it
   finishing.
 
+## Two-phase pipeline
+
+One pass over the installation interleaves hash discovery with string scanning,
+which ties the two costs together. The pipeline is being split instead.
+
+Phase 1 collects the base map and nothing else: every row key, and the
+identifier positions of each decoded document. `--hashes-only` does that. It
+skips string extraction, so the bytes of a payload no decoder recognises are
+never scanned, and it skips the matching pass including its per-archive joins.
+
+Phase 2 probes that map. Each worker loads it into memory, scans one source,
+hashes each candidate and asks whether the value is present. A miss costs one
+hash and no database write, which removes the thirteen `candidate_key` rows per
+string and the watermark joins that dominate the single-pass run.
+
+Known gaps to close inside phase 2: a payload is currently decoded twice, once
+to classify and once to scan, and binary payloads are scanned three times for
+UTF-8, UTF-16LE and UTF-16BE. Parallelism multiplies both, so they should be
+fixed before the worker count is raised.
+
+## Where the command lives
+
+The whole tree is under `debug`, not at the top level: an installation-wide
+scan is research tooling, not part of the public archive interface.
+
 ## Operating the run
 
 ```powershell
 # start or resume (add --new-run to start over)
-& C:\research\build\asd-r5\release\lforge.exe discovery scan "D:\GTA VI" `
+& C:\research\build\asd-r5\release\lforge.exe debug discovery scan "D:\GTA VI" `
   --executable "D:\GTA VI\game_scarlett_master.exe" `
   --state C:\research\archive-string-hash-discovery\state\installation.sqlite `
   --temp C:\research\archive-string-hash-discovery\temp `
@@ -151,11 +176,11 @@ warnings` and `cargo test --workspace` pass. New coverage:
   --overwrite --json
 
 # progress, failures, retry, final reconciliation, export
-& ... discovery status    --state ...\installation.sqlite --json
-& ... discovery failures  --state ...\installation.sqlite --limit 0 --json
-& ... discovery retry     --state ...\installation.sqlite
-& ... discovery reconcile --state ...\installation.sqlite --json
-& ... discovery export --state ...\installation.sqlite `
+& ... debug discovery status    --state ...\installation.sqlite --json
+& ... debug discovery failures  --state ...\installation.sqlite --limit 0 --json
+& ... debug discovery retry     --state ...\installation.sqlite
+& ... debug discovery reconcile --state ...\installation.sqlite --json
+& ... debug discovery export --state ...\installation.sqlite `
     --output ...\output\merged --merge ...\baseline-c24095f --overwrite --json
 ```
 
