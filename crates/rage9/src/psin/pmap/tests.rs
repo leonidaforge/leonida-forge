@@ -452,3 +452,267 @@ fn a_block_past_the_payload_is_reported_without_panicking() {
             .any(|issue| issue.contains("past the"))
     );
 }
+
+#[test]
+fn a_flag_byte_that_is_not_zero_or_one_keeps_its_bytes() {
+    let ty = structure(0x0010_0000, 1, &[field(0, 0x0AAA_AAAA, 0x00, 0, 0)], 0);
+    let payload = container(&[(0x0010_0000, vec![2])], &[ty], None, None, None);
+    let document = decode(&payload).expect("a PMAP document");
+    let Content::Instances { records, .. } = &document.blocks[0].content else {
+        panic!("the block holds records");
+    };
+    assert_eq!(
+        records[0].fields[0].value,
+        Value::Opaque {
+            width: 1,
+            bytes: vec![2]
+        }
+    );
+}
+
+#[test]
+fn an_inline_string_whose_tail_is_not_zero_keeps_its_bytes() {
+    let ty = structure(0x0010_0000, 16, &[field(0, 0x0AAA_AAAA, 0x0B, 3, 0)], 0);
+    let mut record = vec![0u8; 16];
+    record[..4].copy_from_slice(b"kac_");
+    // The marker says four bytes, but byte 4 is not zero, so the terminator and
+    // the marker disagree.
+    record[4] = b'X';
+    record[15] = 0x80 | 4;
+    let payload = container(&[(0x0010_0000, record)], &[ty], None, None, None);
+    let document = decode(&payload).expect("a PMAP document");
+    let Content::Instances { records, .. } = &document.blocks[0].content else {
+        panic!("the block holds records");
+    };
+    assert!(matches!(
+        records[0].fields[0].value,
+        Value::Opaque { width: 16, .. }
+    ));
+}
+
+#[test]
+fn the_value_budget_bounds_records_times_fields() {
+    let ty = structure(
+        0x0010_0000,
+        2,
+        &[
+            field(0, 0x0AAA_AAAA, 0x00, 0, 0),
+            field(0, 0x0AAA_AAAB, 0x00, 0, 1),
+        ],
+        0,
+    );
+    let payload = container(
+        &[(0x0010_0000, vec![1, 0, 1, 0, 1, 0])],
+        &[ty],
+        None,
+        None,
+        None,
+    );
+    let document = decode_with(
+        &payload,
+        Limits {
+            nodes: 3,
+            ..Limits::default()
+        },
+    )
+    .expect("a PMAP document");
+    assert_eq!(document.status(), "partial");
+    assert_eq!(document.record_count(), 1);
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("value limit")),
+        "{:?}",
+        document.issues
+    );
+}
+
+#[test]
+fn a_type_declared_twice_is_reported() {
+    let first = structure(0x0010_0000, 1, &[], 0);
+    let second = structure(0x0010_0000, 2, &[], 0);
+    let payload = container(&[], &[first, second], None, None, None);
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.types.len(), 2);
+    assert_eq!(document.status(), "partial");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("declared twice"))
+    );
+}
+
+#[test]
+fn a_duplicate_field_offset_is_reported_and_the_record_stays_decoded() {
+    let ty = structure(
+        0x0010_0000,
+        1,
+        &[
+            field(0, 0x0AAA_AAAA, 0x00, 0, 0),
+            field(0, 0x0AAA_AAAB, 0x00, 0, 0),
+        ],
+        0,
+    );
+    let payload = container(&[(0x0010_0000, vec![1])], &[ty], None, None, None);
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "decoded");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("repeats the offset"))
+    );
+}
+
+#[test]
+fn a_name_reference_to_a_missing_or_wrong_block_is_a_fault() {
+    let ty = structure(
+        0x0010_0000,
+        24,
+        &[
+            field(0, 0x0AAA_AAAA, 0x0B, 2, 0),
+            field(0, 0x0AAA_AAAB, 0x0B, 2, 8),
+            field(0, 0x0AAA_AAAC, 0x0B, 2, 16),
+        ],
+        0,
+    );
+    let mut record = vec![0u8; 24];
+    // A null word, a block the directory does not hold, and a block that exists
+    // but is not the name table.
+    record[..4].copy_from_slice(&0u32.to_be_bytes());
+    record[8..12].copy_from_slice(&reference(0, 99).to_be_bytes());
+    record[16..20].copy_from_slice(&reference(0, 2).to_be_bytes());
+    let payload = container(
+        &[
+            (1, names(&["chassis"])),
+            (0x0010_0000, record),
+            (0x0020_0000, vec![0]),
+        ],
+        &[ty],
+        None,
+        None,
+        None,
+    );
+    let document = decode(&payload).expect("a PMAP document");
+    let Content::Instances { records, .. } = &document.blocks[1].content else {
+        panic!("the second block holds records");
+    };
+    let fault = |index: usize| match &records[0].fields[index].value {
+        Value::Name { text, .. } => match text {
+            Err(fault) => *fault,
+            Ok(text) => panic!("expected a fault, got {text}"),
+        },
+        other => panic!("expected a name, got {other:?}"),
+    };
+    assert_eq!(fault(0), NameFault::BlockOutside);
+    assert_eq!(fault(1), NameFault::BlockOutside);
+    assert_eq!(fault(2), NameFault::NotNameBlock);
+}
+
+#[test]
+fn a_block_that_starts_inside_the_header_is_reported() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    let mut payload = container(&[(0x0010_0000, vec![1])], &[ty], None, None, None);
+    let first = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let directory = first + 8;
+    // The first record's offset word; the id word sits four bytes earlier.
+    payload[directory + 0x14..directory + 0x18].copy_from_slice(&8u32.to_be_bytes());
+    let document = decode(&payload).expect("a PMAP document");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("inside the container header"))
+    );
+}
+
+#[test]
+fn a_block_whose_id_names_an_enumeration_says_so() {
+    let ty = enumeration(0x0010_0000, &[(0x0AAA_AAAA, 1)]);
+    let payload = container(&[(0x0010_0000, vec![0, 0])], &[ty], None, None, None);
+    let document = decode(&payload).expect("a PMAP document");
+    let Content::Opaque { reason } = &document.blocks[0].content else {
+        panic!("the block is kept opaque");
+    };
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("enumeration"))
+    );
+    assert_eq!(document.status(), "partial");
+}
+
+#[test]
+fn a_low_id_block_is_counted_as_unread_without_making_the_document_partial() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    let payload = container(
+        &[(2, vec![0xDE, 0xAD]), (0x0010_0000, vec![1])],
+        &[ty],
+        None,
+        None,
+        None,
+    );
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "decoded");
+    assert_eq!(document.unread_blocks(), 1);
+    assert!(matches!(
+        document.blocks[0].content,
+        Content::Opaque { reason: None }
+    ));
+}
+
+#[test]
+fn an_stns_table_that_is_not_whole_identifiers_is_partial() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    let mut stns = Vec::new();
+    stns.extend_from_slice(&1u32.to_le_bytes());
+    stns.extend_from_slice(&0u32.to_le_bytes());
+    stns.extend_from_slice(&20u32.to_le_bytes());
+    stns.extend_from_slice(&[0x11; 20]);
+    stns.resize(stns.len().next_multiple_of(16), 0);
+    let payload = container(&[(0x0010_0000, vec![0])], &[ty], None, None, Some(stns));
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "partial");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("not a whole number of 16-byte identifiers"))
+    );
+}
+
+#[test]
+fn an_stns_body_with_no_tables_must_be_an_empty_header() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    let mut stns = Vec::new();
+    stns.extend_from_slice(&0u32.to_le_bytes());
+    stns.extend_from_slice(&0u32.to_le_bytes());
+    stns.extend_from_slice(&[0x11; 8]);
+    let payload = container(&[(0x0010_0000, vec![0])], &[ty], None, None, Some(stns));
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "partial");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("declares no tables"))
+    );
+}
+
+#[test]
+fn an_stfn_leading_word_is_not_claimed_as_a_count() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    let mut stfn = Vec::new();
+    // A word that is not the entry count, then one 16-byte identifier.
+    stfn.extend_from_slice(&0x8306_0001u32.to_be_bytes());
+    stfn.extend_from_slice(&[0x22; 16]);
+    let payload = container(&[(0x0010_0000, vec![0])], &[ty], None, Some(stfn), None);
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "decoded");
+    let identifiers = &document.identifiers[0];
+    assert_eq!(identifiers.tag, *b"STFN");
+    assert_eq!(identifiers.leading, Some(0x8306_0001));
+    assert_eq!(identifiers.tables[0].entries.len(), 1);
+}

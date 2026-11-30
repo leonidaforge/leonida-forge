@@ -39,6 +39,7 @@
 //! limited before allocation, offsets use checked arithmetic, and a malformed
 //! span stops the walk with a note rather than guessing.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use super::{Family, Section, parse as parse_framing};
@@ -53,6 +54,8 @@ pub const MAX_RECORDS: usize = 1 << 20;
 pub const MAX_NODES: usize = 1 << 22;
 /// The largest identifier table accepted.
 pub const MAX_IDENTIFIERS: usize = 1 << 20;
+/// How many directory notes are listed before they are summarised.
+const MAX_DIRECTORY_ISSUES: usize = 16;
 
 /// The kind byte of a `PSCH` value that describes a structure.
 const KIND_STRUCTURE: u8 = 0;
@@ -73,11 +76,13 @@ const REFERENCE_BLOCK_MASK: u32 = 0x000f_ffff;
 /// How far the byte offset in a name reference is shifted.
 const REFERENCE_OFFSET_SHIFT: u32 = 20;
 
-/// A read budget, spent by every instance record kept.
+/// A read budget, spent by every instance record kept and every value kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     /// Instance records the whole document may decode.
     pub records: usize,
+    /// Instance field values the whole document may keep.
+    pub nodes: usize,
     /// Fields one type may declare.
     pub members: usize,
 }
@@ -86,6 +91,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             records: MAX_RECORDS,
+            nodes: MAX_NODES,
             members: MAX_MEMBERS,
         }
     }
@@ -126,7 +132,13 @@ pub fn is_pmap(payload: &[u8]) -> bool {
     let Some(first) = be_u32(payload, 4) else {
         return false;
     };
-    payload.get(first as usize..first as usize + 4) == Some(b"PMAP")
+    let Some(start) = usize::try_from(first).ok() else {
+        return false;
+    };
+    let Some(end) = start.checked_add(4) else {
+        return false;
+    };
+    payload.get(start..end) == Some(b"PMAP")
 }
 
 fn be_u16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -290,7 +302,8 @@ impl NameFault {
 /// A field's value, as far as this decoder establishes it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
-    /// A one-byte flag, `kind` 0: zero or one in every stored value.
+    /// A one-byte flag, `kind` 0: zero or one. Any other byte is kept opaque,
+    /// because nothing establishes it as a flag.
     Bool(bool),
     /// A 32-bit hash, `kind` 0x0B qualifier 7. The extent may be wider; the
     /// value is the first four bytes.
@@ -306,12 +319,16 @@ pub enum Value {
         offset: u32,
         text: Result<String, NameFault>,
     },
-    /// A field that occupies no storage of its own.
+    /// A field that occupies no storage of its own. This decoder never produces
+    /// it: a descriptor is not an instance value. It exists for a document built
+    /// by a caller.
     Empty,
     /// A field whose storage extent is established and whose representation is
     /// not. The bytes are kept exactly.
     Opaque { width: u32, bytes: Vec<u8> },
-    /// A field the schema places outside the payload, with what could be read.
+    /// A field the schema places outside its record. Nothing of the field can be
+    /// read, so the extent is zero and the bytes are empty; this is a structural
+    /// fault, not an unread value.
     Partial { width: u32, bytes: Vec<u8> },
 }
 
@@ -386,7 +403,9 @@ pub struct IdentifierTable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identifiers {
     pub tag: [u8; 4],
-    /// The count word, where the tag stores one before the tables.
+    /// The first word some tags store before the tables. It is the table count
+    /// for `STNS`; for `STFN` it is kept as stored, because the one payload that
+    /// carries the section does not store the entry count there.
     pub leading: Option<u32>,
     pub tables: Vec<IdentifierTable>,
     /// Whether the body tiled exactly into tables.
@@ -461,6 +480,17 @@ impl Document {
             .count()
     }
 
+    /// Blocks whose id has no decoded grammar here: an id below `0x100` other
+    /// than the name table. Their bytes stay in the payload. They do not make a
+    /// document partial, because nothing about them is malformed; they are a
+    /// completeness fact a reader has to see.
+    pub fn unread_blocks(&self) -> usize {
+        self.blocks
+            .iter()
+            .filter(|block| matches!(block.content, Content::Opaque { reason: None }))
+            .count()
+    }
+
     /// Records decoded across every instance block.
     pub fn record_count(&self) -> usize {
         self.blocks
@@ -472,7 +502,9 @@ impl Document {
             .sum()
     }
 
-    /// Values the decoder interpreted, and values it kept opaque.
+    /// Values the decoder interpreted, and values it kept opaque. A partial
+    /// value is a structural fault and is counted by
+    /// [`Document::partial_value_count`].
     pub fn value_counts(&self) -> (usize, usize) {
         let mut interpreted = 0;
         let mut opaque = 0;
@@ -483,13 +515,35 @@ impl Document {
             for record in records {
                 for field in &record.fields {
                     match &field.value {
-                        Value::Opaque { .. } | Value::Partial { .. } | Value::Empty => opaque += 1,
+                        Value::Partial { .. } => {}
+                        Value::Opaque { .. } | Value::Empty => opaque += 1,
                         _ => interpreted += 1,
                     }
                 }
             }
         }
         (interpreted, opaque)
+    }
+
+    /// Fields the schema placed outside their record. Each one is a structural
+    /// fault: the field's storage cannot be read at all.
+    pub fn partial_value_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| match &block.content {
+                Content::Instances { records, .. } => records
+                    .iter()
+                    .map(|record| {
+                        record
+                            .fields
+                            .iter()
+                            .filter(|field| matches!(field.value, Value::Partial { .. }))
+                            .count()
+                    })
+                    .sum(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// How many name references resolved and how many did not.
@@ -590,24 +644,78 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         .as_ref()
         .ok_or_else(|| invalid("the PMAP block directory did not parse"))?;
 
-    let mut issues = Vec::new();
+    // The framing walk already checked the directory against its own
+    // predictions. Those facts are part of what does not add up, so they are
+    // kept rather than dropped.
+    let mut issues = report.issues.clone();
+    if let Some(table) = &report.section_table
+        && let Some(error) = &table.tiling_error
+    {
+        issues.push(format!("the PSCH table does not tile: {error}"));
+    }
     let mut blocks: Vec<Block> = Vec::with_capacity(directory.blocks.len());
+    let mut directory_notes = 0usize;
     for (index, record) in directory.blocks.iter().enumerate() {
+        let number = index + 1;
         let end = u64::from(record.offset) + u64::from(record.len);
+        let mut note = |issues: &mut Vec<String>, message: String| {
+            directory_notes += 1;
+            if directory_notes <= MAX_DIRECTORY_ISSUES {
+                issues.push(message);
+            }
+        };
         if end > payload.len() as u64 {
-            issues.push(format!(
-                "block {} spans {:#x}..{end:#x}, past the {:#x} byte payload",
-                index + 1,
-                record.offset,
-                payload.len()
-            ));
+            note(
+                &mut issues,
+                format!(
+                    "block {number} spans {:#x}..{end:#x}, past the {:#x} byte payload",
+                    record.offset,
+                    payload.len()
+                ),
+            );
+        }
+        if record.offset < 0x10 {
+            note(
+                &mut issues,
+                format!(
+                    "block {number} starts at {:#x}, inside the container header and pre-section marker",
+                    record.offset
+                ),
+            );
+        }
+        if end > u64::from(report.first_offset) {
+            note(
+                &mut issues,
+                format!(
+                    "block {number} ends at {end:#x}, past the first section at {:#x}",
+                    report.first_offset
+                ),
+            );
+        }
+        if record.len == 0 {
+            note(&mut issues, format!("block {number} is empty"));
+        }
+        if directory.blocks[..index]
+            .iter()
+            .any(|other| other.id == record.id)
+        {
+            note(
+                &mut issues,
+                format!("block {number} repeats the id 0x{:08X}", record.id),
+            );
         }
         blocks.push(Block {
-            index: index as u32 + 1,
+            index: number as u32,
             id: record.id,
             offset: record.offset,
             len: record.len,
         });
+    }
+    if directory_notes > MAX_DIRECTORY_ISSUES {
+        issues.push(format!(
+            "{} further directory notes are not listed",
+            directory_notes - MAX_DIRECTORY_ISSUES
+        ));
     }
 
     let psch_section = section(&report.sections, b"PSCH")
@@ -633,13 +741,16 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
 
     let mut contents = Vec::with_capacity(blocks.len());
     let mut record_budget = limits.records;
+    let mut node_budget = limits.nodes;
     for block in &blocks {
         let content = read_block(
             payload,
             *block,
             &types,
             name_table.as_ref(),
+            blocks.len(),
             &mut record_budget,
+            &mut node_budget,
             &mut issues,
         );
         contents.push(BlockContent {
@@ -724,6 +835,7 @@ fn read_types(
 
     let mut at = table_end;
     let mut entries = Vec::with_capacity(count);
+    let mut ids = HashSet::with_capacity(count);
     let mut whole = true;
     for (index, (id, offset)) in pairs.iter().enumerate() {
         if *offset as usize != at + 8 {
@@ -734,6 +846,12 @@ fn read_types(
             ));
             whole = false;
             break;
+        }
+        if !ids.insert(*id) {
+            issues.push(format!(
+                "type 0x{id:08X} is declared twice; a block that names it uses the first definition"
+            ));
+            whole = false;
         }
         let header = be_u32(body, at).ok_or_else(|| invalid("a type value is truncated"))?;
         let kind = (header >> 24) as u8;
@@ -784,6 +902,18 @@ fn read_types(
                             field.name, field.offset
                         ));
                         whole = false;
+                    }
+                }
+                // Two stored fields at one offset read the same bytes as two
+                // different kinds. Neither is preferred, so both are kept and
+                // the fact is reported.
+                let mut offsets = HashSet::with_capacity(fields.len());
+                for field in fields.iter().filter(|field| !field.is_descriptor()) {
+                    if !offsets.insert(field.offset) {
+                        issues.push(format!(
+                            "type 0x{id:08X}: field 0x{:08X} repeats the offset {}",
+                            field.name, field.offset
+                        ));
                     }
                 }
                 let trailer = be_u32(body_slice, 8 + 12 * members).unwrap_or(0);
@@ -895,6 +1025,7 @@ fn read_names(
                 offset: at as u32,
                 text: Err("not NUL-terminated".to_string()),
             });
+            at = bytes.len();
             break;
         };
         let text = match std::str::from_utf8(&rest[..nul]) {
@@ -907,16 +1038,25 @@ fn read_names(
         });
         at += nul + 1;
     }
+    if at < bytes.len() {
+        issues.push(format!(
+            "the name block was cut at {MAX_NODES} entries; {} bytes are not read",
+            bytes.len() - at
+        ));
+    }
     Some(entries)
 }
 
 /// Reads one block.
+#[allow(clippy::too_many_arguments)]
 fn read_block(
     payload: &[u8],
     block: Block,
     types: &[TypeEntry],
     names: Option<&Vec<NameEntry>>,
+    block_count: usize,
     record_budget: &mut usize,
+    node_budget: &mut usize,
     issues: &mut Vec<String>,
 ) -> Content {
     let start = block.offset as usize;
@@ -938,15 +1078,20 @@ fn read_block(
         Definition::Structure(structure) if entry.id == block.id => Some(structure),
         _ => None,
     }) else {
-        return Content::Opaque {
-            reason: if block.id < 0x100 {
-                None
-            } else {
-                Some("the block's id names no type in this document".to_string())
-            },
+        let reason = if types.iter().any(|entry| entry.id == block.id) {
+            Some("the block's id names an enumeration, which has no record layout".to_string())
+        } else if block.id < 0x100 {
+            None
+        } else {
+            Some("the block's id names no type in this document".to_string())
         };
+        return Content::Opaque { reason };
     };
     if structure.size == 0 {
+        issues.push(format!(
+            "block {} (0x{:08X}) names a structure whose record size is zero",
+            block.index, block.id
+        ));
         return Content::Opaque {
             reason: Some("the structure's record size is zero".to_string()),
         };
@@ -961,15 +1106,28 @@ fn read_block(
         };
     }
     let total = block.len / structure.size;
-    let take = (total as usize).min(*record_budget);
+    let stored: Vec<Field> = structure.stored_fields().copied().collect();
+    let mut take = (total as usize).min(*record_budget);
     if take < total as usize {
         issues.push(format!(
             "block {} was cut at {take} of {total} records by the record limit",
             block.index
         ));
     }
+    // Every record keeps one value per stored field, so the value budget bounds
+    // the product of the two, not each of them separately.
+    if let Some(fields) = std::num::NonZeroUsize::new(stored.len()) {
+        let by_values = node_budget.checked_div(fields.get()).unwrap_or(0);
+        if by_values < take {
+            issues.push(format!(
+                "block {} was cut at {by_values} of {total} records by the value limit",
+                block.index
+            ));
+            take = by_values;
+        }
+    }
     *record_budget -= take;
-    let stored: Vec<Field> = structure.stored_fields().copied().collect();
+    *node_budget -= take.saturating_mul(stored.len());
     let mut records = Vec::with_capacity(take);
     for index in 0..take {
         let base = index * structure.size as usize;
@@ -989,17 +1147,21 @@ fn read_block(
             let field_start = base.saturating_add(u32::from(field.offset) as usize);
             let field_end = field_start.saturating_add(extent as usize);
             let Some(raw) = bytes.get(field_start..field_end) else {
+                // The record is whole, so this cannot happen; if the rule ever
+                // breaks, keep what is there rather than claim the extent.
+                let available = bytes.get(field_start..).unwrap_or_default();
+                let kept = &available[..available.len().min(extent as usize)];
                 fields.push(InstanceField {
                     field: *field,
                     extent,
                     value: Value::Partial {
                         width: extent,
-                        bytes: Vec::new(),
+                        bytes: kept.to_vec(),
                     },
                 });
                 continue;
             };
-            let value = decode_value(*field, extent, raw, names);
+            let value = decode_value(*field, extent, raw, names, block_count);
             fields.push(InstanceField {
                 field: *field,
                 extent,
@@ -1021,10 +1183,18 @@ fn read_block(
 }
 
 /// Where a name reference points, and the string there.
-fn resolve_name(word: u32, names: Option<&Vec<NameEntry>>) -> Result<String, NameFault> {
+///
+/// A reference word names a block and a byte offset. Only a block that exists
+/// and is the name table can carry a name, and only an offset that starts an
+/// entry identifies one.
+fn resolve_name(
+    word: u32,
+    names: Option<&Vec<NameEntry>>,
+    block_count: usize,
+) -> Result<String, NameFault> {
     let block = word & REFERENCE_BLOCK_MASK;
     let offset = word >> REFERENCE_OFFSET_SHIFT;
-    if block == 0 {
+    if block == 0 || block as usize > block_count {
         return Err(NameFault::BlockOutside);
     }
     if block != NAME_BLOCK {
@@ -1033,10 +1203,12 @@ fn resolve_name(word: u32, names: Option<&Vec<NameEntry>>) -> Result<String, Nam
     let Some(names) = names else {
         return Err(NameFault::BlockOutside);
     };
+    // Entries are appended in ascending offset order, so the lookup is a
+    // binary search rather than a scan of the whole table per reference.
     let entry = names
-        .iter()
-        .find(|entry| entry.offset == offset)
-        .ok_or(NameFault::OffsetPastTable)?;
+        .binary_search_by_key(&offset, |entry| entry.offset)
+        .map(|index| &names[index])
+        .map_err(|_| NameFault::OffsetPastTable)?;
     match &entry.text {
         Ok(text) => Ok(text.clone()),
         Err(_) => Err(NameFault::NotAString),
@@ -1045,12 +1217,24 @@ fn resolve_name(word: u32, names: Option<&Vec<NameEntry>>) -> Result<String, Nam
 
 /// Reads a field's value where the population established the representation,
 /// and keeps the bytes where it did not.
-fn decode_value(field: Field, extent: u32, raw: &[u8], names: Option<&Vec<NameEntry>>) -> Value {
+fn decode_value(
+    field: Field,
+    extent: u32,
+    raw: &[u8],
+    names: Option<&Vec<NameEntry>>,
+    block_count: usize,
+) -> Value {
     if extent == 0 {
         return Value::Empty;
     }
     if field.kind == KIND_BOOL && field.qualifier == 0 && extent == 1 {
-        return Value::Bool(raw[0] != 0);
+        // The population stores zero or one in every flag. Any other byte is
+        // not established as a flag, so it keeps its bytes.
+        match raw[0] {
+            0 => return Value::Bool(false),
+            1 => return Value::Bool(true),
+            _ => {}
+        }
     }
     if field.kind == KIND_NAME {
         match field.qualifier {
@@ -1069,12 +1253,16 @@ fn decode_value(field: Field, extent: u32, raw: &[u8], names: Option<&Vec<NameEn
                     return Value::Hash32(value);
                 }
             }
-            // An inline string: at most fifteen bytes, then 0x80 | length.
+            // An inline string: at most fifteen bytes, then 0x80 | length. The
+            // bytes after the terminator must be zero, or the marker and the
+            // terminator disagree about the string.
             3 => {
                 if extent == 16 {
                     let body = &raw[..15];
                     let length = body.iter().position(|byte| *byte == 0).unwrap_or(15);
+                    let tail_is_zero = body[length..].iter().all(|byte| *byte == 0);
                     if raw[15] == 0x80 | (length as u8)
+                        && tail_is_zero
                         && let Ok(text) = std::str::from_utf8(&body[..length])
                     {
                         return Value::Text(text.to_string());
@@ -1093,7 +1281,7 @@ fn decode_value(field: Field, extent: u32, raw: &[u8], names: Option<&Vec<NameEn
                         word,
                         block,
                         offset,
-                        text: resolve_name(word, names),
+                        text: resolve_name(word, names, block_count),
                     };
                 }
             }
@@ -1120,80 +1308,125 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
                 ));
                 parsed = false;
             }
-            tables.push(IdentifierTable {
-                id: None,
-                entries: chunks16(body, 0, body.len()),
-            });
+            let (entries, complete) = chunks16(body, 0, body.len());
+            if !complete {
+                issues.push(format!(
+                    "the STDN body was cut at the {MAX_IDENTIFIERS} identifier limit"
+                ));
+                parsed = false;
+            }
+            tables.push(IdentifierTable { id: None, entries });
         }
         b"STFN" => {
             if body.len() < 4 || !(body.len() - 4).is_multiple_of(16) {
                 issues.push(format!(
-                    "the STFN body is {} bytes, not a count word and 16-byte identifiers",
+                    "the STFN body is {} bytes, not a leading word and 16-byte identifiers",
                     body.len()
                 ));
                 parsed = false;
                 leading = be_u32(body, 0);
             } else {
+                // The leading word is kept as stored. In the one payload that
+                // carries this section it is not the entry count, so no rule is
+                // claimed for it.
                 leading = be_u32(body, 0);
-                tables.push(IdentifierTable {
-                    id: None,
-                    entries: chunks16(body, 4, body.len()),
-                });
+                let (entries, complete) = chunks16(body, 4, body.len());
+                if !complete {
+                    issues.push(format!(
+                        "the STFN body was cut at the {MAX_IDENTIFIERS} identifier limit"
+                    ));
+                    parsed = false;
+                }
+                tables.push(IdentifierTable { id: None, entries });
             }
         }
         b"STNS" => {
             // `u32` table count, `u32` version, then every table's length and
-            // — for all but the last — its id, then the tables themselves and
-            // zero padding to a 16-byte boundary.
-            let count = le_u32(body, 0).unwrap_or(0) as usize;
-            if count == 0 {
-                // The population stores an all-zero body here; nothing to read.
-            } else if count > 16 {
+            // (for all but the last) its id, then the tables themselves and
+            // zero padding to a 16-byte boundary. The version word is present
+            // in every observed body and is not interpreted.
+            if body.len() < 8 {
                 issues.push(format!(
-                    "the STNS section declares {count} tables, more than the 16 limit"
+                    "the STNS body is {} bytes, shorter than its count and version words",
+                    body.len()
                 ));
                 parsed = false;
             } else {
-                let mut lengths = Vec::with_capacity(count);
-                let mut ids = Vec::with_capacity(count);
-                let mut at = 8usize;
-                for index in 0..count {
-                    let Some(length) = le_u32(body, at) else {
-                        parsed = false;
-                        break;
-                    };
-                    at += 4;
-                    lengths.push(length as usize);
-                    if index + 1 < count {
-                        let id = le_u32(body, at);
-                        at += 4;
-                        ids.push(id);
-                    } else {
-                        ids.push(None);
-                    }
-                }
-                for (index, length) in lengths.iter().enumerate() {
-                    let Some(bytes) = body.get(at..at + length) else {
+                let count = le_u32(body, 0).unwrap_or(0) as usize;
+                leading = Some(count as u32);
+                if count == 0 {
+                    // The population stores an all-zero body here.
+                    if body.len() > 16 || body.iter().any(|byte| *byte != 0) {
                         issues.push(format!(
-                            "STNS table {index} spans {at:#x}..{:#x}, past the body",
-                            at + length
+                            "the STNS section declares no tables but its {} byte body is not an empty header",
+                            body.len()
                         ));
                         parsed = false;
-                        break;
-                    };
-                    tables.push(IdentifierTable {
-                        id: ids[index],
-                        entries: chunks16(bytes, 0, bytes.len()),
-                    });
-                    at += length;
-                }
-                let rest = body.get(at..).unwrap_or_default();
-                if parsed && (rest.len() >= 16 || rest.iter().any(|byte| *byte != 0)) {
+                    }
+                } else if count > 16 {
                     issues.push(format!(
-                        "the STNS tables end at {at:#x}, not at the {} byte body",
-                        body.len()
+                        "the STNS section declares {count} tables, more than the 16 limit"
                     ));
                     parsed = false;
+                } else {
+                    let mut lengths = Vec::with_capacity(count);
+                    let mut ids = Vec::with_capacity(count);
+                    let mut at = 8usize;
+                    for index in 0..count {
+                        let Some(length) = le_u32(body, at) else {
+                            issues.push(format!(
+                                "the STNS header ends at {at:#x}, before table {index}'s length"
+                            ));
+                            parsed = false;
+                            break;
+                        };
+                        at += 4;
+                        lengths.push(length as usize);
+                        if index + 1 < count {
+                            let id = le_u32(body, at);
+                            at += 4;
+                            ids.push(id);
+                        } else {
+                            ids.push(None);
+                        }
+                    }
+                    for (index, length) in lengths.iter().enumerate() {
+                        if !length.is_multiple_of(16) {
+                            issues.push(format!(
+                                "STNS table {index} is {length} bytes, not a whole number of 16-byte identifiers"
+                            ));
+                            parsed = false;
+                            break;
+                        }
+                        let Some(bytes) = body.get(at..at + length) else {
+                            issues.push(format!(
+                                "STNS table {index} spans {at:#x}..{:#x}, past the body",
+                                at + length
+                            ));
+                            parsed = false;
+                            break;
+                        };
+                        let (entries, complete) = chunks16(bytes, 0, bytes.len());
+                        if !complete {
+                            issues.push(format!(
+                                "STNS table {index} was cut at the {MAX_IDENTIFIERS} identifier limit"
+                            ));
+                            parsed = false;
+                        }
+                        tables.push(IdentifierTable {
+                            id: ids[index],
+                            entries,
+                        });
+                        at += length;
+                    }
+                    let rest = body.get(at..).unwrap_or_default();
+                    if parsed && (rest.len() >= 16 || rest.iter().any(|byte| *byte != 0)) {
+                        issues.push(format!(
+                            "the STNS tables end at {at:#x}, not at the {} byte body",
+                            body.len()
+                        ));
+                        parsed = false;
+                    }
                 }
             }
         }
@@ -1211,7 +1444,9 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
     )
 }
 
-fn chunks16(bytes: &[u8], start: usize, end: usize) -> Vec<[u8; 16]> {
+/// Splits `bytes[start..end]` into 16-byte entries. The second value says
+/// whether every whole chunk was kept; the identifier limit can stop the walk.
+fn chunks16(bytes: &[u8], start: usize, end: usize) -> (Vec<[u8; 16]>, bool) {
     let mut entries = Vec::new();
     let mut at = start;
     while at + 16 <= end && entries.len() < MAX_IDENTIFIERS {
@@ -1222,7 +1457,7 @@ fn chunks16(bytes: &[u8], start: usize, end: usize) -> Vec<[u8; 16]> {
         }
         at += 16;
     }
-    entries
+    (entries, at >= end)
 }
 
 #[cfg(test)]
