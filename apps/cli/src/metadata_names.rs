@@ -433,6 +433,19 @@ struct FormatStorage {
     /// whose value is kept as bytes.
     array_elements: u64,
     array_elements_kept: u64,
+    /// Field values whose stored width is established and whose meaning is not.
+    opaque_fields: u64,
+    /// Bit sets wider than one 64-bit word, kept whole.
+    bitsets_wide: u64,
+    /// Map entries whose target record was not decoded.
+    map_entries_unavailable: u64,
+    /// The opaque representations, by complete type word.
+    opaque_field_types: BTreeMap<u32, lforge_core::pso::OpaqueField>,
+    /// One resource per container fault category, so the population total can
+    /// be opened and looked at.
+    fault_examples: BTreeMap<&'static str, Vec<String>>,
+    /// Every stored field value, by complete type word and representation.
+    field_kinds: BTreeMap<u32, BTreeMap<&'static str, u64>>,
     /// Container failures by the stable category the decoder reports.
     container_faults: BTreeMap<&'static str, u64>,
     /// Pools whose element values are kept as bytes.
@@ -441,7 +454,15 @@ struct FormatStorage {
     truncated_pools: u64,
     truncated_documents: u64,
     unsupported_types: BTreeMap<u32, UnsupportedType>,
-    unknown_fields: BTreeMap<(u32, &'static str), u64>,
+    unknown_fields: BTreeMap<(u32, &'static str), FieldEvidence>,
+}
+
+/// What a survey kept for one unresolved type word: the bounded evidence, and
+/// the resources it was seen in, so a reader can open one and look.
+#[derive(Debug, Default)]
+struct FieldEvidence {
+    evidence: lforge_core::pso::UnresolvedEvidence,
+    resources: Vec<String>,
 }
 
 /// One unsupported block type, with every storage shape it was observed in.
@@ -481,7 +502,10 @@ impl StorageReport {
                 // same values: a report and a document cannot disagree.
                 let counts = lforge_core::pso::counts(inner);
                 format.absorb_counts(&counts);
-                format.note_fields(lforge_core::pso::unresolved_type_words(inner));
+                format.note_faults(&counts.container_faults, reference);
+                format.note_fields(lforge_core::pso::unresolved_fields(inner), reference);
+                format.note_opaque(lforge_core::pso::opaque_fields(inner));
+                format.note_kinds(lforge_core::pso::field_kinds(inner));
             }
             Document::Odrp(inner) => {
                 for block in &inner.blocks {
@@ -489,12 +513,19 @@ impl StorageReport {
                 }
                 let counts = lforge_core::odrp::counts(inner);
                 format.absorb_counts_odrp(&counts);
-                for (code, count) in lforge_core::odrp::unresolved_types(inner) {
-                    *format
-                        .unknown_fields
-                        .entry((u32::from(code), "no_established_width"))
-                        .or_default() += count as u64;
-                }
+                format.note_faults(&counts.container_faults, reference);
+                format.note_fields(
+                    lforge_core::pso::unresolved_in_contents(
+                        inner.blocks.iter().map(|block| &block.content),
+                    ),
+                    reference,
+                );
+                format.note_opaque(lforge_core::pso::opaque_in_contents(
+                    inner.blocks.iter().map(|block| &block.content),
+                ));
+                format.note_kinds(lforge_core::pso::field_kinds_in_contents(
+                    inner.blocks.iter().map(|block| &block.content),
+                ));
                 if inner.truncated {
                     format.truncated_documents += 1;
                 }
@@ -542,6 +573,9 @@ impl FormatStorage {
         self.maps_decoded += counts.maps_decoded as u64;
         self.array_elements += counts.array_elements as u64;
         self.array_elements_kept += counts.array_elements_kept as u64;
+        self.opaque_fields += counts.opaque_fields as u64;
+        self.bitsets_wide += counts.bitsets_wide as u64;
+        self.map_entries_unavailable += counts.map_entries_unavailable as u64;
         for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
             let count = counts.container_faults[kind.index()] as u64;
             if count > 0 {
@@ -563,6 +597,9 @@ impl FormatStorage {
         self.maps_decoded += counts.maps_decoded as u64;
         self.array_elements += counts.array_elements as u64;
         self.array_elements_kept += counts.array_elements_kept as u64;
+        self.opaque_fields += counts.opaque_fields as u64;
+        self.bitsets_wide += counts.bitsets_wide as u64;
+        self.map_entries_unavailable += counts.map_entries_unavailable as u64;
         for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
             let count = counts.container_faults[kind.index()] as u64;
             if count > 0 {
@@ -577,12 +614,65 @@ impl FormatStorage {
     }
 
     /// The values a document's records hold whose type its decoder could not
-    /// read, by complete type word and reason. Counted from the decoded values,
-    /// not from the schema: a structure field has no width and is still read
-    /// whole.
-    fn note_fields(&mut self, words: BTreeMap<(u32, &'static str), usize>) {
-        for ((word, category), count) in words {
-            *self.unknown_fields.entry((word, category)).or_default() += count as u64;
+    /// read, by complete type word and reason, with the evidence the survey
+    /// gathered. Counted from the decoded values, not from the schema: a
+    /// structure field has no width and is still read whole.
+    fn note_fields(
+        &mut self,
+        words: BTreeMap<(u32, &'static str), lforge_core::pso::UnresolvedEvidence>,
+        reference: &DocumentRef<'_>,
+    ) {
+        let example = format!("{}!{}", reference.archive, reference.row);
+        for (key, evidence) in words {
+            let entry = self.unknown_fields.entry(key).or_default();
+            entry.evidence.merge(&evidence);
+            if entry.resources.len() < MAX_EXAMPLES && !entry.resources.contains(&example) {
+                entry.resources.push(example.clone());
+            }
+        }
+    }
+
+    /// The values a document's records hold whose stored width is established
+    /// and whose meaning is not, by complete type word.
+    fn note_opaque(&mut self, words: BTreeMap<u32, lforge_core::pso::OpaqueField>) {
+        for (word, field) in words {
+            let entry =
+                self.opaque_field_types
+                    .entry(word)
+                    .or_insert(lforge_core::pso::OpaqueField {
+                        fields: 0,
+                        width: field.width,
+                        evidence: field.evidence,
+                    });
+            entry.fields += field.fields;
+        }
+    }
+
+    /// Every stored field value by complete type word and representation.
+    fn note_kinds(&mut self, words: BTreeMap<u32, BTreeMap<&'static str, usize>>) {
+        for (word, kinds) in words {
+            let entry = self.field_kinds.entry(word).or_default();
+            for (kind, count) in kinds {
+                *entry.entry(kind).or_default() += count as u64;
+            }
+        }
+    }
+
+    /// One example resource per container fault category, bounded.
+    fn note_faults(
+        &mut self,
+        faults: &[usize; lforge_rage9::psin::pso::ContainerFaultKind::COUNT],
+        reference: &DocumentRef<'_>,
+    ) {
+        let example = format!("{}!{}", reference.archive, reference.row);
+        for kind in lforge_rage9::psin::pso::ContainerFaultKind::ALL {
+            if faults[kind.index()] == 0 {
+                continue;
+            }
+            let list = self.fault_examples.entry(kind.category()).or_default();
+            if list.len() < MAX_EXAMPLES && !list.contains(&example) {
+                list.push(example.clone());
+            }
         }
     }
 }
@@ -614,13 +704,87 @@ fn storage_json(storage: &StorageReport) -> Json {
             let unknown: Vec<Json> = data
                 .unknown_fields
                 .iter()
-                .map(|((word, category), count)| {
+                .map(|((word, category), entry)| {
+                    let evidence = &entry.evidence;
+                    let extents: BTreeMap<String, Json> = evidence
+                        .extents
+                        .iter()
+                        .map(|(extent, count)| {
+                            (
+                                extent
+                                    .map_or_else(|| "none".to_string(), |value| value.to_string()),
+                                json!(count),
+                            )
+                        })
+                        .collect();
+                    let auxiliaries: BTreeMap<String, Json> = evidence
+                        .auxiliaries
+                        .iter()
+                        .map(|(auxiliary, count)| (format!("0x{auxiliary:08X}"), json!(count)))
+                        .collect();
+                    let structures: BTreeMap<String, Json> = evidence
+                        .structures
+                        .iter()
+                        .map(|(structure, count)| (format!("0x{structure:08X}"), json!(count)))
+                        .collect();
+                    let samples: Vec<Json> = evidence
+                        .samples
+                        .iter()
+                        .map(|sample| {
+                            json!({
+                                "structure": format!("0x{:08X}", sample.structure),
+                                "field": format!("0x{:08X}", sample.field),
+                                "offset": sample.offset,
+                                "extent": sample.extent,
+                                "auxiliary": format!("0x{:08X}", sample.auxiliary),
+                                "bytes": hex_bytes(&sample.raw),
+                                "rawLength": sample.raw_len,
+                            })
+                        })
+                        .collect();
                     json!({
                         "typeWord": format!("0x{word:08X}"),
                         "code": format!("0x{:04X}", word & 0xffff),
                         "qualifier": format!("0x{:04X}", word >> 16),
                         "category": category,
-                        "fields": count,
+                        "fields": evidence.fields,
+                        "resources": entry.resources,
+                        "extents": extents,
+                        "droppedExtents": evidence.dropped_extents,
+                        "tails": evidence.tails.iter().map(|(width, (zero, nonzero))| {
+                            json!({ "width": width, "zero": zero, "nonzero": nonzero })
+                        }).collect::<Vec<Json>>(),
+                        "auxiliaries": auxiliaries,
+                        "droppedAuxiliaries": evidence.dropped_auxiliaries,
+                        "structures": structures,
+                        "droppedStructures": evidence.dropped_structures,
+                        "samples": samples,
+                    })
+                })
+                .collect();
+            let opaque: Vec<Json> = data
+                .opaque_field_types
+                .iter()
+                .map(|(word, field)| {
+                    json!({
+                        "typeWord": format!("0x{word:08X}"),
+                        "code": format!("0x{:04X}", word & 0xffff),
+                        "qualifier": format!("0x{:04X}", word >> 16),
+                        "width": field.width,
+                        "widthEvidence": field.evidence.name(),
+                        "fields": field.fields,
+                    })
+                })
+                .collect();
+            let kinds: Vec<Json> = data
+                .field_kinds
+                .iter()
+                .map(|(word, kinds)| {
+                    json!({
+                        "typeWord": format!("0x{word:08X}"),
+                        "code": format!("0x{:04X}", word & 0xffff),
+                        "qualifier": format!("0x{:04X}", word >> 16),
+                        "kinds": kinds,
                     })
                 })
                 .collect();
@@ -634,6 +798,7 @@ fn storage_json(storage: &StorageReport) -> Json {
                     "unresolvedReferences": data.unresolved,
                     "undecodedContainers": data.undecoded_containers,
                     "containerFaults": data.container_faults,
+                    "containerFaultExamples": data.fault_examples,
                     "arrays": data.arrays,
                     "arraysDecoded": data.arrays_decoded,
                     "arraysEmptyUnknownType": data.arrays_empty_unknown_type,
@@ -641,11 +806,16 @@ fn storage_json(storage: &StorageReport) -> Json {
                     "mapsDecoded": data.maps_decoded,
                     "arrayElements": data.array_elements,
                     "arrayElementsKept": data.array_elements_kept,
+                    "opaqueFields": data.opaque_fields,
+                    "bitsetsWide": data.bitsets_wide,
+                    "mapEntriesUnavailable": data.map_entries_unavailable,
                     "opaquePools": data.opaque_pools,
                     "truncatedPools": data.truncated_pools,
                     "truncatedDocuments": data.truncated_documents,
                     "unsupportedTypes": unsupported,
                     "unknownFieldTypes": unknown,
+                    "opaqueFieldTypes": opaque,
+                    "fieldKinds": kinds,
                 }),
             )
         })
@@ -1160,6 +1330,11 @@ fn parse_hash(text: &str) -> Option<u32> {
     (value.len() == 8)
         .then(|| u32::from_str_radix(value, 16).ok())
         .flatten()
+}
+
+/// Stored bytes as uppercase hex, as a survey reports a sample.
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02X}")).collect()
 }
 
 fn malformed_resource(path: &Path, index: usize, reason: &str) -> String {

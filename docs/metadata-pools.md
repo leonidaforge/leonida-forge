@@ -8,7 +8,8 @@ block of array headers is validated.
 
 The format facts are in the research repository
 (`formats/metadata/psin/README.md`, `formats/metadata/odrp/README.md`); this file
-is the implementation.
+is the implementation. The field and container rules are in
+[`metadata-fields.md`](metadata-fields.md).
 
 ## What a block holds
 
@@ -44,7 +45,10 @@ the block as `widthEvidence`:
 | `0x52` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
 | `0x4d` | 4 | `divisor` | the field table assigns eight bytes and four stored blocks are not divisible by eight |
 | `0x4f` | 8 | `divisor` | the field table states eight bytes for qualifier `5` and sixteen for `0f`; every stored pool carries qualifier `0`, so neither entry applies and the length decides |
-| `0x31` | 16 | `divisor` | every stored block divides by sixteen; the element is two floats followed by eight bytes that are zero in every observed element, and what those eight bytes hold is not established |
+| `0x30` | 8 | `population` | 38,291 fields occupy eight bytes and the 578 wider slots are zero past eight; the one stored block is 64 bytes, a whole number of eight-byte elements |
+| `0x31` | 16 | `population` | all 38,876 fields occupy sixteen bytes, and bytes eight to fifteen are nonzero in 24,340 of them |
+| `0x33` | 16 | `fieldWidth` | the field table assigns the three-component form sixteen bytes |
+| `0x61` | 2 | `fieldWidth` | all 10,099 fields occupy two bytes; the auxiliary word names an enumeration |
 | `0x17` | 8 | `divisor` | not in the field table; 326 stored blocks divide by eight and not all by sixteen, and one block examined holds 8-byte values |
 | `0x42` | 8 | `divisor` | the reference width the resource form states, taken as the pool's |
 
@@ -195,8 +199,10 @@ kept beside it rather than used as the key:
 
 | Diagnostic | Key | Detail kept |
 | ---------- | --- | ----------- |
-| `unsupportedTypes[].categories` | the refusal category (`no_element_width`, `not_whole_elements`, `text_not_printable`, `not_whole_records`, `zero_record_size`, `text_not_terminated`, `budget_refused`, `not_decoded`) | `reasons`, at most twelve distinct texts per type |
-| `unknownFieldTypes[]` | the complete type word and the reason (`no_established_width`, `storage_narrower_than_type`, `field_past_record`, `inline_array_not_decoded`) | the type word and its code and qualifier |
+| `unsupportedTypes[].categories` | the refusal category (`no_element_width`, `not_whole_elements`, `text_not_terminated`, `not_whole_records`, `zero_record_size`, `budget_refused`, `not_decoded`) | `reasons`, at most twelve distinct texts per type |
+| `unknownFieldTypes[]` | the complete type word and the reason (`no_established_width`, `storage_narrower_than_type`, `field_past_record`, `inline_array_not_decoded`) | the type word, its code and qualifier, its extents, its auxiliary words, its owning structures, whether each wider slot is zero past the width, and up to four sample bytes and resources |
+| `opaqueFieldTypes[]` | the complete type word | the stored width and what the width rests on |
+| `fieldKinds[]` | the complete type word | every stored field value of that word by representation (`scalar`, `enum`, `bitset`, `array`, `map`, `structure`, `reference`, `text`, `text_slot`, `opaque`, `unresolved`) |
 | `containerFaults` | the fault category | the fault text is in the document |
 
 A count keyed by the whole error message would never aggregate: the message carries
@@ -446,20 +452,21 @@ budget cut. 19,713 documents are `decoded`, 34 are `partial`, none failed.
 
 - A `Words` block states its width and keeps its prefix; the element value is not
   established and the model does not claim one.
-- One block type is unsupported besides the `0x13` pools the wider scan found: a
-  single `0x30` block — plus the 30 `0x10` text pools whose bytes are not
-  NUL-terminated printable ASCII, which are reported as not read rather than as
-  empty pools.
+- One block is unsupported in `data.rpf`: a 55-byte `0x10` text pool that does
+  not end with a NUL. The other 30 text pools that were refused for printable
+  ASCII are read, because the rule now accepts UTF-8 and keeps a non-UTF-8 part
+  as bytes.
 - The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x42`, `0x4b`,
   `0x53`, `0x5a`, `0x61`, `0x73`, `0x76`, `0x77` and the `0x4d`/`0x4f` family with a
-  non-zero second byte (`0x0e4d`, `0x054f`, `0x124d`, …) are not interpreted. A
-  field of one of those keeps the bytes of its extent, and 1,571,720 values in
-  `data.rpf` are reported unresolved for that reason. The second byte of a
-  `0x4d`/`0x4f` code is **not** the field-table width: a `0x0e4d` field occupies
-  four bytes in every occurrence while `type_width` states eight for `0x4d`.
-- A `0x65` bit set is read at four bytes per 32 declared bits. Every observed bit set
-  declares 1 to 32 bits and occupies four bytes; a larger count is sized by the same
-  rule, which no observed value exercises.
+  non-zero second byte (`0x0e4d`, `0x054f`, `0x124d`, …) have established
+  representations now; see [`metadata-fields.md`](metadata-fields.md). **The
+  earlier claim that 1,571,720 values in `data.rpf` are unresolved is
+  superseded**: 5,057 are unresolved, 1,205,785 are opaque with an established
+  width, and the rest are interpreted.
+- A bit set keeps every byte. The earlier claim that every observed bit set
+  declares 1 to 32 bits and occupies four bytes is **superseded**: the
+  population contains sets of 205 bits in 28 bytes, and 79,291 PSIN sets are
+  wider than one 64-bit word.
 - A `0DRP` document's `0x44` 16-byte text slot still holds bytes no string can be
   read from.
 - The node budget bounds one document's values. A document that exceeds it reports

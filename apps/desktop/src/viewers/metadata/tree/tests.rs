@@ -241,6 +241,7 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
         capacity: 2,
         tail: 0,
         leading: None,
+        layout: lforge_rage9::psin::pso::SpanLayout::ReferenceFirst,
     };
     records[0].fields[0].value = Value::Array(lforge_rage9::psin::pso::ArrayValue {
         span,
@@ -928,4 +929,48 @@ fn rows_carry_the_name_state_of_a_real_document() {
             "the viewer showed {named} named rows, fewer than the {expected} expected"
         );
     }
+}
+
+#[test]
+fn an_opaque_value_and_a_wide_bitset_are_rows() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].value = Value::Opaque {
+        code: 0x14,
+        upper: 0,
+        auxiliary: 0,
+        width: 4,
+        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
+        raw: vec![0x50, 0, 0, 0],
+    };
+    records[0].fields[1].value = Value::Bitset(lforge_rage9::psin::pso::Bitset {
+        bytes: vec![0x21; 28],
+        bit_count: Some(205),
+        width: 28,
+        lane: 4,
+        enumeration: 0,
+    });
+    let tree = build(&document, &Catalog::new());
+    let opaque = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("opaque"))
+        .expect("the opaque row");
+    assert!(opaque.detail.contains("0x0014"), "{}", opaque.detail);
+    assert!(
+        opaque.detail.contains("4 B (population)"),
+        "{}",
+        opaque.detail
+    );
+    assert_eq!(opaque.tone, Tone::Warning);
+    let bitset = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("bitset"))
+        .expect("the bit set row");
+    assert!(bitset.detail.contains("205 bits"), "{}", bitset.detail);
+    assert!(bitset.detail.contains("28 bytes kept"), "{}", bitset.detail);
+    assert!(bitset.detail.contains("0, 5"), "{}", bitset.detail);
 }

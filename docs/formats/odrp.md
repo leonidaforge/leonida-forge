@@ -77,9 +77,14 @@ The container layouts are the ones `PSIN` stores, with two exceptions:
   reference}`; a `0x52` array stores `{u64 reference, u16 length, u16 capacity,
   u32 zero}`.
 - A `0x42` field is an eight-byte reference into a type `0x10` block, whose
-  elements are NUL-terminated UTF-8 strings. A `0x65` bit set is eight bytes.
-- A map's two words are the number of bucket records and the number of entries
-  those buckets hold.
+  elements are NUL-terminated UTF-8 strings.
+
+A bit set is sized by its declared bit count and its lane: `0x63` one byte,
+`0x64` two, `0x65` four, `0x68` eight. Every stored byte is kept, including the
+28-byte sets the population contains. A field of a type whose stored width the
+population establishes but whose meaning it does not is reported as `opaque` with
+that width; its bytes are kept and no meaning is claimed. The type-word rules are
+in `docs/metadata-fields.md`.
 
 `0x44` text slots were observed but their layout is not established. Their
 bytes are kept and reported; no attempt to read a string from them is made.

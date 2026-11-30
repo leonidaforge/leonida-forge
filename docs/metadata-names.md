@@ -263,9 +263,13 @@ its candidates.
 
 ## Contract
 
-`leonida-forge.psin-document/2` and `leonida-forge.odrp-document/2` state the
-four name states and each candidate's sources. Version 1 reported `resolved`,
-which could not tell a unique preimage from an established identity.
+`leonida-forge.psin-document/3` and `leonida-forge.odrp-document/3` state the
+four name states, each candidate's sources, and the value representations: an
+`opaque` value carries its stored width and the evidence for it, a bit set
+carries every stored byte with its width and lane, and a map link states whether
+its target record was decoded. Version 2 used one identifier for two different
+map representations, nested entry records and links; version 3 states the
+representation it actually serializes.
 `leonida-forge.rbf0-document/1` is unchanged: an `RBF0` payload stores its own
 names and none is replaced.
 

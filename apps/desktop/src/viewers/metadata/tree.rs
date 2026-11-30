@@ -357,29 +357,49 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
             let head = format!("map[{}]", map.span.count);
             match &map.entries {
                 Err(fault) => (format!("{head}  \u{00B7}  {fault}"), Tone::Warning),
-                Ok(entries) => (
-                    format!(
-                        "{head} of entries {}{}  \u{00B7}  {} entries",
-                        hash32(entries.structure),
-                        name_of(names, entries.structure),
-                        entries.links.len()
-                    ),
-                    Tone::Normal,
-                ),
+                Ok(entries) => {
+                    let unavailable = if entries.unavailable == 0 {
+                        String::new()
+                    } else {
+                        format!("  \u{00B7}  {} unavailable", entries.unavailable)
+                    };
+                    (
+                        format!(
+                            "{head} of entries {}{}  \u{00B7}  {} entries{unavailable}",
+                            hash32(entries.structure),
+                            name_of(names, entries.structure),
+                            entries.links.len()
+                        ),
+                        if entries.unavailable == 0 {
+                            Tone::Normal
+                        } else {
+                            Tone::Warning
+                        },
+                    )
+                }
             }
         }
         Value::Bitset(bitset) => {
-            let bits: Vec<String> = (0..64)
-                .filter(|bit| bitset.bits & (1 << bit) != 0)
-                .map(|bit| bit.to_string())
-                .collect();
+            let mut bits: Vec<String> = Vec::new();
+            for (index, byte) in bitset.bytes.iter().enumerate() {
+                for offset in 0..8 {
+                    if byte & (1 << offset) != 0 {
+                        bits.push((index * 8 + offset).to_string());
+                    }
+                }
+            }
             let count = bitset.bit_count.map_or_else(
                 || "unknown count".to_string(),
                 |count| format!("{count} bits"),
             );
+            let wide = if bitset.is_wide() {
+                format!("  \u{00B7}  {} bytes kept", bitset.bytes.len())
+            } else {
+                String::new()
+            };
             (
                 format!(
-                    "bitset {count}  \u{00B7}  set: {}",
+                    "bitset {count}{wide}  \u{00B7}  set: {}",
                     if bits.is_empty() {
                         "none".to_string()
                     } else {
@@ -406,6 +426,20 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
         } => (
             format!(
                 "type 0x{code:04X} not read ({category})  \u{00B7}  {}",
+                bytes_text(raw)
+            ),
+            Tone::Warning,
+        ),
+        Value::Opaque {
+            code,
+            width,
+            evidence,
+            raw,
+            ..
+        } => (
+            format!(
+                "type 0x{code:04X} opaque, {width} B ({})  \u{00B7}  {}",
+                evidence.name(),
                 bytes_text(raw)
             ),
             Tone::Warning,
