@@ -974,3 +974,27 @@ fn an_opaque_value_and_a_wide_bitset_are_rows() {
     assert!(bitset.detail.contains("28 bytes kept"), "{}", bitset.detail);
     assert!(bitset.detail.contains("0, 5"), "{}", bitset.detail);
 }
+
+#[test]
+fn a_qualified_type_word_is_shown_whole() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].value = Value::Opaque {
+        code: 0x5a,
+        upper: 1,
+        auxiliary: 0,
+        width: 8,
+        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
+        raw: vec![1, 2, 3, 4, 5, 6, 7, 8],
+    };
+    let tree = build(&document, &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("opaque"))
+        .expect("the opaque row");
+    assert!(row.detail.contains("0x005A"), "{}", row.detail);
+    assert!(row.detail.contains("qualifier 0x0001"), "{}", row.detail);
+}

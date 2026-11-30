@@ -190,6 +190,15 @@ fn bytes_text(bytes: &[u8]) -> String {
     }
 }
 
+/// The complete type word: the code, and the qualifier when it carries one.
+fn type_word(code: u16, upper: u16) -> String {
+    if upper == 0 {
+        format!("0x{code:04X}")
+    } else {
+        format!("0x{code:04X} qualifier 0x{upper:04X}")
+    }
+}
+
 fn scalar_text(scalar: &Scalar) -> String {
     match scalar {
         Scalar::Bool(inner) => inner.to_string(),
@@ -420,25 +429,29 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
         ),
         Value::Unresolved {
             code,
+            upper,
             category,
             raw,
             ..
         } => (
             format!(
-                "type 0x{code:04X} not read ({category})  \u{00B7}  {}",
+                "type {} not read ({category})  \u{00B7}  {}",
+                type_word(*code, *upper),
                 bytes_text(raw)
             ),
             Tone::Warning,
         ),
         Value::Opaque {
             code,
+            upper,
             width,
             evidence,
             raw,
             ..
         } => (
             format!(
-                "type 0x{code:04X} opaque, {width} B ({})  \u{00B7}  {}",
+                "type {} opaque, {width} B ({})  \u{00B7}  {}",
+                type_word(*code, *upper),
                 evidence.name(),
                 bytes_text(raw)
             ),
