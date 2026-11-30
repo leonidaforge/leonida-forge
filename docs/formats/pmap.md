@@ -245,8 +245,8 @@ and 611) and one whose 55-byte text pool has no terminator (row 338). The PMAP
 format contributes 257 record blocks, 10 blocks no grammar reads, no unresolved
 reference and no partial document.
 
-Runtime for that walk on the release build is 24.6 seconds wall clock with a peak
-working set of 484 MiB; the debug build took 193.6 seconds for the same walk. The
+Runtime for that walk on the release build is 29.2 seconds wall clock with a peak
+working set of 493 MiB; the debug build took 193.6 seconds for the same walk. The
 inventory document is 15.7 MB of JSON. A PMAP export, row 42 with 20 types, five
 instance blocks and 167 records, is 370 KB as JSON and 143 KB as XML; `LSCH`,
 `RBF0` and `0DRP` exports of the same population are 803 KB / 206 KB, 226 KB /
