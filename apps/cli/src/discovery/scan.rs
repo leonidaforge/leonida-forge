@@ -91,6 +91,119 @@ impl Input<'_> {
     }
 }
 
+/// Where a scan's findings go.
+///
+/// Reading bytes and deciding what is a candidate is one job; what becomes of a
+/// candidate is the caller's. The writer stores them, and a worker thread
+/// collects them for the writer instead, which is what lets a payload be
+/// scanned without a connection.
+pub trait Sink {
+    /// Records what one chunk or document produced, and returns how many texts
+    /// the scan counted as findings of its own.
+    fn add(
+        &mut self,
+        format: &'static str,
+        candidates: &[extract::Candidate],
+        hashes: &[NewHash],
+    ) -> Result<u64, String>;
+}
+
+/// Writes one entry's findings to the state.
+pub struct StoreSink<'a> {
+    store: &'a mut Store,
+    entry: i64,
+}
+
+impl<'a> StoreSink<'a> {
+    pub fn new(store: &'a mut Store, entry: i64) -> Self {
+        Self { store, entry }
+    }
+
+    /// Records everything a scan collected away from the state, in the order it
+    /// found it. A payload scanned on a worker records exactly what it would
+    /// have recorded in place, because both go through the same sink.
+    pub fn replay(&mut self, collected: &Collected) -> Result<(), String> {
+        let mut texts: Vec<TextCandidate<'_>> = Vec::with_capacity(REPLAY_BATCH);
+        for (candidate, format) in &collected.texts {
+            texts.push(TextCandidate {
+                text: &candidate.text,
+                origin: candidate.origin.name(),
+                format,
+            });
+            if texts.len() >= REPLAY_BATCH {
+                self.store.add_batch(self.entry, &texts, &[])?;
+                texts.clear();
+            }
+        }
+        if !texts.is_empty() || !collected.hashes.is_empty() {
+            self.store
+                .add_batch(self.entry, &texts, &collected.hashes)?;
+        }
+        Ok(())
+    }
+}
+
+/// Texts replayed into the state per call.
+const REPLAY_BATCH: usize = 4_096;
+
+impl Sink for StoreSink<'_> {
+    fn add(
+        &mut self,
+        format: &'static str,
+        candidates: &[extract::Candidate],
+        hashes: &[NewHash],
+    ) -> Result<u64, String> {
+        let texts: Vec<TextCandidate<'_>> = candidates
+            .iter()
+            .filter(|candidate| !crate::names::sensitive_candidate(&candidate.text))
+            .map(|candidate| TextCandidate {
+                text: &candidate.text,
+                origin: candidate.origin.name(),
+                format,
+            })
+            .collect();
+        let count = texts.len() as u64;
+        if !texts.is_empty() || !hashes.is_empty() {
+            self.store.add_batch(self.entry, &texts, hashes)?;
+        }
+        Ok(count)
+    }
+}
+
+/// Keeps what a scan found, for a scan that runs away from the state.
+///
+/// The writer replays this into [`StoreSink`], so a payload scanned on a worker
+/// thread records exactly what it would have recorded in place.
+#[derive(Debug, Default)]
+pub struct Collected {
+    /// Candidate and the format that produced it, in discovery order.
+    pub texts: Vec<(extract::Candidate, &'static str)>,
+    pub hashes: Vec<NewHash>,
+    /// How many texts were counted as findings.
+    pub count: u64,
+}
+
+impl Sink for Collected {
+    fn add(
+        &mut self,
+        format: &'static str,
+        candidates: &[extract::Candidate],
+        hashes: &[NewHash],
+    ) -> Result<u64, String> {
+        let mut count = 0u64;
+        for candidate in candidates {
+            if crate::names::sensitive_candidate(&candidate.text) {
+                continue;
+            }
+            self.texts.push((candidate.clone(), format));
+            count += 1;
+        }
+        self.count += count;
+        self.hashes.extend_from_slice(hashes);
+        Ok(count)
+    }
+}
+
 /// Reads up to [`PREFIX_BYTES`] and returns them, shorter at the end of input.
 pub fn read_prefix(input: &mut Input<'_>, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
     let mut prefix = vec![0u8; PREFIX_BYTES];
@@ -134,8 +247,7 @@ pub struct Outcome {
 /// `chunks` is the row's chunk table, which a 0DRP payload needs to be split.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_input(
-    store: &mut Store,
-    entry: i64,
+    sink: &mut dyn Sink,
     input: &mut Input<'_>,
     prefix: Vec<u8>,
     size: Option<u64>,
@@ -187,7 +299,8 @@ pub fn scan_input(
         let extract_seconds = extracting.elapsed().as_secs_f64();
         let hashes = built.len() as u64;
         let persisting = std::time::Instant::now();
-        persist_candidates(store, entry, kind, &[], &built).map_err(|err| ("storage", err))?;
+        sink.add(kind.name(), &[], &built)
+            .map_err(|err| ("storage", err))?;
         let persist_seconds = persisting.elapsed().as_secs_f64();
         let (stage, reason) = match structured.reason {
             Some(err) => (
@@ -213,9 +326,7 @@ pub fn scan_input(
     if !kind.is_structural() && structured_fits {
         return read_whole(input, prefix, limits.max_structured_bytes, cancel)
             .map_err(|err| ("decoding", err))
-            .and_then(|document| {
-                scan_binary(store, entry, &document, kind, limits, extra, chunks)
-            });
+            .and_then(|document| scan_binary(sink, &document, kind, limits, extra, chunks));
     }
     if kind.is_structural() && fits {
         let mut document = prefix;
@@ -257,7 +368,8 @@ pub fn scan_input(
         } else {
             &extracted.candidates
         };
-        let strings = persist_candidates(store, entry, kind, candidates, &built)
+        let strings = sink
+            .add(kind.name(), candidates, &built)
             .map_err(|err| ("storage", err))?;
         let persist_seconds = persisting.elapsed().as_secs_f64();
         let (stage, reason) = if extracted.parsed {
@@ -313,8 +425,7 @@ pub fn scan_input(
     let mut truncated = false;
     let mut extra_pending = extra;
     strings += stream_chunk(
-        store,
-        entry,
+        sink,
         kind,
         &mut scanner,
         &mut wide,
@@ -334,8 +445,7 @@ pub fn scan_input(
         }
         bytes += n as u64;
         strings += stream_chunk(
-            store,
-            entry,
+            sink,
             kind,
             &mut scanner,
             &mut wide,
@@ -357,12 +467,11 @@ pub fn scan_input(
     seconds.wide += scanning.elapsed().as_secs_f64();
     let persisting = std::time::Instant::now();
     if !candidates.is_empty() || !keyed.is_empty() {
-        strings += persist_candidates(store, entry, kind, &candidates, keyed)
+        strings += sink
+            .add(kind.name(), &candidates, keyed)
             .map_err(|err| ("storage", err))?;
     }
-    strings += wide
-        .persist(store, entry, found)
-        .map_err(|err| ("storage", err))?;
+    strings += wide.persist(sink, found).map_err(|err| ("storage", err))?;
     seconds.persist += persisting.elapsed().as_secs_f64();
     truncated |= wide.truncated();
     let mut stage = None;
@@ -417,8 +526,7 @@ struct StreamSeconds {
 /// Scans one chunk of a streamed payload and writes what it found.
 #[allow(clippy::too_many_arguments)]
 fn stream_chunk(
-    store: &mut Store,
-    entry: i64,
+    sink: &mut dyn Sink,
     kind: ExtractKind,
     scanner: &mut Scanner,
     wide: &mut Wide,
@@ -439,9 +547,9 @@ fn stream_chunk(
     let persisting = std::time::Instant::now();
     let mut strings = 0u64;
     if !candidates.is_empty() || !keyed.is_empty() {
-        strings += persist_candidates(store, entry, kind, &candidates, keyed)?;
+        strings += sink.add(kind.name(), &candidates, keyed)?;
     }
-    strings += wide.persist(store, entry, found)?;
+    strings += wide.persist(sink, found)?;
     seconds.persist += persisting.elapsed().as_secs_f64();
     Ok(strings)
 }
@@ -473,8 +581,7 @@ fn read_whole(
 /// Scans a payload held in memory, reading both its strings and the hash
 /// positions its own decoder establishes.
 fn scan_binary(
-    store: &mut Store,
-    entry: i64,
+    sink: &mut dyn Sink,
     document: &[u8],
     kind: ExtractKind,
     limits: ScanLimits,
@@ -509,12 +616,11 @@ fn scan_binary(
         let keys: Vec<NewHash> = pending.by_ref().collect();
         let persisting = std::time::Instant::now();
         if !candidates.is_empty() || !keys.is_empty() {
-            strings += persist_candidates(store, entry, kind, &candidates, &keys)
+            strings += sink
+                .add(kind.name(), &candidates, &keys)
                 .map_err(|err| ("storage", err))?;
         }
-        strings += wide
-            .persist(store, entry, found)
-            .map_err(|err| ("storage", err))?;
+        strings += wide.persist(sink, found).map_err(|err| ("storage", err))?;
         seconds.persist += persisting.elapsed().as_secs_f64();
     }
     let scanning = std::time::Instant::now();
@@ -527,12 +633,11 @@ fn scan_binary(
     seconds.wide += scanning.elapsed().as_secs_f64();
     let persisting = std::time::Instant::now();
     if !candidates.is_empty() {
-        strings += persist_candidates(store, entry, kind, &candidates, &[])
+        strings += sink
+            .add(kind.name(), &candidates, &[])
             .map_err(|err| ("storage", err))?;
     }
-    strings += wide
-        .persist(store, entry, found)
-        .map_err(|err| ("storage", err))?;
+    strings += wide.persist(sink, found).map_err(|err| ("storage", err))?;
     seconds.persist += persisting.elapsed().as_secs_f64();
     truncated |= wide.truncated();
     let mut reason = Vec::new();
@@ -568,39 +673,6 @@ fn scan_binary(
         stage,
         reason: (!reason.is_empty()).then(|| reason.join("; ")),
     })
-}
-
-fn persist_candidates(
-    store: &mut Store,
-    entry: i64,
-    kind: ExtractKind,
-    candidates: &[extract::Candidate],
-    extra: &[NewHash],
-) -> Result<u64, String> {
-    persist_with_format(store, entry, kind.name(), candidates, extra)
-}
-
-fn persist_with_format(
-    store: &mut Store,
-    entry: i64,
-    format: &'static str,
-    candidates: &[extract::Candidate],
-    extra: &[NewHash],
-) -> Result<u64, String> {
-    let texts: Vec<TextCandidate<'_>> = candidates
-        .iter()
-        .filter(|candidate| !crate::names::sensitive_candidate(&candidate.text))
-        .map(|candidate| TextCandidate {
-            text: &candidate.text,
-            origin: candidate.origin.name(),
-            format,
-        })
-        .collect();
-    let count = texts.len() as u64;
-    if !texts.is_empty() || !extra.is_empty() {
-        store.add_batch(entry, &texts, extra)?;
-    }
-    Ok(count)
 }
 
 /// The extra passes a binary payload needs: UTF-16 text in both byte orders.
@@ -671,13 +743,13 @@ impl Wide {
         found
     }
 
-    fn persist(&self, store: &mut Store, entry: i64, found: WideFound) -> Result<u64, String> {
+    fn persist(&self, sink: &mut dyn Sink, found: WideFound) -> Result<u64, String> {
         let mut added = 0;
         for (candidates, format) in [(found.le, "binary-utf16le"), (found.be, "binary-utf16be")] {
             if candidates.is_empty() {
                 continue;
             }
-            added += persist_with_format(store, entry, format, &candidates, &[])?;
+            added += sink.add(format, &candidates, &[])?;
         }
         Ok(added)
     }

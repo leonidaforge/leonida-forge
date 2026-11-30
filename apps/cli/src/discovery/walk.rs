@@ -54,6 +54,8 @@ pub struct Limits {
     pub max_entries: u64,
     /// Largest decoded entry that is scanned.
     pub max_entry_bytes: u64,
+    /// Rows read at the same time within one archive.
+    pub jobs: usize,
     pub scan: ScanLimits,
 }
 
@@ -64,6 +66,7 @@ impl Default for Limits {
             max_archives: 100_000,
             max_entries: 5_000_000,
             max_entry_bytes: 512 * 1024 * 1024,
+            jobs: 1,
             scan: ScanLimits::default(),
         }
     }
@@ -674,22 +677,181 @@ impl<'a> Walker<'a> {
         let entries: Vec<Entry> = opened.metadata.entries().collect();
         let mut bytes = 0u64;
         let mut failures = 0u64;
+        // The rows to read, in table order. The limit and the progress count are
+        // decided here, once, so the order the rows are scanned in cannot move
+        // them.
+        let mut rows: Vec<&Entry> = Vec::new();
         for entry in &entries {
-            if self.cancelled() {
-                return Err("cancelled".to_string());
-            }
             if skip.contains(&i64::from(entry.row)) {
                 continue;
             }
             if self.progress.entries >= self.limits.max_entries {
-                return Err(format!(
-                    "the entry limit of {} was reached",
-                    self.limits.max_entries
-                ));
+                return Err(self.limits.entry_limit());
             }
             self.progress.entries += 1;
             if self.progress.entries.is_multiple_of(PROGRESS_ENTRIES) {
                 self.note_progress(logical);
+            }
+            rows.push(entry);
+        }
+        let jobs = self.limits.jobs.min(rows.len());
+        if jobs <= 1 {
+            for entry in rows {
+                let (row_bytes, row_failures) = self.scan_row(
+                    archive,
+                    entry,
+                    &opened,
+                    &alternates,
+                    logical,
+                    depth,
+                    temp_dir,
+                )?;
+                bytes += row_bytes;
+                failures += row_failures;
+            }
+        } else {
+            let (row_bytes, row_failures) = self.scan_rows(
+                archive,
+                &rows,
+                &opened,
+                &alternates,
+                logical,
+                depth,
+                temp_dir,
+            )?;
+            bytes += row_bytes;
+            failures += row_failures;
+        }
+        Ok((entries.len() as u64, bytes, failures))
+    }
+
+    /// Reads the rows of one archive and stores what they held.
+    ///
+    /// A row is scanned on a worker thread whenever the state is not needed to
+    /// read it: its payload is decoded and its strings are extracted there, and
+    /// the writer only records the result. A row whose payload is itself an
+    /// archive, or that needs the entry's own handling, comes back to the
+    /// writer, which has the state, the temporary tree and the recursion.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_rows(
+        &mut self,
+        archive: i64,
+        rows: &[&Entry],
+        opened: &native::Opened,
+        alternates: &Alternates,
+        logical: &str,
+        depth: usize,
+        temp_dir: &Path,
+    ) -> Result<(u64, u64), String> {
+        let limits = self.limits;
+        let cancel = self.cancel;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (sender, receiver) =
+            std::sync::mpsc::sync_channel::<(usize, Worked)>(self.limits.jobs * 2);
+        let mut bytes = 0u64;
+        let mut failures = 0u64;
+        std::thread::scope(|scope| -> Result<(), String> {
+            for _ in 0..self.limits.jobs {
+                let sender = sender.clone();
+                let next = &next;
+                scope.spawn(move || {
+                    while !cancel.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(entry) = rows.get(index) else {
+                            break;
+                        };
+                        let worked = work_row(entry, opened, alternates, limits, cancel);
+                        if sender.send((index, worked)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            drop(sender);
+            while let Ok((index, worked)) = receiver.recv() {
+                let entry = rows[index];
+                match worked {
+                    Worked::Scanned(scanned) => {
+                        let (row_bytes, _) =
+                            self.store_scanned(archive, entry, logical, scanned)?;
+                        bytes += row_bytes;
+                    }
+                    Worked::Fallback => {
+                        let (row_bytes, row_failures) = self.scan_row(
+                            archive, entry, opened, alternates, logical, depth, temp_dir,
+                        )?;
+                        bytes += row_bytes;
+                        failures += row_failures;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if self.cancelled() {
+            return Err("cancelled".to_string());
+        }
+        Ok((bytes, failures))
+    }
+
+    /// Records one row that a worker scanned.
+    fn store_scanned(
+        &mut self,
+        archive: i64,
+        entry: &Entry,
+        logical: &str,
+        scanned: Box<Scanned>,
+    ) -> Result<(u64, u64), String> {
+        let type_id = entry.type_id();
+        let entry_logical = format!("{logical}!/row:{}", entry.row);
+        let entry_id = self.store.record_entry(
+            archive,
+            i64::from(entry.row),
+            "row",
+            None,
+            type_id,
+            &entry_logical,
+            None,
+        )?;
+        let Scanned {
+            collected,
+            outcome,
+            hashes,
+        } = *scanned;
+        let mut sink = scan::StoreSink::new(self.store, entry_id);
+        sink.replay(&collected)?;
+        let discovered = hashes.len() as u64;
+        self.note_scan(&outcome);
+        self.store.finish_entry(
+            entry_id,
+            status::SCANNED,
+            outcome.stage,
+            outcome.reason.as_deref(),
+            outcome.strings,
+            discovered + outcome.hashes,
+            outcome.rejected,
+            outcome.bytes,
+            Some(&outcome.format),
+        )?;
+        Ok((outcome.bytes, 0))
+    }
+
+    /// Scans one row and records it, for a row a worker did not take.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_row(
+        &mut self,
+        archive: i64,
+        entry: &Entry,
+        opened: &native::Opened,
+        alternates: &Alternates,
+        logical: &str,
+        depth: usize,
+        temp_dir: &Path,
+    ) -> Result<(u64, u64), String> {
+        let mut bytes = 0u64;
+        let mut failures = 0u64;
+        {
+            if self.cancelled() {
+                return Err("cancelled".to_string());
             }
             let type_id = entry.type_id();
             let entry_logical = format!("{logical}!/row:{}", entry.row);
@@ -746,7 +908,7 @@ impl<'a> Walker<'a> {
                                 Some(stream) => native::transformed_payload(
                                     entry,
                                     &opened.source,
-                                    &alternates,
+                                    alternates,
                                     stream,
                                 )
                                 .map_err(|reason| ("transform", reason)),
@@ -850,7 +1012,7 @@ impl<'a> Walker<'a> {
                 }
             }
         }
-        Ok((entries.len() as u64, bytes, failures))
+        Ok((bytes, failures))
     }
 
     fn scan_zip(
@@ -1149,8 +1311,7 @@ impl<'a> Walker<'a> {
                     let nested_prefix = scan::read_prefix(&mut nested, self.cancel)
                         .map_err(|err| Failure::new("decoding", err))?;
                     let outcome = scan::scan_input(
-                        self.store,
-                        entry_id,
+                        &mut scan::StoreSink::new(self.store, entry_id),
                         &mut nested,
                         nested_prefix,
                         Some(size),
@@ -1177,8 +1338,7 @@ impl<'a> Walker<'a> {
             }
         }
         let outcome = scan::scan_input(
-            self.store,
-            entry_id,
+            &mut scan::StoreSink::new(self.store, entry_id),
             input,
             prefix,
             Some(size),
@@ -1190,6 +1350,108 @@ impl<'a> Walker<'a> {
         )
         .map_err(|(stage, reason)| Failure::new(stage, reason))?;
         Ok(Some(outcome))
+    }
+}
+
+/// What one row needed, decided without the state.
+enum Worked {
+    /// Scanned away from the state, ready to be recorded.
+    Scanned(Box<Scanned>),
+    /// The writer has to read this row itself.
+    Fallback,
+}
+
+/// One row's findings from a scan that never touched the state.
+struct Scanned {
+    collected: scan::Collected,
+    outcome: scan::Outcome,
+    hashes: Vec<NewHash>,
+}
+
+/// The keys a row's own name columns establish.
+fn row_hashes(entry: &Entry) -> Vec<NewHash> {
+    let type_id = entry.type_id();
+    let class = row_class(type_id);
+    let mut hashes = Vec::new();
+    if let Ok(Some(hash)) = entry.name_hash {
+        hashes.push(match class {
+            Some(Class::Hash64) => NewHash::stored(Key::Hash64(hash), "rpf_row", type_id),
+            _ => NewHash::candidate(Key::Hash64(hash), "rpf_row_hash64", type_id),
+        });
+    }
+    if let Ok(Some(key)) = entry.name_key
+        && key != 0
+    {
+        hashes.push(match class {
+            Some(Class::Key32) => NewHash::stored(Key::Key32(key), "rpf_row", type_id),
+            _ => NewHash::candidate(Key::Key32(key), "rpf_row_key32", type_id),
+        });
+    }
+    hashes
+}
+
+/// Scans one row's payload without the state, so the work can run on a worker.
+///
+/// Anything that needs the state, the temporary tree or the recursion comes
+/// back as [`Worked::Fallback`]: a payload that is itself an archive, one that
+/// is stored behind the payload transform, one whose row is malformed, one past
+/// the size limit, and one that fails to scan. The writer reads those the way it
+/// always has, so there is still one implementation of the hard cases.
+fn work_row(
+    entry: &Entry,
+    opened: &native::Opened,
+    alternates: &Alternates,
+    limits: Limits,
+    cancel: &AtomicBool,
+) -> Worked {
+    let malformed = [
+        entry.location.as_ref().err(),
+        entry.chunks.as_ref().err(),
+        entry.payload_transform.as_ref().err(),
+        entry.read_source.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .next();
+    if malformed.is_some() {
+        return Worked::Fallback;
+    }
+    let payload = match entry.payload(&opened.source, alternates.sources()) {
+        Ok(payload) => payload,
+        Err(_) => return Worked::Fallback,
+    };
+    let size = payload.len();
+    if size > limits.max_entry_bytes {
+        return Worked::Fallback;
+    }
+    let hashes = row_hashes(entry);
+    let mut input = Input::Payload(Box::new(payload));
+    let prefix = match scan::read_prefix(&mut input, cancel) {
+        Ok(prefix) => prefix,
+        Err(_) => return Worked::Fallback,
+    };
+    if archive::signature(&prefix).is_some() {
+        return Worked::Fallback;
+    }
+    let chunks = entry.chunks.as_ref().ok().and_then(|table| table.as_ref());
+    let mut collected = scan::Collected::default();
+    match scan::scan_input(
+        &mut collected,
+        &mut input,
+        prefix,
+        Some(size),
+        None,
+        limits.scan,
+        &hashes,
+        chunks,
+        cancel,
+    ) {
+        Ok(outcome) => Worked::Scanned(Box::new(Scanned {
+            collected,
+            outcome,
+            hashes,
+        })),
+        Err(_) => Worked::Fallback,
     }
 }
 

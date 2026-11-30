@@ -71,6 +71,9 @@ pub enum Command {
         /// Largest decoded entry that is scanned
         #[arg(long, default_value_t = 512 * 1024 * 1024)]
         max_entry_bytes: u64,
+        /// Rows of one archive read at the same time
+        #[arg(long, default_value_t = 1)]
+        jobs: usize,
         /// Largest payload parsed as a document
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         max_document_bytes: u64,
@@ -271,6 +274,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             max_archives,
             max_entries,
             max_entry_bytes,
+            jobs,
             max_document_bytes,
             max_structured_bytes,
             hashes_only,
@@ -290,6 +294,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
                 max_archives,
                 max_entries,
                 max_entry_bytes,
+                jobs: jobs.max(1),
                 scan: scan::ScanLimits {
                     max_document_bytes,
                     max_structured_bytes,
@@ -655,8 +660,7 @@ fn bench(
         let prefix = scan::read_prefix(&mut input, &cancel)?;
         seconds.read += reading.elapsed().as_secs_f64();
         match scan::scan_input(
-            &mut store,
-            entry,
+            &mut scan::StoreSink::new(&mut store, entry),
             &mut input,
             prefix,
             Some(size),

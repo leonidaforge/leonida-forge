@@ -34,8 +34,7 @@ fn scan(
     let cancel = AtomicBool::new(false);
     let prefix = read_prefix(&mut input, &cancel).unwrap();
     let outcome = scan_input(
-        store,
-        entry,
+        &mut StoreSink::new(store, entry),
         &mut input,
         prefix,
         Some(bytes.len() as u64),
