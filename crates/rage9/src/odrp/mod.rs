@@ -52,7 +52,7 @@ use crate::psin::pso::{
     ArrayElements, ArrayValue, Bitset, ContainerFault, ContainerFaultKind, Content, EnumValue,
     EnumValueMatch, Enumeration, Field, FieldValue, Limits, Location, MapEntries, MapValue,
     PoolEntry, PoolKind, Record, RecordLink, Reference, ReferenceFault, Resolution, Scalar, Span,
-    Structure, Target, TextValue, Value,
+    SpanLayout, Structure, Target, TextValue, Value,
 };
 use crate::resource::{self, PageMap, Pointer, Segment};
 
@@ -331,6 +331,11 @@ fn decode_with(system: &[u8], graphics: &[u8], limits: &Limits) -> Result<Docume
     reader.read_schema(header)?;
     reader.read_blocks(header)?;
     let mut document = reader.finish(header);
+    let decoded =
+        crate::psin::pso::decoded_counts(document.blocks.iter().map(|block| &block.content));
+    for block in &mut document.blocks {
+        crate::psin::pso::mark_content_availability(&decoded, &mut block.content);
+    }
     document.roots = derive_roots(&document);
     check_root(&mut document);
     Ok(document)
@@ -1053,15 +1058,18 @@ impl Reader<'_> {
                     None => Ok(self.unresolved(structure, field, segment, start, 16)),
                 }
             }
-            TYPE_INLINE_ARRAY => {
+            TYPE_INLINE_ARRAY | 0x53 | 0x54 => {
                 Ok(self.read_inline(structure, field, segment, start, depth, active))
             }
-            TYPE_BITSET => {
-                // The bit set is sized by its declared bit count, and the same
-                // rule holds in both forms. A field whose storage is narrower
-                // than that width keeps the bytes it has, like every other
-                // field of this decoder.
-                let width = crate::psin::pso::bitset_width(field.upper()).unwrap_or(16);
+            TYPE_BITSET | 0x63 | 0x64 | 0x68 => {
+                // The bit set is sized by its declared bit count and the code's
+                // lane, and the same rule holds in both forms. A field whose
+                // storage is narrower than that width keeps the bytes it has,
+                // like every other field of this decoder. The bytes are kept
+                // whole: a set wider than eight bytes is not cut.
+                let Some(width) = crate::psin::pso::bitset_width(code, field.upper()) else {
+                    return Ok(self.unresolved(structure, field, segment, start, extent));
+                };
                 if width > extent {
                     return Ok(self.unresolved_in(
                         structure,
@@ -1072,21 +1080,15 @@ impl Reader<'_> {
                         "storage_narrower_than_type",
                     ));
                 }
-                let read = width.min(8);
-                match self.segments.at(segment, start, read) {
-                    Some(bytes) => {
-                        let mut word = [0u8; 8];
-                        word[..read as usize].copy_from_slice(bytes);
-                        Ok(Value::Bitset(Bitset {
-                            bits: u64::from_le_bytes(word),
-                            bit_count: match field.upper() {
-                                0 => None,
-                                count => Some(count),
-                            },
-                            width,
-                            enumeration: field.auxiliary,
-                        }))
-                    }
+                let lane = crate::psin::pso::bitset_lane(code).expect("a bit set code has a lane");
+                match self.segments.at(segment, start, width) {
+                    Some(bytes) => Ok(Value::Bitset(Bitset {
+                        bytes: bytes.to_vec(),
+                        bit_count: Some(field.upper()),
+                        width,
+                        lane,
+                        enumeration: field.auxiliary,
+                    })),
                     None => Ok(self.unresolved(structure, field, segment, start, width)),
                 }
             }
@@ -1126,7 +1128,30 @@ impl Reader<'_> {
                     width,
                     "storage_narrower_than_type",
                 )),
-                None => Ok(self.unresolved(structure, field, segment, start, extent)),
+                None => match crate::psin::pso::opaque_width(code, field.upper()) {
+                    Some(opaque) if opaque.width <= extent => {
+                        match self.segments.at(segment, start, opaque.width) {
+                            Some(bytes) => Ok(Value::Opaque {
+                                code,
+                                upper: field.upper(),
+                                auxiliary: field.auxiliary,
+                                width: opaque.width,
+                                evidence: opaque.evidence,
+                                raw: bytes.to_vec(),
+                            }),
+                            None => Ok(self.unresolved(structure, field, segment, start, extent)),
+                        }
+                    }
+                    Some(opaque) => Ok(self.unresolved_in(
+                        structure,
+                        field,
+                        segment,
+                        start,
+                        opaque.width,
+                        "storage_narrower_than_type",
+                    )),
+                    None => Ok(self.unresolved(structure, field, segment, start, extent)),
+                },
             },
         }
     }
@@ -1231,6 +1256,7 @@ impl Reader<'_> {
                     capacity: count,
                     tail: 0,
                     leading: None,
+                    layout: SpanLayout::Inline,
                 },
                 descriptor: field.upper(),
                 elements: Ok(ArrayElements::Records { records }),
@@ -1274,6 +1300,7 @@ impl Reader<'_> {
                         capacity: count,
                         tail: 0,
                         leading: None,
+                        layout: SpanLayout::Inline,
                     },
                     descriptor: field.upper(),
                     elements: Ok(elements),
@@ -1304,6 +1331,7 @@ impl Reader<'_> {
                 capacity: u32::from(u16_at(bytes, 10)?),
                 tail: u32_at(bytes, 12)?,
                 leading: None,
+                layout: SpanLayout::ReferenceFirst,
             }
         } else {
             HeaderWords {
@@ -1312,6 +1340,11 @@ impl Reader<'_> {
                 reference: u64_at(bytes, 8)?,
                 tail: 0,
                 leading: None,
+                layout: if code == TYPE_MAP_LENGTH_FIRST {
+                    SpanLayout::LengthBuckets
+                } else {
+                    SpanLayout::LengthFirst
+                },
             }
         })
     }
@@ -1330,6 +1363,7 @@ impl Reader<'_> {
             capacity: words.capacity,
             tail: words.tail,
             leading: words.leading,
+            layout: words.layout,
         };
         let elements = self.resolve_array(structure, field, words, depth);
         Ok(ArrayValue {
@@ -1556,6 +1590,7 @@ impl Reader<'_> {
                     offset: offset + index * element.size,
                     structure: element.name,
                 },
+                decoded: true,
             });
         }
         Ok(ArrayElements::Structure {
@@ -1573,6 +1608,7 @@ impl Reader<'_> {
             capacity: words.capacity,
             tail: words.tail,
             leading: words.leading,
+            layout: words.layout,
         };
         let entries = self.resolve_map(words);
         Ok(MapValue {
@@ -1599,6 +1635,8 @@ impl Reader<'_> {
                 structure: 0,
                 stride: 0,
                 links: Vec::new(),
+                available: 0,
+                unavailable: 0,
             });
         }
         if let Some(leading) = words.leading
@@ -1686,12 +1724,15 @@ impl Reader<'_> {
                     offset: offset + index * structure.size,
                     structure: structure.name,
                 },
+                decoded: true,
             });
         }
         Ok(MapEntries {
             structure: structure.name,
             stride: structure.size,
             links,
+            available: count as usize,
+            unavailable: 0,
         })
     }
 
@@ -1857,6 +1898,7 @@ struct HeaderWords {
     /// The leading word of a `0x71` map, which this form stores as one. `None`
     /// for the layouts that have no leading word.
     leading: Option<u64>,
+    layout: SpanLayout,
 }
 
 /// The structure blocks no decoded reference reaches, in block order.

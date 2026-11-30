@@ -94,17 +94,24 @@ const TYPE_INLINE_ARRAY: u16 = 0x50;
 const TYPE_ARRAY: u16 = 0x52;
 const TYPE_ARRAY_LENGTH_FIRST: u16 = 0x5c;
 const TYPE_ENUM8: u16 = 0x60;
+const TYPE_ENUM16: u16 = 0x61;
 const TYPE_ENUM32: u16 = 0x62;
+const TYPE_BITSET8: u16 = 0x63;
+const TYPE_BITSET16: u16 = 0x64;
 const TYPE_BITSET: u16 = 0x65;
+const TYPE_BITSET64: u16 = 0x68;
 const TYPE_MAP: u16 = 0x71;
+const TYPE_MAP_CAPACITY_FIRST: u16 = 0x73;
 const TYPE_MAP_LENGTH_FIRST: u16 = 0x75;
+const TYPE_INLINE_ARRAY_2: u16 = 0x53;
+const TYPE_INLINE_ARRAY_3: u16 = 0x54;
 
 /// The stored width of a type code, when it is established. `upper` is the
 /// type word's qualifier.
 pub fn type_width(code: u16, upper: u16) -> Option<u32> {
     Some(match code {
         TYPE_BOOL | TYPE_I8 | TYPE_U8 | TYPE_ENUM8 => 1,
-        TYPE_I16 | TYPE_U16 | TYPE_F16 => 2,
+        TYPE_I16 | TYPE_U16 | TYPE_F16 | TYPE_ENUM16 => 2,
         TYPE_U32 | TYPE_I32 | TYPE_F32 | TYPE_HASH32 | TYPE_ENUM32 => 4,
         TYPE_U64 | TYPE_HASH64 | TYPE_REFERENCE => 8,
         TYPE_ID64 => match upper {
@@ -116,14 +123,92 @@ pub fn type_width(code: u16, upper: u16) -> Option<u32> {
         TYPE_VEC3_16
         | TYPE_VEC4
         | TYPE_STRING
-        | TYPE_BITSET
         | TYPE_INLINE_ARRAY
         | TYPE_ARRAY
         | TYPE_ARRAY_LENGTH_FIRST
-        | TYPE_MAP_LENGTH_FIRST => 16,
+        | TYPE_MAP_LENGTH_FIRST
+        | TYPE_MAP_CAPACITY_FIRST => 16,
         TYPE_MAP => 24,
         _ => return None,
     })
+}
+
+/// A width established for a type whose value this decoder does not interpret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpaqueWidth {
+    pub width: u32,
+    pub evidence: WidthEvidence,
+}
+
+/// The stored width of a type code whose value is not interpreted, when the
+/// examined population establishes one.
+///
+/// Every width here was measured over the whole `data.rpf` population on
+/// 2026-11-29, not just on one field: the width is the extent of the great
+/// majority of fields of that type, and in every field whose extent is wider
+/// than the width the bytes past it are zero. The wider slot is therefore the
+/// value plus padding, and the width is the value's.
+///
+/// - `0x14` is four bytes: 223,617 of 271,535 fields have a four-byte extent,
+///   and all 47,918 fields with a wider slot have zero bytes past byte four.
+/// - `0x0c` is four bytes (all 23,076 wider slots are zero beyond four),
+///   `0x4b` is four, `0x30` is eight, `0x17` is eight, `0x31` is sixteen,
+///   `0x35` is forty-eight, `0x36` is sixty-four, `0x0d` and `0x40` are
+///   sixteen, `0x5a` is eight and `0x76` is sixteen.
+/// - A composite code whose low byte is `0x4d` is four bytes and one whose low
+///   byte is `0x4f` is eight, in every observed occurrence (`0x0e4d`, `0x044d`,
+///   `0x084d`, `0x124d`, `0x1d4d`, `0x1e4d`, `0x0f4d`; `0x014f`, `0x024f`,
+///   `0x034f`, `0x054f`, `0x064f`, `0x074f`, `0x0f4f`). What the high byte
+///   selects is not established; the width is a property of the observed pair,
+///   stated as a rule because no observed occurrence contradicts it.
+///
+/// A width here is a boundary, not a meaning: the bytes are kept and reported
+/// as opaque. Nothing is read as an integer, a hash or a float on this basis.
+pub fn opaque_width(code: u16, upper: u16) -> Option<OpaqueWidth> {
+    let _ = upper;
+    let (width, evidence) = match code {
+        0x14 | 0x0c | 0x4b => (4, WidthEvidence::Population),
+        0x30 | 0x17 | 0x5a => (8, WidthEvidence::Population),
+        0x31 | 0x0d | 0x40 | 0x76 => (16, WidthEvidence::Population),
+        0x35 => (48, WidthEvidence::Population),
+        0x36 => (64, WidthEvidence::Population),
+        _ if code >> 8 != 0 && code & 0xff == 0x4d => (4, WidthEvidence::Population),
+        _ if code >> 8 != 0 && code & 0xff == 0x4f => (8, WidthEvidence::Population),
+        _ => return None,
+    };
+    Some(OpaqueWidth { width, evidence })
+}
+
+/// The byte width of one lane of a bit set type: `0x63` one, `0x64` two,
+/// `0x65` four, `0x68` eight. The qualifier is the declared bit count and the
+/// storage is that count rounded up to whole lanes.
+///
+/// The lane is established by the field extents of the population: a
+/// qualifier of 8 in `0x63` occupies one byte in 31,081 fields and the wider
+/// slots are zero past it; qualifier 16 in `0x64` occupies two bytes; qualifier
+/// 52 in `0x68` occupies eight; qualifier 12 in `0x65` occupies four. A
+/// qualifier of zero declares no count and establishes no width.
+pub fn bitset_lane(code: u16) -> Option<u32> {
+    Some(match code {
+        TYPE_BITSET8 => 1,
+        TYPE_BITSET16 => 2,
+        TYPE_BITSET => 4,
+        TYPE_BITSET64 => 8,
+        _ => return None,
+    })
+}
+
+/// The stored width of a bit set: the declared bit count rounded up to whole
+/// lanes of [`bitset_lane`] bytes.
+pub fn bitset_width(code: u16, upper: u16) -> Option<u32> {
+    let lane = bitset_lane(code)?;
+    match upper {
+        0 => None,
+        bits => {
+            let lane_bits = lane * 8;
+            Some(u32::from(bits).div_ceil(lane_bits) * lane)
+        }
+    }
 }
 
 /// The element width a block's type establishes, and how strong that claim is.
@@ -164,10 +249,17 @@ pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
     let (width, evidence) = match code {
         TYPE_BOOL => (1, WidthEvidence::FieldWidth),
         TYPE_U8 => (1, WidthEvidence::FieldWidth),
+        TYPE_ENUM16 => (2, WidthEvidence::FieldWidth),
         TYPE_U32 | TYPE_F32 => (4, WidthEvidence::FieldWidth),
         TYPE_U64 => (8, WidthEvidence::FieldWidth),
         TYPE_VEC3_12 => (12, WidthEvidence::FieldWidth),
         TYPE_VEC4 | TYPE_STRING | TYPE_ARRAY => (16, WidthEvidence::FieldWidth),
+        // Three components in a 16-byte slot, the same width the field table
+        // states for the three-component form.
+        TYPE_VEC3_16 => (16, WidthEvidence::FieldWidth),
+        // Two single-precision floats: 38,291 fields occupy eight bytes and the
+        // 578 wider slots are zero past eight.
+        0x30 => (8, WidthEvidence::Population),
         // The record form stores 8-byte elements of this code and the pool form
         // stores 4: four of the twelve stored blocks are not divisible by 8.
         TYPE_HASH64 => (4, WidthEvidence::Divisor),
@@ -180,10 +272,9 @@ pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
             0 => (8, WidthEvidence::Divisor),
             _ => return None,
         },
-        // Two floats, then eight bytes that are zero in every observed element.
-        // The 16 bytes are the element; what the trailing eight are is not
-        // established.
-        0x31 => (16, WidthEvidence::Divisor),
+        // Four single-precision floats. What the four components mean is not
+        // established; the 16 bytes are.
+        0x31 => (16, WidthEvidence::Population),
         // Not in the field table. 326 blocks in the scanned rows of packs.rpf
         // and one in data.rpf divide by 8 and not by 16 (15,960 bytes is not),
         // and the block examined holds 8-byte values.
@@ -223,6 +314,11 @@ pub enum WidthEvidence {
     PoolType,
     /// Only the divisor of every stored block length supports this width.
     Divisor,
+    /// The width is established by every field of that type in the examined
+    /// population: the dominant extent is that width, and in every field whose
+    /// extent is wider the bytes past it are zero, so the wider slot is the
+    /// value plus padding. This is evidence about storage, not about meaning.
+    Population,
 }
 
 impl WidthEvidence {
@@ -232,6 +328,7 @@ impl WidthEvidence {
             WidthEvidence::FieldWidth => "fieldWidth",
             WidthEvidence::PoolType => "poolType",
             WidthEvidence::Divisor => "divisor",
+            WidthEvidence::Population => "population",
         }
     }
 }
@@ -620,6 +717,15 @@ pub fn element_stride(word: u32, block_id: u32) -> Result<ElementStride, Contain
             from_descriptor: true,
         });
     }
+    // A type whose stored width the population establishes but whose value it
+    // does not: the elements are kept at that width, not refused.
+    if let Some(width) = opaque_width(code, upper) {
+        return Ok(ElementStride {
+            width: width.width,
+            evidence: width.evidence,
+            from_descriptor: true,
+        });
+    }
     if let Some(stride) = PoolKind::of(block_id).and_then(|kind| kind.stride()) {
         return Ok(ElementStride {
             width: stride as u32,
@@ -702,14 +808,19 @@ fn read_elements(
             values: read_words(body, 0, count),
         });
     }
-    if (code == TYPE_ENUM32 && width == 4) || (code == TYPE_ENUM8 && width == 1) {
+    if (code == TYPE_ENUM32 && width == 4)
+        || (code == TYPE_ENUM16 && width == 2)
+        || (code == TYPE_ENUM8 && width == 1)
+    {
         let values = (0..count)
             .map(|index| {
                 let at = index * width;
-                if width == 1 {
-                    u32::from(body[at])
-                } else {
-                    u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes"))
+                match width {
+                    1 => u32::from(body[at]),
+                    2 => u32::from(u16::from_le_bytes(
+                        body[at..at + 2].try_into().expect("2 bytes"),
+                    )),
+                    _ => u32::from_le_bytes(body[at..at + 4].try_into().expect("4 bytes")),
                 }
             })
             .collect();
@@ -774,15 +885,23 @@ pub fn read_inline_elements(
 ) -> Result<ArrayElements, ContainerFault> {
     let code = word as u16;
     let upper = (word >> 16) as u16;
-    let Some(width) = type_width(code, upper) else {
-        return Err(ContainerFault::new(
-            ContainerFaultKind::ElementTypeUndecoded,
-            format!("the element descriptor's type {code:#x} has no established width"),
-        ));
+    // The descriptor's own width decides; a type whose width the population
+    // establishes but whose value it does not keeps its elements at that width.
+    let (width, evidence) = match type_width(code, upper) {
+        Some(width) => (width, WidthEvidence::FieldWidth),
+        None => match opaque_width(code, upper) {
+            Some(width) => (width.width, width.evidence),
+            None => {
+                return Err(ContainerFault::new(
+                    ContainerFaultKind::ElementTypeUndecoded,
+                    format!("the element descriptor's type {code:#x} has no established width"),
+                ));
+            }
+        },
     };
     let stride = ElementStride {
         width,
-        evidence: WidthEvidence::FieldWidth,
+        evidence,
         from_descriptor: true,
     };
     let read = count.min(limit);
@@ -1034,10 +1153,11 @@ impl Field {
     pub fn auxiliary_kind(&self) -> AuxiliaryKind {
         match self.code() {
             TYPE_STRUCTURE => AuxiliaryKind::Structure,
-            TYPE_ENUM8 | TYPE_ENUM32 | TYPE_BITSET => AuxiliaryKind::Enumeration,
-            TYPE_INLINE_ARRAY => AuxiliaryKind::Count,
+            TYPE_ENUM8 | TYPE_ENUM16 | TYPE_ENUM32 | TYPE_BITSET8 | TYPE_BITSET16 | TYPE_BITSET
+            | TYPE_BITSET64 => AuxiliaryKind::Enumeration,
+            TYPE_INLINE_ARRAY | TYPE_INLINE_ARRAY_2 | TYPE_INLINE_ARRAY_3 => AuxiliaryKind::Count,
             TYPE_ARRAY | TYPE_ARRAY_LENGTH_FIRST => AuxiliaryKind::Unused,
-            TYPE_MAP | TYPE_MAP_LENGTH_FIRST if self.is_descriptor() => {
+            TYPE_MAP | TYPE_MAP_LENGTH_FIRST | TYPE_MAP_CAPACITY_FIRST if self.is_descriptor() => {
                 AuxiliaryKind::DescriptorIndices
             }
             _ => AuxiliaryKind::Unused,
@@ -1124,21 +1244,6 @@ impl Enumeration {
         self.values
             .iter()
             .filter(move |member| member.value == unsigned || member.value == signed)
-    }
-}
-
-/// The bytes a bit set's field occupies.
-///
-/// The qualifier is the declared bit count, and the storage is that count in
-/// 32-bit words. Every observed bit set declares 1 to 32 bits and occupies four
-/// bytes, which is what the field extents say of 358,775 values across 24
-/// distinct counts; a larger count is sized by the same rule, which no observed
-/// value exercises. A qualifier of zero declares no count, and the field's own
-/// extent bounds the read.
-pub fn bitset_width(upper: u16) -> Option<u32> {
-    match upper {
-        0 => None,
-        bits => Some(u32::from(bits).div_ceil(32) * 4),
     }
 }
 
@@ -1284,6 +1389,34 @@ pub struct Span {
     /// The leading word of a `0x71` map, which is one in every observed map.
     /// `None` for the layouts that have no leading word.
     pub leading: Option<u64>,
+    /// Which header layout the type code uses.
+    pub layout: SpanLayout,
+}
+
+/// The header layout an array or map type code uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanLayout {
+    /// `{u64 reference, u16 length, u16 capacity, u32 zero}`: `0x52`.
+    ReferenceFirst,
+    /// `{u32 length, u32 capacity, u64 reference}`: `0x5c`.
+    LengthFirst,
+    /// `{u32 length, u32 bucket count, u64 reference}`: `0x75`. The second
+    /// word is not a capacity and is never compared with the length.
+    LengthBuckets,
+    /// `{u32 capacity, u32 length, u64 reference}`: `0x73`.
+    CapacityFirst,
+    /// `{u64 one, u64 reference, u16 length, u16 capacity, u32 zero}`: `0x71`.
+    MapLeading,
+    /// The elements are stored in the record itself (`0x50`, `0x53`, `0x54`).
+    Inline,
+}
+
+impl SpanLayout {
+    /// Whether the second length word is a capacity the length may be checked
+    /// against. The `0x75` bucket count is not.
+    pub fn checks_capacity(self) -> bool {
+        !matches!(self, SpanLayout::LengthBuckets)
+    }
 }
 
 /// One element of a structure array: a whole record, not expanded.
@@ -1291,6 +1424,10 @@ pub struct Span {
 pub struct RecordLink {
     pub index: u32,
     pub target: Target,
+    /// Whether the record the link names was decoded. A link into a block that
+    /// was not read, or past the records a cut read decoded, is still a link —
+    /// the reference is valid — but the target record has no value to show.
+    pub decoded: bool,
 }
 
 /// What an array's elements are.
@@ -1414,19 +1551,44 @@ pub struct MapEntries {
     pub structure: u32,
     pub stride: u32,
     pub links: Vec<RecordLink>,
+    /// The links whose target record was decoded, and those whose was not.
+    pub available: usize,
+    pub unavailable: usize,
 }
 
 /// One bit set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The bytes are kept whole. The previous representation held one 64-bit word
+/// and silently dropped the rest, which loses data for the 205-bit, 28-byte
+/// bit set the population contains.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitset {
-    /// The bits, read from as many bytes as the field occupies.
-    pub bits: u64,
+    /// The stored bytes, in stored order: exactly the declared count in whole
+    /// lanes of [`Bitset::lane`] bytes.
+    pub bytes: Vec<u8>,
     /// The declared bit count, when the type word states one.
     pub bit_count: Option<u16>,
-    /// The bytes the bits were stored in: four to a group of up to 32 declared
-    /// bits.
+    /// The bytes the bits occupy.
     pub width: u32,
+    /// The lane size in bytes: 1, 2, 4 or 8.
+    pub lane: u32,
     pub enumeration: u32,
+}
+
+impl Bitset {
+    /// The low 64 bits, for a reader that needs one word. A wider bit set keeps
+    /// the rest in [`Bitset::bytes`].
+    pub fn bits(&self) -> u64 {
+        let mut word = [0u8; 8];
+        let take = self.bytes.len().min(8);
+        word[..take].copy_from_slice(&self.bytes[..take]);
+        u64::from_le_bytes(word)
+    }
+
+    /// Whether the set needs more than one 64-bit word.
+    pub fn is_wide(&self) -> bool {
+        self.bytes.len() > 8
+    }
 }
 
 /// A value whose type names an enum the table defines.
@@ -1483,6 +1645,17 @@ pub enum Value {
         category: &'static str,
         raw: Vec<u8>,
     },
+    /// A value whose stored width is established but whose meaning is not. The
+    /// bytes are kept exactly; nothing is claimed about what they mean.
+    /// `evidence` says what the width rests on.
+    Opaque {
+        code: u16,
+        upper: u16,
+        auxiliary: u32,
+        width: u32,
+        evidence: WidthEvidence,
+        raw: Vec<u8>,
+    },
 }
 
 impl Value {
@@ -1501,6 +1674,7 @@ impl Value {
             Value::TextSlot { .. } => "text_slot",
             Value::Descriptor { .. } => "descriptor",
             Value::Unresolved { .. } => "unresolved",
+            Value::Opaque { .. } => "opaque",
         }
     }
 }
@@ -1915,6 +2089,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
     for (block, content) in document.blocks.iter_mut().zip(contents) {
         block.content = content;
     }
+    mark_link_availability(&mut document.blocks);
     document.truncated = !budget.truncated.is_empty();
     document.issues.append(&mut budget.truncated);
     document.issues.append(&mut budget.issues);
@@ -1935,6 +2110,83 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
 
 fn read_section(sections: &[Section], tag: &[u8; 4]) -> Option<Section> {
     sections.iter().find(|section| &section.tag == tag).copied()
+}
+
+/// Marks every record link with whether its target record was decoded.
+///
+/// A link is valid when its reference binds; that says nothing about whether the
+/// target block was read. This pass states the second fact, after every block's
+/// content is known, so a link into an unsupported block, or past the records a
+/// cut read decoded, is reported as unavailable instead of implying a value.
+pub(crate) fn mark_link_availability(blocks: &mut [Block]) {
+    let decoded = decoded_counts(blocks.iter().map(|block| &block.content));
+    for block in blocks {
+        mark_content_availability(&decoded, &mut block.content);
+    }
+}
+
+/// The records each block decoded, indexed by block number minus one.
+pub(crate) fn decoded_counts<'a>(contents: impl Iterator<Item = &'a Content>) -> Vec<usize> {
+    contents
+        .map(|content| match content {
+            Content::Records { records, .. } => records.len(),
+            _ => 0,
+        })
+        .collect()
+}
+
+/// Marks the links of one block's records with whether their target record was
+/// decoded.
+pub(crate) fn mark_content_availability(decoded: &[usize], content: &mut Content) {
+    if let Content::Records { records, .. } = content {
+        for record in records {
+            mark_record_links(record, decoded);
+        }
+    }
+}
+
+fn mark_record_links(record: &mut Record, decoded: &[usize]) {
+    for field in &mut record.fields {
+        match &mut field.value {
+            Value::Structure(inner) => mark_record_links(inner, decoded),
+            Value::Array(array) => match &mut array.elements {
+                Ok(ArrayElements::Structure { links, .. }) => {
+                    for link in links {
+                        link.decoded = link_target_decoded(link.target, decoded);
+                    }
+                }
+                Ok(ArrayElements::Records { records }) => {
+                    for inner in records {
+                        mark_record_links(inner, decoded);
+                    }
+                }
+                _ => {}
+            },
+            Value::Map(map) => {
+                if let Ok(entries) = &mut map.entries {
+                    let mut available = 0usize;
+                    for link in &mut entries.links {
+                        link.decoded = link_target_decoded(link.target, decoded);
+                        if link.decoded {
+                            available += 1;
+                        }
+                    }
+                    entries.available = available;
+                    entries.unavailable = entries.links.len() - available;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn link_target_decoded(target: Target, decoded: &[usize]) -> bool {
+    target
+        .block
+        .checked_sub(1)
+        .map(|index| index as usize)
+        .and_then(|index| decoded.get(index))
+        .is_some_and(|count| (target.record as usize) < *count)
 }
 
 fn body(payload: &[u8], section: Section) -> Result<&[u8], Error> {
@@ -2283,16 +2535,14 @@ fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<Type
         if bytes.is_empty() {
             return Ok(TypedPool::Entries(0, Vec::new()));
         }
-        let text = bytes[bytes.len() - 1] == 0
-            && bytes
-                .iter()
-                .all(|&byte| byte == 0 || (0x20..0x7f).contains(&byte));
-        if !text {
-            // The bytes are kept as stored. Reading them as text would be a
-            // claim the block does not support.
+        // A text pool is NUL-terminated strings. The bytes decide the claim: a
+        // block that does not end with a NUL is not this layout. A part that is
+        // valid UTF-8 is text; a part that is not is kept as bytes rather than
+        // lossily decoded, so the text view never invents characters.
+        if bytes[bytes.len() - 1] != 0 {
             return Ok(TypedPool::Refused(
-                "text_not_printable",
-                "the block does not hold NUL-terminated printable ASCII text".to_string(),
+                "text_not_terminated",
+                "the block does not end with a NUL".to_string(),
             ));
         }
         // The final NUL terminates the last piece, so the count is the number of
@@ -2309,7 +2559,10 @@ fn reader_pool(bytes: &[u8], kind: PoolKind, budget: &mut Budget) -> Result<Type
         let entries = bytes
             .split(|&byte| byte == 0)
             .take(count)
-            .map(|piece| PoolEntry::Text(String::from_utf8_lossy(piece).into_owned()))
+            .map(|piece| match std::str::from_utf8(piece) {
+                Ok(text) => PoolEntry::Text(text.to_string()),
+                Err(_) => PoolEntry::Bytes(piece.to_vec()),
+            })
             .collect();
         return Ok(TypedPool::Entries(total as u32, entries));
     }
@@ -2506,7 +2759,11 @@ fn read_value(
                 None => Ok(unresolved(8)),
             }
         }
-        TYPE_ARRAY | TYPE_ARRAY_LENGTH_FIRST | TYPE_MAP | TYPE_MAP_LENGTH_FIRST => {
+        TYPE_ARRAY
+        | TYPE_ARRAY_LENGTH_FIRST
+        | TYPE_MAP
+        | TYPE_MAP_LENGTH_FIRST
+        | TYPE_MAP_CAPACITY_FIRST => {
             let width = field.width().unwrap_or(0);
             if !bounded(width, budget) {
                 return Ok(narrow(width));
@@ -2523,27 +2780,27 @@ fn read_value(
                 None => Ok(unresolved(width)),
             }
         }
-        TYPE_BITSET => {
-            let width = bitset_width(field.upper()).unwrap_or(16);
+        TYPE_BITSET8 | TYPE_BITSET16 | TYPE_BITSET | TYPE_BITSET64 => {
+            // The qualifier is the declared bit count and the code fixes the
+            // lane. A count of zero declares no width, so the field is reported
+            // rather than sized by a guess. The bytes are kept whole: a set
+            // wider than eight bytes is not cut.
+            let Some(width) = bitset_width(code, field.upper()) else {
+                return Ok(unresolved(extent));
+            };
             if !bounded(width, budget) {
                 return Ok(narrow(width));
             }
-            let read = width.min(8) as usize;
-            match payload.get(start as usize..start as usize + read) {
-                Some(bytes) => {
-                    let mut word = [0u8; 8];
-                    word[..read].copy_from_slice(bytes);
-                    Ok(Value::Bitset(Bitset {
-                        bits: u64::from_le_bytes(word),
-                        bit_count: match field.upper() {
-                            0 => None,
-                            count => Some(count),
-                        },
-                        width,
-                        enumeration: field.auxiliary,
-                    }))
-                }
-                None => Ok(unresolved(read as u32)),
+            let lane = bitset_lane(code).expect("a bit set code has a lane");
+            match payload.get(start as usize..start as usize + width as usize) {
+                Some(bytes) => Ok(Value::Bitset(Bitset {
+                    bytes: bytes.to_vec(),
+                    bit_count: Some(field.upper()),
+                    width,
+                    lane,
+                    enumeration: field.auxiliary,
+                })),
+                None => Ok(unresolved(width)),
             }
         }
         TYPE_STRING => {
@@ -2557,10 +2814,10 @@ fn read_value(
                 None => Ok(unresolved(16)),
             }
         }
-        TYPE_INLINE_ARRAY => read_inline_array(
+        TYPE_INLINE_ARRAY | TYPE_INLINE_ARRAY_2 | TYPE_INLINE_ARRAY_3 => read_inline_array(
             payload, document, structure, field, start, extent, budget, active, depth,
         ),
-        TYPE_ENUM8 | TYPE_ENUM32 => {
+        TYPE_ENUM8 | TYPE_ENUM16 | TYPE_ENUM32 => {
             let width = type_width(code, field.upper()).expect("enum width");
             if !bounded(width, budget) {
                 return Ok(narrow(width));
@@ -2568,10 +2825,10 @@ fn read_value(
             let width = width as usize;
             match payload.get(start as usize..start as usize + width) {
                 Some(bytes) => {
-                    let value = if width == 1 {
-                        u32::from(bytes[0])
-                    } else {
-                        u32::from_le_bytes(bytes.try_into().expect("4 bytes"))
+                    let value = match width {
+                        1 => u32::from(bytes[0]),
+                        2 => u32::from(u16::from_le_bytes(bytes.try_into().expect("2 bytes"))),
+                        _ => u32::from_le_bytes(bytes.try_into().expect("4 bytes")),
                     };
                     Ok(Value::Enum(enum_match(document, field.auxiliary, value)))
                 }
@@ -2579,15 +2836,34 @@ fn read_value(
             }
         }
         _ => {
-            let Some(width) = value_reader_width(code, field.upper()) else {
+            if let Some(width) = value_reader_width(code, field.upper()) {
+                if !bounded(width, budget) {
+                    return Ok(narrow(width));
+                }
+                return match read_scalar(payload, start, code, field.upper()) {
+                    Some(scalar) => Ok(Value::Scalar(scalar)),
+                    None => Ok(unresolved(width)),
+                };
+            }
+            // A type whose stored width the population establishes, whose value
+            // it does not: the bytes are kept and nothing is claimed about
+            // their meaning.
+            let Some(opaque) = opaque_width(code, field.upper()) else {
                 return Ok(unresolved(extent));
             };
-            if !bounded(width, budget) {
-                return Ok(narrow(width));
+            if !bounded(opaque.width, budget) {
+                return Ok(narrow(opaque.width));
             }
-            match read_scalar(payload, start, code, field.upper()) {
-                Some(scalar) => Ok(Value::Scalar(scalar)),
-                None => Ok(unresolved(width)),
+            match payload.get(start as usize..start as usize + opaque.width as usize) {
+                Some(bytes) => Ok(Value::Opaque {
+                    code,
+                    upper: field.upper(),
+                    auxiliary: field.auxiliary,
+                    width: opaque.width,
+                    evidence: opaque.evidence,
+                    raw: bytes.to_vec(),
+                }),
+                None => Ok(unresolved(opaque.width)),
             }
         }
     }
@@ -2734,6 +3010,7 @@ struct HeaderWords {
     capacity: u32,
     tail: u32,
     leading: Option<u64>,
+    layout: SpanLayout,
 }
 
 /// The header of an array or a map field, by type code.
@@ -2756,6 +3033,20 @@ fn read_span(payload: &[u8], at: u32, code: u16) -> Option<HeaderWords> {
             reference: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
             tail: 0,
             leading: None,
+            layout: if code == TYPE_MAP_LENGTH_FIRST {
+                SpanLayout::LengthBuckets
+            } else {
+                SpanLayout::LengthFirst
+            },
+        },
+        // The one map form that states its capacity before its entry count.
+        TYPE_MAP_CAPACITY_FIRST => HeaderWords {
+            capacity: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            count: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            reference: u64::from_le_bytes(bytes[8..16].try_into().ok()?),
+            tail: 0,
+            leading: None,
+            layout: SpanLayout::CapacityFirst,
         },
         TYPE_MAP => HeaderWords {
             leading: Some(u64::from_le_bytes(bytes[0..8].try_into().ok()?)),
@@ -2763,6 +3054,7 @@ fn read_span(payload: &[u8], at: u32, code: u16) -> Option<HeaderWords> {
             count: u32::from(u16::from_le_bytes(bytes[16..18].try_into().ok()?)),
             capacity: u32::from(u16::from_le_bytes(bytes[18..20].try_into().ok()?)),
             tail: u32::from_le_bytes(bytes[20..24].try_into().ok()?),
+            layout: SpanLayout::MapLeading,
         },
         _ => HeaderWords {
             reference: u64::from_le_bytes(bytes[0..8].try_into().ok()?),
@@ -2770,6 +3062,7 @@ fn read_span(payload: &[u8], at: u32, code: u16) -> Option<HeaderWords> {
             capacity: u32::from(u16::from_le_bytes(bytes[10..12].try_into().ok()?)),
             tail: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
             leading: None,
+            layout: SpanLayout::ReferenceFirst,
         },
     })
 }
@@ -2802,6 +3095,7 @@ fn span(document: &Document, words: HeaderWords) -> Span {
         capacity: words.capacity,
         tail: words.tail,
         leading: words.leading,
+        layout: words.layout,
     }
 }
 
@@ -2863,7 +3157,7 @@ pub fn empty_elements(code: u16, descriptor: &Field) -> Result<ArrayElements, Co
         },
         TYPE_REFERENCE => ArrayElements::Reference { links: Vec::new() },
         TYPE_HASH32 => ArrayElements::Hash32 { values: Vec::new() },
-        TYPE_ENUM32 | TYPE_ENUM8 => ArrayElements::Enum32 {
+        TYPE_ENUM32 | TYPE_ENUM16 | TYPE_ENUM8 => ArrayElements::Enum32 {
             enumeration: descriptor.auxiliary,
             values: Vec::new(),
         },
@@ -3067,6 +3361,7 @@ fn resolve_array(
                 offset: (start as u32) + index * element.size,
                 structure: element.name,
             },
+            decoded: true,
         });
     }
     Ok(ArrayElements::Structure {
@@ -3122,6 +3417,8 @@ fn resolve_map(
             structure: 0,
             stride: 0,
             links: Vec::new(),
+            available: 0,
+            unavailable: 0,
         });
     }
     if let Some(leading) = header.leading
@@ -3142,7 +3439,7 @@ fn resolve_map(
     // beyond the capacity contradicts the buffer. A `0x75` map states its entry
     // count and its hash-bucket count, which are different quantities: the two
     // words there are not compared at all.
-    if header.leading.is_some() && header.count > header.capacity {
+    if header.layout.checks_capacity() && header.count > header.capacity {
         return Err(ContainerFault::new(
             ContainerFaultKind::LengthCapacityDiffer,
             format!(
@@ -3206,12 +3503,15 @@ fn resolve_map(
                 offset: (start as u32) + index * structure.size,
                 structure: structure.name,
             },
+            decoded: true,
         });
     }
     Ok(MapEntries {
         structure: structure.name,
         stride: structure.size,
         links,
+        available: count,
+        unavailable: 0,
     })
 }
 
@@ -3298,6 +3598,7 @@ fn read_inline_array(
                 capacity: count as u32,
                 tail: 0,
                 leading: None,
+                layout: SpanLayout::Inline,
             },
             descriptor: field.upper(),
             elements: Ok(ArrayElements::Records { records }),
@@ -3329,6 +3630,7 @@ fn read_inline_array(
                     capacity: count as u32,
                     tail: 0,
                     leading: None,
+                    layout: SpanLayout::Inline,
                 },
                 descriptor: field.upper(),
                 elements: Ok(elements),

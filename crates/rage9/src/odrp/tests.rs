@@ -612,7 +612,7 @@ fn an_unknown_field_type_keeps_its_bytes() {
             name: 0xAAAA_0001,
             size: 8,
             flags: 0x300,
-            fields: vec![field(0xBBBB_0001, 0, 0x0F4D, 0)],
+            fields: vec![field(0xBBBB_0001, 0, 0x9999, 0)],
         })
         .block(records(0xAAAA_0001, vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]))
         .build();
@@ -624,8 +624,42 @@ fn an_unknown_field_type_keeps_its_bytes() {
     let Value::Unresolved { code, raw, .. } = &records[0].fields[0].value else {
         panic!("an unresolved value: {:?}", records[0].fields[0].value);
     };
-    assert_eq!(*code, 0x0F4D);
+    assert_eq!(*code, 0x9999);
     assert_eq!(raw, &vec![1, 2, 3, 4, 5, 6, 7, 8]);
+}
+
+#[test]
+fn a_composite_field_is_kept_at_its_population_width() {
+    // A composite `0x0f4d` field is four bytes in every observed occurrence;
+    // the value is kept as opaque, not refused, and the padding past the value
+    // is not part of it.
+    let (system, graphics) = Builder::new()
+        .structure(StructureSpec {
+            name: 0xAAAA_0001,
+            size: 8,
+            flags: 0x300,
+            fields: vec![field(0xBBBB_0001, 0, 0x0F4D, 0)],
+        })
+        .block(records(0xAAAA_0001, vec![vec![1, 2, 3, 4, 5, 6, 7, 8]]))
+        .build();
+    let document = decode(&system, &graphics).expect("a document");
+    let Some(Content::Records { records, .. }) = document.blocks.first().map(|b| &b.content) else {
+        panic!("records");
+    };
+    let Value::Opaque {
+        code,
+        width,
+        evidence,
+        raw,
+        ..
+    } = &records[0].fields[0].value
+    else {
+        panic!("an opaque value: {:?}", records[0].fields[0].value);
+    };
+    assert_eq!(*code, 0x0F4D);
+    assert_eq!(*width, 4);
+    assert_eq!(*evidence, crate::psin::pso::WidthEvidence::Population);
+    assert_eq!(raw, &vec![1, 2, 3, 4]);
 }
 
 #[test]

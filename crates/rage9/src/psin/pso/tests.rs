@@ -728,7 +728,7 @@ fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
     };
     assert_eq!(code, 0x31);
     assert_eq!(width, 16);
-    assert_eq!(evidence, WidthEvidence::Divisor);
+    assert_eq!(evidence, WidthEvidence::Population);
     assert_eq!(total, 2);
     assert_eq!(kept, bytes);
 }
@@ -847,7 +847,7 @@ fn a_pool_stops_at_the_element_limit_and_says_so() {
 
 #[test]
 fn an_unknown_block_type_is_still_unsupported() {
-    let payload = Builder::new().block(0x30, vec![0u8; 64]).build();
+    let payload = Builder::new().block(0x99, vec![0u8; 64]).build();
     assert!(matches!(content(&payload), Content::Unsupported { .. }));
 }
 
@@ -874,7 +874,7 @@ fn a_header_whose_span_runs_past_its_block_is_kept_as_stored() {
 #[test]
 fn a_header_into_a_block_of_no_established_width_is_kept_as_stored() {
     let payload = Builder::new()
-        .block(0x30, vec![0u8; 64])
+        .block(0x99, vec![0u8; 64])
         .block(0x5c, headers(1, 1, 1, 0))
         .build();
     assert!(matches!(second(&payload), Content::Words { .. }));
@@ -1234,7 +1234,7 @@ fn an_array_of_hash64_elements_keeps_the_pool_stride_when_it_is_four() {
 
 #[test]
 fn an_array_of_a_type_with_no_width_is_refused() {
-    // `0x30` states no width in either vocabulary, and the block it names
+    // `0x99` states no width in either vocabulary, and the block it names
     // states none either, so no stride is guessed from the block's length.
     let mut root = u32_header(2, 2, 2, 0);
     root.resize(16, 0);
@@ -1242,10 +1242,10 @@ fn an_array_of_a_type_with_no_width_is_refused() {
         .structure(
             ROOT,
             16,
-            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x30, 0),
+            array_structure(0xeeee_0001, TYPE_ARRAY_LENGTH_FIRST, 0x99, 0),
         )
         .block(ROOT, root)
-        .block(0x30, vec![0u8; 64])
+        .block(0x99, vec![0u8; 64])
         .build();
     let fault = first_array(&payload).expect_err("no stride is established");
     assert_eq!(fault.kind, ContainerFaultKind::ElementTypeUndecoded);
@@ -1354,7 +1354,7 @@ fn a_bit_set_is_sized_by_its_declared_bit_count() {
         panic!("a bit set");
     };
     assert_eq!(bitset.width, 4);
-    assert_eq!(bitset.bits, 0x0010_0001);
+    assert_eq!(bitset.bits(), 0x0010_0001);
     assert_eq!(bitset.bit_count, Some(20));
 }
 
@@ -1489,4 +1489,381 @@ fn a_container_read_past_its_span_leaves_the_document_partial() {
     let document = decode(&payload).expect("the container decodes");
     assert!(document.truncated, "{:?}", document.issues);
     assert_eq!(document.status(), "partial");
+}
+
+// ------------------------------------------- established-width opaque values
+
+/// The value of the first record's first field.
+fn first_value(payload: &[u8]) -> Value {
+    let document = decode(payload).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].value.clone()
+}
+
+#[test]
+fn a_four_byte_opaque_field_keeps_four_bytes_and_not_the_padding() {
+    // `0x14` is a four-byte value in every observed occurrence; a wider slot is
+    // the value plus padding. The width comes from the type, so a field is not
+    // read wider even when its own padding is nonzero.
+    let payload = Builder::new()
+        .structure(ROOT, 8, vec![field(0xeeee_0001, 0, 0x14, 0)])
+        .block(ROOT, vec![0x50, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd])
+        .build();
+    let Value::Opaque {
+        width,
+        evidence,
+        raw,
+        ..
+    } = first_value(&payload)
+    else {
+        panic!("an opaque value");
+    };
+    assert_eq!(width, 4);
+    assert_eq!(evidence, WidthEvidence::Population);
+    assert_eq!(raw, vec![0x50, 0, 0, 0]);
+}
+
+#[test]
+fn a_composite_field_ending_in_4d_is_four_bytes() {
+    let payload = Builder::new()
+        .structure(ROOT, 8, vec![field(0xeeee_0001, 0, 0x0e4d, 0)])
+        .block(ROOT, vec![1, 2, 3, 4, 5, 6, 7, 8])
+        .build();
+    let Value::Opaque { width, raw, .. } = first_value(&payload) else {
+        panic!("an opaque value");
+    };
+    assert_eq!(width, 4);
+    assert_eq!(raw, vec![1, 2, 3, 4]);
+}
+
+#[test]
+fn a_composite_field_ending_in_4f_is_eight_bytes() {
+    let payload = Builder::new()
+        .structure(ROOT, 16, vec![field(0xeeee_0001, 0, 0x054f, 0)])
+        .block(ROOT, (0u8..16).collect())
+        .build();
+    let Value::Opaque { width, raw, .. } = first_value(&payload) else {
+        panic!("an opaque value");
+    };
+    assert_eq!(width, 8);
+    assert_eq!(raw, (0u8..8).collect::<Vec<u8>>());
+}
+
+#[test]
+fn a_composite_field_narrower_than_its_width_is_reported_apart() {
+    let payload = Builder::new()
+        .structure(ROOT, 4, vec![field(0xeeee_0001, 0, 0x054f, 0)])
+        .block(ROOT, vec![1, 2, 3, 4])
+        .build();
+    let Value::Unresolved { category, raw, .. } = first_value(&payload) else {
+        panic!("an unresolved value");
+    };
+    assert_eq!(category, "storage_narrower_than_type");
+    assert_eq!(raw, vec![1, 2, 3, 4]);
+}
+
+// ------------------------------------------------------- enumerations and bits
+
+const ENUM: u32 = 0x5555_5555;
+
+#[test]
+fn an_enum16_field_matches_its_table() {
+    let payload = Builder::new()
+        .enumeration(ENUM, vec![(0x1234, 0xaaaa_0001)])
+        .structure(ROOT, 2, vec![field(0xeeee_0001, 0, 0x61, ENUM)])
+        .block(ROOT, vec![0x34, 0x12])
+        .build();
+    let Value::Enum(inner) = first_value(&payload) else {
+        panic!("an enum value");
+    };
+    assert_eq!(inner.value, 0x1234);
+    assert!(inner.defined);
+    assert_eq!(inner.matches.len(), 1);
+}
+
+#[test]
+fn a_wide_bitset_keeps_every_byte() {
+    // 205 declared bits need 28 bytes in 32-bit lanes. The old representation
+    // kept the first eight and dropped the rest.
+    let mut bytes: Vec<u8> = (0u8..28).collect();
+    bytes[27] = 0x80;
+    let payload = Builder::new()
+        .structure(ROOT, 28, vec![qualified(0xeeee_0001, 0, 0x65, 205, ENUM)])
+        .block(ROOT, bytes.clone())
+        .build();
+    let Value::Bitset(bitset) = first_value(&payload) else {
+        panic!("a bit set");
+    };
+    assert_eq!(bitset.width, 28);
+    assert_eq!(bitset.lane, 4);
+    assert_eq!(bitset.bytes, bytes);
+    assert!(bitset.is_wide());
+    assert_eq!(bitset.bits(), u64::from_le_bytes([0, 1, 2, 3, 4, 5, 6, 7]));
+}
+
+#[test]
+fn a_bitset_rounds_to_its_lane() {
+    // Eight declared bits in a byte lane are one byte, and the rest of the
+    // slot is padding.
+    let payload = Builder::new()
+        .structure(ROOT, 4, vec![qualified(0xeeee_0001, 0, 0x63, 8, ENUM)])
+        .block(ROOT, vec![3, 0, 0, 0])
+        .build();
+    let Value::Bitset(bitset) = first_value(&payload) else {
+        panic!("a bit set");
+    };
+    assert_eq!(bitset.width, 1);
+    assert_eq!(bitset.lane, 1);
+    assert_eq!(bitset.bytes, vec![3]);
+
+    // Fifty-two bits in a 64-bit lane are eight bytes.
+    let payload = Builder::new()
+        .structure(ROOT, 8, vec![qualified(0xeeee_0001, 0, 0x68, 52, ENUM)])
+        .block(ROOT, vec![0; 8])
+        .build();
+    let Value::Bitset(bitset) = first_value(&payload) else {
+        panic!("a bit set");
+    };
+    assert_eq!(bitset.width, 8);
+    assert_eq!(bitset.lane, 8);
+}
+
+#[test]
+fn a_bitset_without_a_declared_count_is_not_sized() {
+    let payload = Builder::new()
+        .structure(ROOT, 8, vec![field(0xeeee_0001, 0, 0x65, 0)])
+        .block(ROOT, vec![0; 8])
+        .build();
+    assert!(matches!(first_value(&payload), Value::Unresolved { .. }));
+}
+
+#[test]
+fn a_bitset_narrower_than_its_count_keeps_its_bytes() {
+    let payload = Builder::new()
+        .structure(ROOT, 4, vec![qualified(0xeeee_0001, 0, 0x65, 64, 0)])
+        .block(ROOT, vec![1, 2, 3, 4])
+        .build();
+    let Value::Unresolved { category, raw, .. } = first_value(&payload) else {
+        panic!("an unresolved value");
+    };
+    assert_eq!(category, "storage_narrower_than_type");
+    assert_eq!(raw, vec![1, 2, 3, 4]);
+}
+
+// ------------------------------------------------------------ containers
+
+const ENTRY: u32 = 0x4444_4444;
+
+/// The fields of a structure with a `0x73` map at offset zero and its key and
+/// value descriptors at indices one and two.
+fn capacity_first_map_fields() -> Vec<Field> {
+    vec![
+        field(0xeeee_0001, 0, 0x73, 1 | (2 << 16)),
+        Field {
+            name: DESCRIPTOR_NAME,
+            offset: 0,
+            type_word: u32::from(TYPE_HASH32),
+            auxiliary: 0,
+        },
+        Field {
+            name: DESCRIPTOR_NAME,
+            offset: 0,
+            type_word: u32::from(TYPE_STRUCTURE),
+            auxiliary: ENTRY,
+        },
+    ]
+}
+
+/// A `0x73` header: the capacity, then the entry count, then the reference.
+fn capacity_header(capacity: u32, count: u32, block: u32, offset: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&capacity.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&reference(block, offset).to_le_bytes());
+    out
+}
+
+#[test]
+fn a_capacity_first_map_links_the_entry_records() {
+    let payload = Builder::new()
+        .structure(ROOT, 16, capacity_first_map_fields())
+        .structure(
+            ENTRY,
+            16,
+            vec![
+                field(0xeeee_0002, 0, TYPE_HASH32, 0),
+                field(0xeeee_0003, 8, TYPE_HASH32, 0),
+            ],
+        )
+        .block(ROOT, capacity_header(4, 2, 2, 0))
+        .block(ENTRY, vec![0; 32])
+        .build();
+    let Value::Map(map) = first_value(&payload) else {
+        panic!("a map");
+    };
+    assert_eq!(map.span.count, 2);
+    assert_eq!(map.span.capacity, 4);
+    assert_eq!(map.span.layout, SpanLayout::CapacityFirst);
+    let Ok(entries) = &map.entries else {
+        panic!("the entries are linked");
+    };
+    assert_eq!(entries.structure, ENTRY);
+    assert_eq!(entries.links.len(), 2);
+    assert_eq!(entries.available, 2);
+    assert_eq!(entries.unavailable, 0);
+}
+
+#[test]
+fn a_capacity_first_map_refuses_more_entries_than_its_capacity() {
+    let payload = Builder::new()
+        .structure(ROOT, 16, capacity_first_map_fields())
+        .structure(
+            ENTRY,
+            16,
+            vec![
+                field(0xeeee_0002, 0, TYPE_HASH32, 0),
+                field(0xeeee_0003, 8, TYPE_HASH32, 0),
+            ],
+        )
+        .block(ROOT, capacity_header(1, 2, 2, 0))
+        .block(ENTRY, vec![0; 32])
+        .build();
+    let Value::Map(map) = first_value(&payload) else {
+        panic!("a map");
+    };
+    let Err(fault) = &map.entries else {
+        panic!("the map is refused");
+    };
+    assert_eq!(fault.kind, ContainerFaultKind::LengthCapacityDiffer);
+}
+
+#[test]
+fn a_map_entry_whose_record_was_not_decoded_is_unavailable() {
+    // The entry block holds four records and a record limit decodes two. The
+    // links stay valid; only two of them name a decoded record.
+    let payload = Builder::new()
+        .structure(ROOT, 16, capacity_first_map_fields())
+        .structure(
+            ENTRY,
+            16,
+            vec![
+                field(0xeeee_0002, 0, TYPE_HASH32, 0),
+                field(0xeeee_0003, 8, TYPE_HASH32, 0),
+            ],
+        )
+        .block(ROOT, capacity_header(4, 4, 2, 0))
+        .block(ENTRY, vec![0; 64])
+        .build();
+    let limits = Limits {
+        records: 2,
+        ..Limits::default()
+    };
+    let document = decode_with(&payload, limits).expect("the container decodes");
+    let Content::Records { records, .. } = &document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    let Value::Map(map) = &records[0].fields[0].value else {
+        panic!("a map");
+    };
+    let Ok(entries) = &map.entries else {
+        panic!("the entries are linked");
+    };
+    assert_eq!(entries.links.len(), 4);
+    assert_eq!(entries.available, 2);
+    assert_eq!(entries.unavailable, 2);
+    assert!(entries.links[0].decoded);
+    assert!(!entries.links[3].decoded);
+}
+
+#[test]
+fn an_inline_array_of_references_is_read() {
+    // `0x53` is the same inline encoding as `0x50`: the qualifier is the
+    // descriptor index and the auxiliary word is the element count.
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            32,
+            vec![
+                qualified(0xeeee_0001, 0, 0x53, 1, 3),
+                Field {
+                    name: DESCRIPTOR_NAME,
+                    offset: 0,
+                    type_word: u32::from(TYPE_REFERENCE),
+                    auxiliary: 0,
+                },
+            ],
+        )
+        .block(ROOT, vec![0; 32])
+        .build();
+    let Value::Array(array) = first_value(&payload) else {
+        panic!("an array");
+    };
+    let Ok(ArrayElements::Reference { links }) = &array.elements else {
+        panic!("references: {:?}", array.elements);
+    };
+    assert_eq!(links.len(), 3);
+    assert!(links.iter().all(|link| link.is_null()));
+}
+
+#[test]
+fn an_inline_array_keeps_elements_of_an_opaque_descriptor_width() {
+    // The element descriptor is `0x14`, four bytes; two elements are eight
+    // bytes, and their values are not established.
+    let payload = Builder::new()
+        .structure(
+            ROOT,
+            8,
+            vec![
+                qualified(0xeeee_0001, 0, 0x53, 1, 2),
+                Field {
+                    name: DESCRIPTOR_NAME,
+                    offset: 0,
+                    type_word: 0x14,
+                    auxiliary: 0,
+                },
+            ],
+        )
+        .block(ROOT, vec![1, 2, 3, 4, 5, 6, 7, 8])
+        .build();
+    let Value::Array(array) = first_value(&payload) else {
+        panic!("an array");
+    };
+    let Ok(ArrayElements::Kept {
+        width,
+        evidence,
+        bytes,
+        ..
+    }) = &array.elements
+    else {
+        panic!("kept elements: {:?}", array.elements);
+    };
+    assert_eq!(*width, 4);
+    assert_eq!(*evidence, WidthEvidence::Population);
+    assert_eq!(bytes.len(), 8);
+}
+
+#[test]
+fn a_utf8_text_pool_is_read_and_non_utf8_parts_are_kept() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice("Olá".as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(&[0xff, 0xfe]);
+    bytes.push(0);
+    let payload = Builder::new().block(0x10, bytes).build();
+    let Content::Pool { entries, .. } = content(&payload) else {
+        panic!("a text pool");
+    };
+    assert_eq!(entries[0], PoolEntry::Text("Olá".to_string()));
+    assert_eq!(entries[1], PoolEntry::Bytes(vec![0xff, 0xfe]));
+}
+
+#[test]
+fn a_text_pool_without_a_final_nul_is_not_read() {
+    let payload = Builder::new().block(0x10, b"abc".to_vec()).build();
+    let Content::Unsupported { category, .. } = content(&payload) else {
+        panic!("an unsupported block");
+    };
+    assert_eq!(category, "text_not_terminated");
 }
