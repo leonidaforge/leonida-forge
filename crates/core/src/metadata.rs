@@ -21,6 +21,7 @@ use serde_json::{Value as Json, json};
 use crate::pso;
 
 pub use lforge_rage9::odrp::Document as OdrpDocument;
+pub use lforge_rage9::psin::pmap::Document as PmapDocument;
 pub use lforge_rage9::psin::pso::Document as PsoDocument;
 pub use lforge_rage9::rbf0::Document as Rbf0Document;
 
@@ -44,11 +45,19 @@ pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/3";
 pub const RBF0_SCHEMA: &str = "leonida-forge.rbf0-document/1";
 pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/3";
 
+/// A `PMAP` document is a different contract from a `PSIN`/`LSCH` document:
+/// its schema is keyed by type id, its instances are records of a declared
+/// size, and its value model is its own. It therefore carries its own schema
+/// identifier rather than sharing [`PSO_SCHEMA`].
+pub const PMAP_SCHEMA: &str = crate::pmap::SCHEMA;
+
 /// A decoded metadata document.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Document {
     /// A `PSIN` container of the `LSCH` family.
     Pso(PsoDocument),
+    /// A `PSIN` container of the `PMAP` family.
+    Pmap(Box<PmapDocument>),
     /// An `RBF0` payload.
     Rbf0(Rbf0Document),
     /// A `0DRP` metadata resource.
@@ -62,6 +71,8 @@ pub enum Error {
     Unknown,
     /// A `PSIN` container that did not decode.
     Pso(String),
+    /// A `PMAP` container that did not decode.
+    Pmap(String),
     /// An `RBF0` payload that did not decode.
     Rbf0(String),
     /// A `0DRP` resource that did not decode.
@@ -75,6 +86,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::Unknown => f.write_str("the payload is not a PSIN or RBF0 document"),
             Error::Pso(reason) => write!(f, "PSIN: {reason}"),
+            Error::Pmap(reason) => write!(f, "PMAP: {reason}"),
             Error::Rbf0(reason) => write!(f, "RBF0: {reason}"),
             Error::Odrp(reason) => write!(f, "0DRP: {reason}"),
             Error::OdrpNeedsPages => f.write_str(
@@ -102,6 +114,11 @@ pub fn decode(payload: &[u8]) -> Result<Document, Error> {
 /// Decodes a metadata payload, splitting a `0DRP` resource with `split`.
 pub fn decode_with_split(payload: &[u8], split: Option<PageSplit>) -> Result<Document, Error> {
     if lforge_rage9::psin::is_psin(payload) {
+        if lforge_rage9::psin::pmap::is_pmap(payload) {
+            return lforge_rage9::psin::pmap::decode(payload)
+                .map(|document| Document::Pmap(Box::new(document)))
+                .map_err(|err| Error::Pmap(err.to_string()));
+        }
         return lforge_rage9::psin::pso::decode(payload)
             .map(Document::Pso)
             .map_err(|err| Error::Pso(err.to_string()));
@@ -145,10 +162,11 @@ fn graphics_pages(payload: &[u8]) -> Option<u8> {
 }
 
 impl Document {
-    /// `pso` or `rbf0`.
+    /// `pso`, `pmap`, `rbf0` or `0drp`.
     pub fn format(&self) -> &'static str {
         match self {
             Document::Pso(_) => "pso",
+            Document::Pmap(_) => "pmap",
             Document::Rbf0(_) => "rbf0",
             Document::Odrp(_) => "0drp",
         }
@@ -158,6 +176,7 @@ impl Document {
     pub fn schema(&self) -> &'static str {
         match self {
             Document::Pso(_) => PSO_SCHEMA,
+            Document::Pmap(_) => PMAP_SCHEMA,
             Document::Rbf0(_) => RBF0_SCHEMA,
             Document::Odrp(_) => ODRP_SCHEMA,
         }
@@ -167,6 +186,7 @@ impl Document {
     pub fn status(&self) -> &'static str {
         match self {
             Document::Pso(document) => document.status(),
+            Document::Pmap(document) => document.status(),
             Document::Rbf0(document) => document.status(),
             Document::Odrp(document) => document.status(),
         }
@@ -179,6 +199,12 @@ impl Document {
                 "{} structures, {} blocks, {} records",
                 document.structures.len(),
                 document.blocks.len(),
+                document.record_count()
+            ),
+            Document::Pmap(document) => format!(
+                "{} types, {} instance blocks, {} records",
+                document.types.len(),
+                document.instance_blocks(),
                 document.record_count()
             ),
             Document::Rbf0(document) => format!(
@@ -205,6 +231,7 @@ impl Document {
     pub fn document_json(&self, names: &Catalog, sample: usize) -> Json {
         match self {
             Document::Pso(document) => pso::document_json(document, names, sample),
+            Document::Pmap(document) => crate::pmap::document_json(document, names, sample),
             Document::Rbf0(document) => crate::rbf0::document_json(document),
             Document::Odrp(document) => crate::odrp::document_json(document, names, sample),
         }
@@ -222,6 +249,7 @@ impl Document {
     ) -> String {
         match self {
             Document::Pso(document) => pso::document_xml(document, names, sample, source),
+            Document::Pmap(document) => crate::pmap::document_xml(document, names, sample, source),
             Document::Rbf0(document) => crate::rbf0::document_xml(document, source),
             Document::Odrp(document) => crate::odrp::document_xml(document, names, sample, source),
         }
@@ -233,6 +261,7 @@ impl Document {
     pub fn counts_json(&self) -> Json {
         let mut counts = match self {
             Document::Pso(document) => pso::counts_json(document),
+            Document::Pmap(document) => crate::pmap::counts_json_for(document),
             Document::Rbf0(document) => {
                 let counts = crate::rbf0::counts(document);
                 json!({
@@ -353,5 +382,54 @@ mod tests {
         assert_eq!(json["format"], "rbf0");
         let xml = document.document_xml(&Catalog::new(), 0, &[("row", "0".to_string())]);
         assert!(xml.contains(r#"generator="leonida-forge""#));
+    }
+
+    /// A `PMAP` container with no types and no blocks.
+    fn pmap_payload() -> Vec<u8> {
+        fn section(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        let first = 8usize;
+        let mut payload = b"PSIN".to_vec();
+        payload.extend_from_slice(&(first as u32).to_be_bytes());
+        // The directory: mode, second word, no blocks.
+        let mut directory = Vec::new();
+        directory.extend_from_slice(&3u32.to_be_bytes());
+        directory.extend_from_slice(&0u32.to_be_bytes());
+        directory.extend_from_slice(&0u16.to_be_bytes());
+        directory.extend_from_slice(&[0x70; 6]);
+        payload.extend_from_slice(&section(b"PMAP", &directory));
+        // The type table with no types, then the matching empty signature list.
+        payload.extend_from_slice(&section(b"PSCH", &0u32.to_be_bytes()));
+        payload.extend_from_slice(&section(b"PSIG", &[]));
+        payload
+    }
+
+    #[test]
+    fn a_pmap_container_is_dispatched_before_the_other_ps_map_family() {
+        let document = decode(&pmap_payload()).expect("a PMAP document");
+        assert_eq!(document.format(), "pmap");
+        assert_eq!(document.schema(), PMAP_SCHEMA);
+        assert_eq!(document.status(), "decoded");
+        assert_eq!(document.summary(), "0 types, 0 instance blocks, 0 records");
+        let counts = document.counts_json();
+        assert_eq!(counts["format"], "pmap");
+        assert_eq!(counts["types"], 0u64);
+    }
+
+    #[test]
+    fn a_pmap_document_writes_its_own_schema_in_both_views() {
+        let document = decode(&pmap_payload()).expect("a PMAP document");
+        let json = document.document_json(&Catalog::new(), 0);
+        assert_eq!(json["format"], "pmap");
+        assert_eq!(json["status"], "decoded");
+        let xml = document.document_xml(&Catalog::new(), 0, &[("row", "0".to_string())]);
+        assert!(xml.contains("schema=\"leonida-forge.pmap-document/1\""));
+        assert!(xml.contains("format=\"pmap\""));
+        assert!(xml.contains("row=\"0\""));
     }
 }

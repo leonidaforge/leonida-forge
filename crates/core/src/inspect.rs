@@ -7,10 +7,10 @@
 //! whose meaning the research does not establish is reported as the number it
 //! stores, and an unknown region as a range.
 //!
-//! `PSIN` is recognised by its magic and walked by its own framing. The
-//! `LSCH` family also carries a self-describing schema and instance data,
-//! which is decoded into a typed document; the `PMAP` family is reported as a
-//! recognised framing with no decoded structure.
+//! `PSIN` is recognised by its magic and walked by its own framing. Both
+//! families carry a self-describing schema and instance data, which is decoded
+//! into a typed document: the `LSCH` family by its own grammar, the `PMAP`
+//! family by the type table and record layout it stores.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,7 +66,7 @@ pub const PSIN: FormatInfo = FormatInfo {
     id: "psin",
     name: "PSIN",
     support: "structural",
-    detail: "the section walk, the LSCH schema and instance blocks, the PMAP and PSCH tables and the CHKS checksum",
+    detail: "the section walk, the LSCH schema and instance blocks, the PMAP type table and instance records, and the CHKS checksum",
 };
 
 pub const META_RESOURCE: FormatInfo = FormatInfo {
@@ -1078,35 +1078,53 @@ fn psin_structure<R: Read + Seek>(
     match psin::parse(&bytes) {
         Ok(report) => {
             let sample = options.sample.clamp(1, MAX_SAMPLE);
-            // The instance data of the `LSCH` family decodes into typed
-            // structures. The other families stop at the framing.
+            // Both metadata families decode into a typed document; the other
+            // families stop at the framing.
             let empty = Catalog::new();
             let names = names.unwrap_or(&empty);
-            let (metadata, decoded) = match psin::pso::decode(&bytes) {
-                Ok(document) => {
-                    let counts = crate::pso::counts(&document);
-                    let shown = if options.blocks { usize::MAX } else { sample };
-                    (
+            let shown = if options.blocks { usize::MAX } else { sample };
+            let (metadata, decoded) = if psin::pmap::is_pmap(&bytes) {
+                match psin::pmap::decode(&bytes) {
+                    Ok(document) => (
                         json!({
                             "status": "decoded",
-                            "document": crate::pso::document_json(&document, names, shown),
+                            "document": crate::pmap::document_json(&document, names, shown),
                         }),
-                        Some(Box::new(counts)),
-                    )
+                        // The summary counts are the `LSCH` document's; the
+                        // `PMAP` document states its own.
+                        None,
+                    ),
+                    Err(err) => (
+                        json!({ "status": "failed", "error": err.to_string() }),
+                        None,
+                    ),
                 }
-                Err(psin::pso::Error::Unsupported { family, first_tag }) => (
-                    json!({
-                        "status": "unsupported",
-                        "family": family,
-                        "firstTag": first_tag,
-                        "reason": "the container is recognised but its family has no decoded structure here",
-                    }),
-                    None,
-                ),
-                Err(err) => (
-                    json!({ "status": "failed", "error": err.to_string() }),
-                    None,
-                ),
+            } else {
+                match psin::pso::decode(&bytes) {
+                    Ok(document) => {
+                        let counts = crate::pso::counts(&document);
+                        (
+                            json!({
+                                "status": "decoded",
+                                "document": crate::pso::document_json(&document, names, shown),
+                            }),
+                            Some(Box::new(counts)),
+                        )
+                    }
+                    Err(psin::pso::Error::Unsupported { family, first_tag }) => (
+                        json!({
+                            "status": "unsupported",
+                            "family": family,
+                            "firstTag": first_tag,
+                            "reason": "the container is recognised but its family has no decoded structure here",
+                        }),
+                        None,
+                    ),
+                    Err(err) => (
+                        json!({ "status": "failed", "error": err.to_string() }),
+                        None,
+                    ),
+                }
             };
             let sections: Vec<Value> = report
                 .sections
@@ -1196,14 +1214,13 @@ fn psin_structure<R: Read + Seek>(
                 "issues": report.issues,
                 "metadata": metadata,
                 "unknown_regions": [
-                    { "field": "PSCH value contents", "reason": "bounded by offsets, not decoded" },
                     { "field": "LSCH marker fields and tail", "reason": "no field meaning is established" },
                     { "field": "LENM chain and extra region", "reason": "not decoded" },
-                    { "field": "STDN, STFN, STNS, PSIG bodies", "reason": "no field meaning is established" },
+                    { "field": "PSIG signatures and the STDN, STFN and STNS bodies", "reason": "kept as stored; no field meaning is established" },
                 ],
                 "limitations": [
                     "the two families share a tag vocabulary, not a grammar; every result names its family",
-                    "the LSCH family decodes its own schema; the PMAP family is framing only",
+                    "the LSCH family decodes its own schema; the PMAP family decodes its type table and instance records",
                     "the checksum is reported separately from the structural parse",
                     "the trailing NUL of the id-1 block is an observation, not a requirement",
                 ],
