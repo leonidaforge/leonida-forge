@@ -546,6 +546,9 @@ struct Wide {
     scanners: [Scanner; 2],
     /// Whether this payload needs the passes at all.
     active: bool,
+    /// Whether wide text has been seen. Until it is, a chunk with no zero byte
+    /// beside an ASCII character is skipped, because it cannot hold any.
+    enabled: bool,
 }
 
 impl Wide {
@@ -556,12 +559,23 @@ impl Wide {
                 Scanner::new(ExtractKind::Text(Encoding::Utf16Be), limits),
             ],
             active: matches!(kind, ExtractKind::Binary),
+            enabled: false,
         }
     }
 
     fn push(&mut self, store: &mut Store, entry: i64, chunk: &[u8]) -> Result<u64, String> {
         if !self.active {
             return Ok(0);
+        }
+        if !self.enabled {
+            // Wide text puts a zero byte beside every ASCII character. A chunk
+            // without such a pair cannot hold any, so it costs one byte scan
+            // instead of two full passes. Once wide text appears the passes stay
+            // on, so a string that crosses a boundary is still assembled.
+            if !has_wide_pairs(chunk) {
+                return Ok(0);
+            }
+            self.enabled = true;
         }
         let mut added = 0;
         for (scanner, format) in self
@@ -580,7 +594,7 @@ impl Wide {
     }
 
     fn finish(&mut self, store: &mut Store, entry: i64) -> Result<u64, String> {
-        if !self.active {
+        if !self.active || !self.enabled {
             return Ok(0);
         }
         let mut added = 0;
@@ -600,22 +614,30 @@ impl Wide {
     }
 
     fn truncated(&self) -> bool {
-        self.active && self.scanners.iter().any(Scanner::truncated)
+        self.enabled && self.scanners.iter().any(Scanner::truncated)
     }
 
     fn rejected(&self) -> u64 {
-        if !self.active {
+        if !self.enabled {
             return 0;
         }
         self.scanners.iter().map(Scanner::rejected).sum()
     }
 
     fn excluded_short(&self) -> u64 {
-        if !self.active {
+        if !self.enabled {
             return 0;
         }
         self.scanners.iter().map(Scanner::excluded_short).sum()
     }
+}
+
+/// Whether the bytes could hold wide text: a zero byte beside an ASCII
+/// character, in either byte order.
+fn has_wide_pairs(chunk: &[u8]) -> bool {
+    chunk.windows(2).any(|pair| {
+        (pair[0] == 0 && pair[1].is_ascii_graphic()) || (pair[1] == 0 && pair[0].is_ascii_graphic())
+    })
 }
 
 #[cfg(test)]

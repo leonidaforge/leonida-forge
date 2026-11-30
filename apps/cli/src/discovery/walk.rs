@@ -29,7 +29,7 @@ use lforge_binary::Source;
 use lforge_binary::pe::ExecutableView;
 use lforge_core::archive::{self, Format, Identified};
 use lforge_core::zip as zip_archive;
-use lforge_rage9::rpf::metadata::{ChunkTable, Entry};
+use lforge_rage9::rpf::metadata::{ChunkTable, Entry, Error as MetadataError, Payload};
 use lforge_rage9::rpf::names::{Class, Key};
 
 use super::scan::{self, Input, ScanLimits};
@@ -699,38 +699,48 @@ impl<'a> Walker<'a> {
                 });
             }
             let discovered = hashes.len() as u64;
-            let state = native::contents_state(
-                entry,
-                &opened.source,
-                alternates.sources(),
-                opened.stream.as_ref(),
-            );
-            let payload = match state.state {
-                // `validated` means the chunk table was read and no chunk has
-                // been decoded yet. The payload reader still decodes it entry
-                // by entry, so it is attempted like a stored one instead of
-                // being reported as unreadable.
-                "stored" | "decoded" | "validated" => entry
-                    .payload(&opened.source, alternates.sources())
-                    .map_err(|err| err.to_string()),
-                "transform_available" => match opened.stream.as_ref() {
-                    Some(stream) => {
-                        native::transformed_payload(entry, &opened.source, &alternates, stream)
-                    }
-                    None => Err(
-                        "stored behind the payload transform; no key state is available"
-                            .to_string(),
-                    ),
+            // A field that did not parse takes precedence: nothing downstream is
+            // trustworthy.
+            let malformed = [
+                entry.location.as_ref().err(),
+                entry.chunks.as_ref().err(),
+                entry.payload_transform.as_ref().err(),
+                entry.read_source.as_ref().err(),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .cloned();
+            // One open, not two. The reader this builds is the reader that gets
+            // scanned: classifying the payload first opened it and threw it
+            // away, so every entry paid for its chunk table twice.
+            let payload: Result<Payload, (&'static str, String)> = match malformed {
+                Some(reason) => Err(("structure", reason)),
+                None => match entry.payload(&opened.source, alternates.sources()) {
+                    Ok(payload) => Ok(payload),
+                    Err(err) => match err {
+                        MetadataError::Encoded { .. }
+                            if matches!(entry.payload_transform, Ok(true)) =>
+                        {
+                            match opened.stream.as_ref() {
+                                Some(stream) => native::transformed_payload(
+                                    entry,
+                                    &opened.source,
+                                    &alternates,
+                                    stream,
+                                )
+                                .map_err(|reason| ("transform", reason)),
+                                None => Err((
+                                    "transform",
+                                    "stored behind the payload transform; no key state is \
+                                     available"
+                                        .to_string(),
+                                )),
+                            }
+                        }
+                        other => Err((stage_for_error(&other), other.to_string())),
+                    },
                 },
-                // An unknown state keeps its own name: a bare "cannot be read"
-                // hides which classification applied.
-                other => Err(format!(
-                    "the payload state is {other}: {}",
-                    state
-                        .reason
-                        .clone()
-                        .unwrap_or_else(|| "no reason was recorded".to_string())
-                )),
             };
             let mut outcome = None;
             let mut failure: Option<(&'static str, String)> = None;
@@ -770,7 +780,7 @@ impl<'a> Walker<'a> {
                         }
                     }
                 }
-                Err(reason) => failure = Some((stage_for_state(state.state), reason)),
+                Err((stage, reason)) => failure = Some((stage, reason)),
             }
             match (outcome, failure) {
                 (Some(outcome), _) => {
@@ -1340,13 +1350,13 @@ fn decode_zip_entry(
         .map_err(|err| err.to_string())
 }
 
-fn stage_for_state(state: &'static str) -> &'static str {
-    match state {
-        "unsupported_transform" => "transform",
-        "transform_key_missing" => "transform",
-        "unsupported_compression" => "compression",
-        "alternate_source" => "source",
-        "malformed" => "structure",
+/// The failure stage an unreadable payload belongs to.
+fn stage_for_error(error: &MetadataError) -> &'static str {
+    match error {
+        MetadataError::Encoded { .. } => "transform",
+        MetadataError::Undecodable { .. } => "compression",
+        MetadataError::ReadSource { .. } => "source",
+        MetadataError::Invalid(_) => "structure",
         _ => "decoding",
     }
 }
