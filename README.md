@@ -245,11 +245,11 @@ internals.
 selection, because a diagnostic may need to address a row before any name or
 canonical path exists. It reads archive entries, not arbitrary files: a file
 given without `--row` or `--zip` is refused, so the generic binary inspection the
-old CLI offered is gone. `--metadata-output` writes a decoded `0DRP`/RBF0
-document, `--texture N --output FILE` reconstructs one RDS5 element's stored
-bytes, and `--raw` inspects the stored representation. The public
-`archive inspect` reports the same formats for an entry named by a canonical
-path.
+old CLI offered is gone. `--metadata-output` writes a decoded `PSIN`/`LSCH`,
+`PSIN`/`PMAP`, `RBF0` or `0DRP` document, `--texture N --output FILE`
+reconstructs one RDS5 element's stored bytes, and `--raw` inspects the stored
+representation. The public `archive inspect` reports the same formats for an
+entry named by a canonical path.
 
 The `validated` readability state is structural: it is decided from the table of
 contents and the chunk table without inflating a stream. `debug archive inspect

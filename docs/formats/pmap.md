@@ -38,7 +38,10 @@ The CLI, the desktop viewer and the identifier inventory drive the same
   id 1 string table) or `Opaque` (no grammar here, or a block that does not
   divide into records, with the reason).
 - `identifiers` holds the `STDN`, `STFN` and `STNS` sections, each with its
-  tables of 16-byte identifiers and whether its body tiled exactly.
+  tables of 16-byte identifiers and whether its body tiled exactly. `STNS`
+  stores a little-endian table count and version; `STFN` stores one leading word
+  that is not the entry count in the one payload carrying the section, so the
+  word is kept as stored rather than treated as a count.
 - `truncated` and `issues` name what a structural fault cut short and what does
   not add up.
 
@@ -58,19 +61,24 @@ Only the representations the population establishes are decoded:
 
 | Stored form | `Value` |
 | ----------- | ------- |
-| `kind` 0, qualifier 0, one byte | `Bool` |
+| `kind` 0, qualifier 0, one byte of 0 or 1 | `Bool` |
 | `kind` 0x0B, qualifier 7, four bytes (or eight with a zero tail) | `Hash32` |
 | `kind` 0x0B, qualifier 3, sixteen bytes with `0x80 \| len` last | `Text` |
 | `kind` 0x0B, qualifier 2, eight bytes, offset in the high bits | `Name` |
-| a descriptor field | `Empty` |
-| anything else | `Opaque { width, bytes }` |
-| a field the schema places past the record end | `Partial { width, bytes }` |
+| anything else, including any other flag byte | `Opaque { width, bytes }` |
+| a field the schema places outside its record | `Partial { width: 0, bytes: [] }` |
+
+`Value::Empty` exists for a document a caller builds; it is not produced here,
+because a descriptor is not an instance value. A field placed outside its record
+has no storage to read, so a `Partial` value carries no bytes; it is a
+structural fault, not an unread value.
 
 A name reference is `(byte offset << 20) | block` and resolves only into the
-document's own name table (block 1). A reference to another block, a block that
-does not exist, an offset past the table and bytes that are not a terminated
-string are four distinct faults, reported rather than followed. A stored hash is
-never replaced by a name.
+document's own name table (block 1), and only at an offset that starts an entry.
+A null block, a block outside the directory, a block that exists but is not the
+name table, an offset past the table and bytes that are not a terminated string
+are distinct faults, reported rather than followed. A stored hash is never
+replaced by a name.
 
 On the validated population the four interpreted forms cover 14,055 of the
 47,583 field values; the remaining 33,528 keep their exact bytes. Nothing is
@@ -78,24 +86,32 @@ written as a number, a float or a vector that the evidence does not support.
 
 ### Decoding status
 
-`Document::status` is one of three:
+`Document::status` is one of two:
 
 | Status | Meaning |
 | ------ | ------- |
-| `decoded` | The type table, every block and every record were read whole, and every identifier section tiled |
-| `partial` | A structural fault occurred: a cut type table, a block that is not a whole number of records, a field placed past its record, a name table entry that is not UTF-8, an identifier body that does not tile, or a read limit |
-| `failed` | `decode` returned an error: the payload is not a `PSIN` container, its framing is broken, the first section is not `PMAP`, or the type table cannot be read at all |
+| `decoded` | Every structural check passed: the type table tiled, every block that names a structure divided into whole records, every identifier body tiled, and no read limit stopped a walk |
+| `partial` | A structural fault was recorded: a cut type table, a block that is not a whole number of records, a field placed outside its record, an identifier body that does not tile, a checksum mismatch, or a read limit |
+
+A decode that cannot proceed at all is an `Err`, which the shared API reports as
+`failed`: the payload is not a `PSIN` container, its framing is broken, the first
+section is not `PMAP`, or the type table cannot be read.
 
 An opaque field value does not make a document partial: its extent is
-established and its bytes are kept. A block that cannot be read as records, a
-span past a body, an unknown type kind and a read limit do.
+established and its bytes are kept. A block whose id has no decoded grammar is
+not a fault either; it is counted by `unread_blocks` and keeps its bytes. A block
+that names a structure but does not divide into its records, a span past a body,
+an unknown type kind and a read limit do make a document partial.
 
 ### Limits
 
-`pmap::Limits` bounds one decode: 65,536 types, 2²⁰ fields or members per type
-and 2²⁰ instance records across the document. The type count and the member
-count are checked before allocation, offsets use checked arithmetic, and a
-malformed span stops the walk with a note instead of guessing.
+`pmap::Limits` bounds one decode: 65,536 types, 2²⁰ instance field values and
+2²⁰ instance records across the document, and 2²⁰ identifier entries per table.
+The type count, the member count and the value budget are checked before
+allocation, the value budget bounds records times fields rather than each alone,
+offsets use checked arithmetic, and a malformed span stops the walk with a note
+instead of guessing. The declared member count is 16 bits wide, so the member
+limit only binds a caller that supplies a lower one.
 
 ## Shared metadata API
 
@@ -108,9 +124,9 @@ answers the whole surface:
 - `status()` returns the status above.
 - `summary()` returns `{types} types, {instance blocks} instance blocks, {records} records`.
 - `schema()` returns `leonida-forge.pmap-document/1`.
-- `counts_json()` returns the counts below, in the shape the other formats share.
+- `counts_json()` returns the counts below.
 - `document_json(names, sample)` and `document_xml(names, sample, source)` write
-  the whole document.
+  the document under the sample bound.
 
 The schema identifier is the PMAP document's own. A PMAP document is not an
 `LSCH` document: its schema is keyed by type id, its instances are records of a
@@ -118,12 +134,16 @@ declared size, and its value model is its own, so it does not share
 `leonida-forge.psin-document/3`.
 
 The views state the counts they serialize: types, structures, enumerations,
-fields, enum members, blocks, instance blocks, records, interpreted values,
-opaque values, resolved and unresolved name references, name entries, identifier
-tables and identifier entries. `sample` bounds how many instance blocks are
-written record by record; the rest state their record count and the number
-decoded. Opaque and partial values are written with their width and their exact
-bytes in hex, so a reader can work from the payload.
+fields, enum members, blocks, instance blocks, stored records, decoded records,
+interpreted values, opaque values, partial values, resolved and unresolved name
+references, name entries, identifier tables, identifier entries and unread
+blocks. `records` is the stored total and `recordsDecoded` the number read, as in
+the `LSCH` view. `sample` bounds how many instance blocks are written record by
+record; the rest state their record count and the number decoded, so a sampled
+view never reads as a complete one. The name table is written whenever `sample`
+is non-zero, because no part of it is an instance record. Opaque values are
+written with their width and their exact bytes in hex, so a reader can work from
+the payload.
 
 ## CLI
 
@@ -166,7 +186,7 @@ bytes, from 216 to 240,940 bytes each. All 56 carry a verified `CHKS` checksum
 and row type 11. Section sequences: 52 × `PMAP, PSCH, PSIG, STNS, CHKS`, three
 with `STDN` inserted before `STNS`, one with `STFN`.
 
-Every payload decodes:
+Every payload decodes, and no document reports an issue:
 
 | Measure | Value |
 | ------- | ----- |
@@ -180,21 +200,52 @@ Every payload decodes:
 | Records | 12,289 |
 | Interpreted values | 14,055 |
 | Opaque values | 33,528 |
+| Partial values | 0 |
 | Name references resolved / unresolved | 7,115 / 0 |
+| Blocks with no decoded grammar | 10 |
 
 Value kinds across the population: 5,164 hashes, 7,115 names, 1,256 flags, 520
 inline strings and 33,528 opaque values.
 
-The same run through the CLI (`debug names metadata inventory D:\GTA VI\data.rpf
---exe ... --recursive --storage`, 42 archives, 23,075 rows) reports 19,803
-decoded documents and 0 undecodable rows; the PMAP format contributes its 257
-record blocks and no truncated document. The `LSCH` signature count rises from
-2,517 to 2,573, the 56 PMAP payloads the walk previously could not decode.
+### The wider sample
 
-Runtime for that walk on the release build is 31.1 seconds wall clock with a peak
-working set of 492 MiB; the debug build took 193.6 seconds for the same walk. The
-inventory document is 15.7 MB of JSON. A single export, row 42 with 20 types,
-five instance blocks and 167 records, is 370 KB as JSON and 143 KB as XML.
+The research repository records a framing sample of 62 unique PMAP payloads,
+which adds six resources outside `data.rpf`. All six were recovered from that
+record and decoded one at a time through the archive workflow:
+
+| Resource | Logical size | Sections | Status | Types / blocks / records |
+| -------- | -----------: | -------- | ------ | -----------------------: |
+| `packs.rpf` row 67 | 248 | `PMAP PSCH PSIG STNS CHKS` | decoded | 1 / 1 / 1 |
+| `packs.rpf` row 80 | 462,852 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 224 / 178 / 10,806 |
+| `packs.rpf` row 145 | 1,292 | `PMAP PSCH PSIG STNS CHKS` | partial | 3 / 2 / 8 |
+| `anim.rpf` row 247 | 309,376 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 11 / 7 / 7 |
+| `anim.rpf` row 248 | 976,116 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 17 / 12 / 9,709 |
+| `anim.rpf` row 260 | 1,852 | `PMAP PSCH PSIG STNS CHKS` | decoded | 3 / 1 / 1 |
+
+`anim.rpf` row 248 is the largest PMAP payload known and decodes whole: 9,709
+records and 38,849 opaque values. `packs.rpf` row 145 is the one document in the
+sample that is partial: its block 2 carries id `0x00000100`, which the type table
+defines as a 24-byte structure, but the block is 800 bytes and its content is
+sparse (sixteen `0x80` bytes then zeros). The decoder keeps the block's bytes,
+reports the mismatch and does not invent a record size; whether this block holds
+records with a header, another structure, or no records at all is not
+established. So 61 of the 62 decode and one is reported as partial.
+
+The same walk through the CLI (`debug names metadata inventory D:\GTA VI\data.rpf
+--exe ... --recursive --storage`, 42 archives, 23,075 rows) reports the four
+forms separately: 2,517 `LSCH`, 56 `PMAP`, 1,462 `RBF0` and 15,768 `0DRP`, 19,803
+recognised resources, 19,800 decoded, three partial and none undecodable. The
+three partial documents are `LSCH`, not PMAP: two cut by a value budget (rows 143
+and 611) and one whose 55-byte text pool has no terminator (row 338). The PMAP
+format contributes 257 record blocks, 10 blocks no grammar reads, no unresolved
+reference and no partial document.
+
+Runtime for that walk on the release build is 24.6 seconds wall clock with a peak
+working set of 484 MiB; the debug build took 193.6 seconds for the same walk. The
+inventory document is 15.7 MB of JSON. A PMAP export, row 42 with 20 types, five
+instance blocks and 167 records, is 370 KB as JSON and 143 KB as XML; `LSCH`,
+`RBF0` and `0DRP` exports of the same population are 803 KB / 206 KB, 226 KB /
+75 KB and 111 KB / 30 KB.
 
 ## Unsupported representations
 

@@ -41,11 +41,13 @@ with a reason (`no_established_width`, `storage_narrower_than_type`,
 
 ## Widths established by the population
 
-Every width below was measured over every metadata document of `data.rpf` on
-2026-11-30, not over one field. Each type word's fields were counted by the extent
-the schema gives them: none is narrower than the width, and every field whose
-extent is wider has an all-zero tail, so the wider slot is the value plus padding.
-`0x31` never has a wider slot, so its width rests on the fields agreeing.
+Every width below was measured over every `PSIN`/`LSCH` and `0DRP` document of
+`data.rpf` on 2026-11-30, not over one field. The type words are `LSCH`
+vocabulary; `PMAP` stores its own kind and qualifier bytes, so its values are not
+part of this table. Each type word's fields were counted by the extent the schema
+gives them: none is narrower than the width, and every field whose extent is
+wider has an all-zero tail, so the wider slot is the value plus padding. `0x31`
+never has a wider slot, so its width rests on the fields agreeing.
 
 | Type word | Width | What it is |
 | --------- | ----: | ---------- |

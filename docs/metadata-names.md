@@ -51,23 +51,28 @@ metadata format. A row stored behind the payload transform is read through the
 provider stream the executable establishes, because refusing it would drop
 resources the decoder can read.
 
-`data.rpf`, entered recursively, measured on 2026-11-29:
+`data.rpf`, entered recursively, measured on 2026-11-30:
 
 | Stage | Count |
 | ----- | ----: |
 | Archives opened | 42 |
 | Rows examined | 23,075 |
 | Rows whose payload carries no metadata signature | 3,272 |
-| `PSIN` signatures | 2,573 |
+| `PSIN`/`LSCH` signatures | 2,517 |
+| `PSIN`/`PMAP` signatures | 56 |
 | `RBF0` signatures | 1,462 |
 | `0DRP` signatures | 15,768 |
-| `PSIN` documents decoded | 2,573 |
+| `PSIN`/`LSCH` documents decoded | 2,517 |
+| `PSIN`/`PMAP` documents decoded | 56 |
 | `RBF0` documents decoded | 1,462 |
 | `0DRP` documents decoded | 15,768 |
 | Resources decoded | 19,803 |
 | Resources this build does not decode | 0 |
 
-The 2,573 `PSIN` documents are 2,517 `LSCH` and 56 `PMAP`; both families decode, so the exhaustive counts of 2,573 `PSIN`, 1,462 `RBF0` and 15,768 `0DRP` resources are reproduced exactly and no row is left undecodable.
+The walk names each document by the format the decoder read, not by the magic
+in its head, so a `PMAP` row is counted as `pmap`. The exhaustive counts are
+reproduced exactly and no row is left undecodable: 19,800 documents decode and
+three report partial, all `LSCH`.
 
 An earlier inventory reported 2,225 `PSIN` and 1,419 `RBF0` documents. The
 difference was not a decoding failure: `--types 11,111` skipped 335 rows whose
@@ -94,8 +99,8 @@ caller asks.
   "categories": { "field": { "distinct": 32030, "occurrences": 416880 } },
   "walk": {
     "rows": 23075,
-    "signatures": { "0drp": 15768, "pso": 2573, "rbf0": 1462 },
-    "decoded": { "0drp": 15768, "pso": 2573, "rbf0": 1462 },
+    "signatures": { "0drp": 15768, "pmap": 56, "pso": 2517, "rbf0": 1462 },
+    "decoded": { "0drp": 15768, "pmap": 56, "pso": 2517, "rbf0": 1462 },
     "notMetadata": 3272,
     "undecodable": 0,
     "skipped": {},

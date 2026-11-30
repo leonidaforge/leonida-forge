@@ -284,7 +284,9 @@ row that was not read says so rather than showing an empty list.
 
 ## What was measured
 
-`data.rpf`, every row of every archive, entered recursively:
+`data.rpf`, every row of every archive, entered recursively. This table is the
+pool review's own pair of runs and predates the PMAP decoder; the current totals
+are stated after it.
 
 | | before | after |
 | - | -----: | ----: |
@@ -294,6 +296,10 @@ row that was not read says so rather than showing an empty list.
 | Unsupported blocks, `0DRP` | 4 | 0 |
 | Blocks read as element pools, `PSIN` | 0 | 96 |
 | Blocks read as element pools, `0DRP` | 3 | 7 |
+
+The current walk over the same population reports 19,800 documents decoded and
+three partial, all `LSCH`; the difference from the row above is later decoder
+work, not this review.
 
 The one `PSIN` block that remains is a `0x30` block of 64 bytes, stored once in the
 whole population. A single length admits every divisor it has, so no width is
@@ -305,8 +311,8 @@ NUL-terminated printable ASCII, or a sized pool whose length is not a whole numb
 of its stride — used to be handed back as an empty pool: no reason, no counter, and
 the document still `decoded`. It is now reported as a block that was not read. Over
 the population that is 30 `0x10` blocks and 30 documents that move from `decoded` to
-`partial`, which is the count the table above would otherwise understate: 19,716
-decoded and 31 partial, not 19,746 and 1.
+`partial`: the review's own run reported 19,716 decoded and 31 partial, not 19,746
+and 1.
 
 The rows account for every resource the walk recognized:
 
@@ -315,12 +321,14 @@ The rows account for every resource the walk recognized:
 | Rows in every archive, entered recursively | 23,075 |
 | `0DRP` rows | 15,768 |
 | `RBF0` rows | 1,462 |
-| `PSIN` rows | 2,573 |
+| `PSIN`/`LSCH` rows | 2,517 |
+| `PSIN`/`PMAP` rows | 56 |
 | Recognized metadata resources, all three signatures | 19,803 |
-| `PSIN` containers the walk does not open | 0 |
+| Containers the walk does not open | 0 |
 | Documents decoded or partial | 19,803 |
 
-Every recognized resource is a supported form: 19,803 = 2,573 `PSIN` + 1,462 `RBF0` + 15,768 `0DRP`, and the 2,573 `PSIN` rows are 2,517 `LSCH` and 56 `PMAP`. The
+Every recognized resource is a supported form: 19,803 = 2,517 `LSCH` + 56
+`PMAP` + 1,462 `RBF0` + 15,768 `0DRP`. The
 earlier figure of 19,675 decoded came from the same walk before pool decoding;
 72 documents were partial then, 30 of which the pool-shape review made visible
 rather than fixed away.
@@ -446,7 +454,8 @@ The 14 containers left in `PSIN` are arrays whose element type is `0x30`; its
 width is established by neither vocabulary, so they are reported with their type
 word and their length. Two documents moved from `decoded` to `partial` in this pass:
 one whose copied header disagrees with its tables, and one whose read the node
-budget cut. 19,713 documents are `decoded`, 34 are `partial`, none failed.
+budget cut. That pass reported 19,713 documents `decoded` and 34 `partial`, none
+failed; the current walk reports 19,800 and three, the three being `LSCH`.
 
 ## Limits
 

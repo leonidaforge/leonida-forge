@@ -462,7 +462,13 @@ synthetic fixtures only:
   information path across the affected resources.
 - Texture dictionary recognition and record parsing on the sampled population.
 - The extended drawable walk on the two documented samples.
-- PSIN `LSCH` and `PMAP` payloads, EDUP tables, ADAT variants and KB2 rows.
+- EDUP tables, ADAT variants and KB2 rows.
+
+The metadata forms are not on that list any more. `PSIN`/`LSCH`, `PSIN`/`PMAP`,
+`RBF0` and `0DRP` were decoded over the `data.rpf` population: 19,803 recognised
+resources, 19,800 decoded and three `LSCH` partial, with no undecodable row. That
+is an archive walk, not an installation-wide census, and the PMAP value grammar
+rests on the payloads reachable there.
 
 Semantic decoding is blocked on research, not on application work: texture pixel
 format, texture-reference selection among equal hashes, mesh and material
