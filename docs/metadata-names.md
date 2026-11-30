@@ -266,10 +266,13 @@ its candidates.
 `leonida-forge.psin-document/3` and `leonida-forge.odrp-document/3` state the
 four name states, each candidate's sources, and the value representations: an
 `opaque` value carries its stored width and the evidence for it, a bit set
-carries every stored byte with its width and lane, and a map link states whether
-its target record was decoded. Version 2 used one identifier for two different
-map representations, nested entry records and links; version 3 states the
-representation it actually serializes.
+carries every stored byte with its width, its lane and `bitsLow64` for the low
+64 bits only, and a map link states whether its target record was decoded.
+Version 2 used one identifier for two different map representations, nested entry
+records and links; version 3 states the representation it actually serializes.
+A consumer that reads version 2 must reject version 3 rather than read its map
+entries as records: `schema` is the word to check, and the survey report names
+the same contract in `storage`.
 `leonida-forge.rbf0-document/1` is unchanged: an `RBF0` payload stores its own
 names and none is replaced.
 

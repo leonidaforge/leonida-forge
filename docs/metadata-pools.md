@@ -456,13 +456,19 @@ budget cut. 19,713 documents are `decoded`, 34 are `partial`, none failed.
   not end with a NUL. The other 30 text pools that were refused for printable
   ASCII are read, because the rule now accepts UTF-8 and keeps a non-UTF-8 part
   as bytes.
-- The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x42`, `0x4b`,
-  `0x53`, `0x5a`, `0x61`, `0x73`, `0x76`, `0x77` and the `0x4d`/`0x4f` family with a
-  non-zero second byte (`0x0e4d`, `0x054f`, `0x124d`, …) have established
+- The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x4b`,
+  `0x5a`, `0x61`, `0x73`, `0x76` and the `0x4d`/`0x4f` family with a non-zero
+  second byte (`0x0e4d`, `0x054f`, `0x124d`, …) have established
   representations now; see [`metadata-fields.md`](metadata-fields.md). **The
   earlier claim that 1,571,720 values in `data.rpf` are unresolved is
-  superseded**: 5,057 are unresolved, 1,205,785 are opaque with an established
-  width, and the rest are interpreted.
+  superseded**: 1,205,785 are opaque with an established width, 6,023 are
+  unresolved, and the rest are interpreted.
+- The inline-array code `0x54` is not read. Its element storage does not start at
+  the field's offset and nothing observed places it: an earlier version of this
+  decoder read the elements from the field's offset and was wrong, which produced
+  three failed containers and four unresolved references in one document. The
+  966 `0x54` values keep their bytes. `0x53` is read: its elements start at the
+  field's offset and one word past them repeats the count.
 - A bit set keeps every byte. The earlier claim that every observed bit set
   declares 1 to 32 bits and occupies four bytes is **superseded**: the
   population contains sets of 205 bits in 28 bytes, and 79,291 PSIN sets are

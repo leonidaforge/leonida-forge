@@ -81,10 +81,16 @@ The container layouts are the ones `PSIN` stores, with two exceptions:
 
 A bit set is sized by its declared bit count and its lane: `0x63` one byte,
 `0x64` two, `0x65` four, `0x68` eight. Every stored byte is kept, including the
-28-byte sets the population contains. A field of a type whose stored width the
-population establishes but whose meaning it does not is reported as `opaque` with
-that width; its bytes are kept and no meaning is claimed. The type-word rules are
-in `docs/metadata-fields.md`.
+28-byte sets the population contains, and the serialized value names the low 64
+bits `bitsLow64` so they cannot be read as the whole set. A field of a type whose
+stored width the population establishes but whose meaning it does not is reported
+as `opaque` with that width; its bytes are kept and no meaning is claimed. The
+type-word rules are in `docs/metadata-fields.md`.
+
+`0x50` is the inline array whose elements are stored at the field's offset.
+`0x53` and `0x54` are inline arrays too, and their element storage does not start
+there; where it starts is not established, so a field of either code keeps its
+bytes and is reported `unresolved`.
 
 `0x44` text slots were observed but their layout is not established. Their
 bytes are kept and reported; no attempt to read a string from them is made.
