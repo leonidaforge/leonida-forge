@@ -20,6 +20,7 @@ fn summary(output: &std::process::Output) -> Value {
 
 fn scan(root: &Path, state: &Path, temp: &Path, lut: &Path) -> std::process::Output {
     lforge(&[
+        "debug",
         "discovery",
         "scan",
         root.to_str().unwrap(),
@@ -150,6 +151,7 @@ fn an_unsupported_entry_is_reported_and_does_not_stop_the_scan() {
     assert_eq!(document["run"]["status"], "complete_with_failures");
 
     let failures = lforge(&[
+        "debug",
         "discovery",
         "failures",
         "--state",
@@ -175,6 +177,7 @@ fn status_reports_the_run_without_rescanning() {
     summary(&scan(&root, &state, &work, &lut));
 
     let output = lforge(&[
+        "debug",
         "discovery",
         "status",
         "--state",

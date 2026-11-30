@@ -16,6 +16,7 @@ fn stdout(output: &std::process::Output) -> &str {
 
 fn scan(root: &Path, state: &Path, temp: &Path) -> std::process::Output {
     lforge(&[
+        "debug",
         "discovery",
         "scan",
         root.to_str().unwrap(),
@@ -84,6 +85,7 @@ fn an_executable_is_read_over_every_byte_it_stores() {
 
     // The inventory says the executable is a PE image and the archive an RPF9.
     let inventory = lforge(&[
+        "debug",
         "discovery",
         "inventory",
         "--path",
