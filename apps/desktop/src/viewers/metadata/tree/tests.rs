@@ -1240,7 +1240,7 @@ fn a_pmap_resolved_name_is_an_accent_and_a_fault_a_warning() {
         .find(|row| row.depth == 3 && row.label == "0x00000004")
         .expect("the name fault row");
     assert!(
-        fault.detail.contains("the offset is past the name table"),
+        fault.detail.contains("no name entry starts at the offset"),
         "{}",
         fault.detail
     );

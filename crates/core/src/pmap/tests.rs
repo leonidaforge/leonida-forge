@@ -238,6 +238,12 @@ fn a_sampled_json_view_keeps_the_counts_but_not_the_records() {
     let sampled = document_json(&document(), &Catalog::new(), usize::MAX);
     assert!(sampled["blocks"][1].get("recordsWritten").is_some());
     assert!(sampled["blocks"][0].get("strings").is_some());
+    // XML says whether a block was written, because it has no record array to
+    // distinguish a sampled block from a decoded one.
+    let text = document_xml(&document(), &Catalog::new(), 0, &[]);
+    assert!(text.contains("written=\"false\""), "{text}");
+    let text = document_xml(&document(), &Catalog::new(), usize::MAX, &[]);
+    assert!(text.contains("written=\"true\""), "{text}");
 }
 
 #[test]
@@ -253,6 +259,7 @@ fn the_xml_view_states_the_schema_and_the_same_facts() {
     assert!(text.contains("valueKind=\"opaque\" width=\"1\" bytes=\"DE\""));
     assert!(text.contains("valueKind=\"name\""));
     assert!(text.contains("category=\"offset_past_table\""));
+    assert!(text.contains("written=\"true\""));
     assert!(text.contains("<section tag=\"STDN\""));
     assert!(text.contains("<entry bytes=\"11111111111111111111111111111111\""));
     assert_eq!(text.matches("<document").count(), 1);
@@ -312,6 +319,9 @@ fn a_partial_value_is_counted_apart_from_an_opaque_one() {
     assert_eq!(counts.opaque_values, 1);
     let value = document_json(&document, &Catalog::new(), 0);
     assert_eq!(value["counts"]["partialValues"], 1u64);
+    assert_eq!(value["status"], "partial");
+    let text = document_xml(&document, &Catalog::new(), 0, &[]);
+    assert!(text.contains("status=\"partial\""), "{text}");
 }
 
 #[test]

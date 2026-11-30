@@ -376,7 +376,7 @@ fn value_json(value: &Value, names: &Catalog) -> Json {
             "kind": "partial",
             "width": width,
             "bytes": bytes_hex(bytes),
-            "note": "the schema places the field partly outside the payload",
+            "note": "the schema places the field outside its record",
         }),
     }
 }
@@ -540,6 +540,9 @@ pub fn document_xml(
                 attribute(&mut out, "size", size);
                 attribute(&mut out, "records", total);
                 attribute(&mut out, "decoded", records.len());
+                // JSON marks a written block with recordsWritten; XML says so
+                // here, so a sampled block never reads as a complete one.
+                attribute(&mut out, "written", full);
                 out.push_str(">\n");
                 if full {
                     for record in records {

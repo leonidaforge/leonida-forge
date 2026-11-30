@@ -1733,7 +1733,7 @@ fn build_pmap_with(document: &pmap::Document, names: &Catalog, max_rows: usize) 
         }
     }
 
-    let records = document.record_count();
+    let records = document.stored_record_count();
     walker.group(
         0,
         "instances".to_string(),

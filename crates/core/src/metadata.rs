@@ -205,7 +205,7 @@ impl Document {
                 "{} types, {} instance blocks, {} records",
                 document.types.len(),
                 document.instance_blocks(),
-                document.record_count()
+                document.stored_record_count()
             ),
             Document::Rbf0(document) => format!(
                 "{} elements, {} names, depth {}",

@@ -192,6 +192,7 @@ fn fields(summary: Option<&Summary>) -> Vec<(&'static str, String)> {
             family,
             sections,
             checksum,
+            status,
             types,
             instance_blocks,
             records,
@@ -200,6 +201,7 @@ fn fields(summary: Option<&Summary>) -> Vec<(&'static str, String)> {
             ("Family", (*family).to_string()),
             ("Sections", sections.to_string()),
             ("Integrity", (*checksum).to_string()),
+            ("Status", (*status).to_string()),
             ("Schema", format!("{types} types")),
             (
                 "Instances",

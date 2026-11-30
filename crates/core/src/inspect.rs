@@ -149,6 +149,7 @@ impl Default for Options {
 /// The counts a `PMAP` structure inspection states without a full document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SummaryPmap {
+    status: &'static str,
     types: usize,
     instance_blocks: usize,
     records: usize,
@@ -205,6 +206,8 @@ pub enum Summary {
         family: &'static str,
         sections: usize,
         checksum: &'static str,
+        /// `decoded` or `partial`; `failed` when the payload did not decode.
+        status: &'static str,
         types: usize,
         instance_blocks: usize,
         /// Records the instance blocks state.
@@ -1110,6 +1113,7 @@ fn psin_structure<R: Read + Seek>(
                     Ok(document) => {
                         let counts = crate::pmap::counts(&document);
                         pmap = Some(SummaryPmap {
+                            status: document.status(),
                             types: counts.types,
                             instance_blocks: counts.instance_blocks,
                             records: counts.records,
@@ -1123,10 +1127,22 @@ fn psin_structure<R: Read + Seek>(
                             None,
                         )
                     }
-                    Err(err) => (
-                        json!({ "status": "failed", "error": err.to_string() }),
-                        None,
-                    ),
+                    Err(err) => {
+                        // A PMAP container that does not decode is still a PMAP
+                        // container; the summary says so rather than calling
+                        // the family undecoded.
+                        pmap = Some(SummaryPmap {
+                            status: "failed",
+                            types: 0,
+                            instance_blocks: 0,
+                            records: 0,
+                            records_decoded: 0,
+                        });
+                        (
+                            json!({ "status": "failed", "error": err.to_string() }),
+                            None,
+                        )
+                    }
                 }
             } else {
                 match psin::pso::decode(&bytes) {
@@ -1134,7 +1150,7 @@ fn psin_structure<R: Read + Seek>(
                         let counts = crate::pso::counts(&document);
                         (
                             json!({
-                                "status": "decoded",
+                                "status": document.status(),
                                 "document": crate::pso::document_json(&document, names, shown),
                             }),
                             Some(Box::new(counts)),
@@ -1259,6 +1275,7 @@ fn psin_structure<R: Read + Seek>(
                     family: report.family.name(),
                     sections: report.sections.len(),
                     checksum: report.checksum.name(),
+                    status: counts.status,
                     types: counts.types,
                     instance_blocks: counts.instance_blocks,
                     records: counts.records,
