@@ -70,27 +70,28 @@ impl Tree {
         if needle.is_empty() {
             return self.expanded(collapsed);
         }
-        let mut keep: HashSet<usize> = HashSet::new();
+        // One pass: keep a stack of the open ancestors by depth, so a match
+        // marks its ancestors in constant time. Walking back from every match
+        // instead is quadratic in the fields one record holds — a real
+        // document has records with thousands of them.
+        let mut keep = vec![false; self.rows.len()];
+        let mut ancestors: Vec<usize> = Vec::new();
         for (index, row) in self.rows.iter().enumerate() {
-            if !contains(row, &needle) {
-                continue;
+            while ancestors
+                .last()
+                .is_some_and(|&at| self.rows[at].depth >= row.depth)
+            {
+                ancestors.pop();
             }
-            keep.insert(index);
-            // Walk back to the ancestors of this row.
-            let mut depth = row.depth;
-            let mut at = index;
-            while depth > 0 && at > 0 {
-                at -= 1;
-                let candidate = &self.rows[at];
-                if candidate.depth < depth {
-                    depth = candidate.depth;
-                    keep.insert(at);
+            if contains(row, &needle) {
+                keep[index] = true;
+                for &at in &ancestors {
+                    keep[at] = true;
                 }
             }
+            ancestors.push(index);
         }
-        (0..self.rows.len())
-            .filter(|index| keep.contains(index))
-            .collect()
+        (0..self.rows.len()).filter(|index| keep[*index]).collect()
     }
 
     /// The rows no collapsed ancestor hides.
@@ -134,7 +135,28 @@ impl Tree {
 }
 
 fn contains(row: &Row, needle: &str) -> bool {
-    row.label.to_lowercase().contains(needle) || row.detail.to_lowercase().contains(needle)
+    contains_text(&row.label, needle) || contains_text(&row.detail, needle)
+}
+
+/// Case-insensitive containment without a lowercased copy of every row, which
+/// a 200,000-row document cannot afford per keystroke.
+///
+/// ASCII needles — every hash, name and type code the viewer shows — fold byte
+/// wise. A needle with non-ASCII text falls back to full Unicode folding, so
+/// the match is still the one the previous behaviour gave.
+fn contains_text(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() {
+        let haystack = text.as_bytes();
+        let needle = needle.as_bytes();
+        haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+    } else {
+        text.to_lowercase().contains(needle)
+    }
 }
 
 fn hash32(value: u32) -> String {
