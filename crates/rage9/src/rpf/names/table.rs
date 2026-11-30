@@ -239,17 +239,26 @@ fn parse_key(text: &str) -> Option<Key> {
 /// bidi overrides, so it cannot carry terminal escapes, a NUL that the engine
 /// would stop at, or text that displays as a different name.
 pub(crate) fn checked_name(name: &str) -> Option<String> {
+    is_checked_name(name).then(|| name.to_string())
+}
+
+/// [`checked_name`] without the copy. A payload scan tests hundreds of millions
+/// of runs and keeps almost none of them, so the decision must not allocate.
+pub(crate) fn is_checked_name(name: &str) -> bool {
     let bytes = name.as_bytes();
-    let invalid = bytes.is_empty()
-        || bytes.len() > MAX_LINE
-        || name.chars().any(|character| {
-            character.is_control()
-                || matches!(
-                    character,
-                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-                )
-        });
-    (!invalid).then(|| name.to_string())
+    if bytes.is_empty() || bytes.len() > MAX_LINE {
+        return false;
+    }
+    if bytes.is_ascii() {
+        return !bytes.iter().any(|byte| byte.is_ascii_control());
+    }
+    !name.chars().any(|character| {
+        character.is_control()
+            || matches!(
+                character,
+                '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+            )
+    })
 }
 
 /// The normalized bytes two spellings are compared by.

@@ -428,6 +428,8 @@ pub struct Store {
     conn: Connection,
     run: RunRow,
     pending: Pending,
+    /// Time spent writing batches to the state.
+    flush_seconds: f64,
     /// Held for the life of a writing store; the operating system releases it
     /// when the process exits.
     _lock: Option<fs::File>,
@@ -576,6 +578,7 @@ impl Store {
             conn,
             run,
             pending: Pending::default(),
+            flush_seconds: 0.0,
             _lock: lock,
         };
         if write {
@@ -602,6 +605,7 @@ impl Store {
             conn,
             run,
             pending: Pending::default(),
+            flush_seconds: 0.0,
             _lock: None,
         })
     }
@@ -1213,6 +1217,20 @@ impl Store {
         if self.pending.texts.is_empty() && self.pending.hashes.is_empty() {
             return Ok(Flushed::default());
         }
+        let started = std::time::Instant::now();
+        let flushed = self.write_pending();
+        self.flush_seconds += started.elapsed().as_secs_f64();
+        flushed
+    }
+
+    /// Time spent writing batches to the state, over the whole run. The scan
+    /// measures the same span from its side, so the difference is the time
+    /// spent buffering candidates that the batch never had to write.
+    pub fn flush_seconds(&self) -> f64 {
+        self.flush_seconds
+    }
+
+    fn write_pending(&mut self) -> Result<Flushed, String> {
         let mut flushed = Flushed::default();
         let candidate_before: i64 = self
             .conn

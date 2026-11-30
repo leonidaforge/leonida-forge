@@ -505,6 +505,9 @@ fn scan(
         archives_started: progress.archives_started,
         entries: progress.entries,
         bytes: progress.bytes,
+        extract_seconds: progress.extract_seconds,
+        wide_seconds: progress.wide_seconds,
+        persist_seconds: progress.persist_seconds,
     };
     let document = summary(
         &store,
@@ -567,6 +570,12 @@ struct Invocation {
     archives_started: u64,
     entries: u64,
     bytes: u64,
+    /// Summed time in the format-aware extraction, over every payload.
+    extract_seconds: f64,
+    /// Summed time in the UTF-16 passes over binary payloads.
+    wide_seconds: f64,
+    /// Summed time writing candidates to the state.
+    persist_seconds: f64,
 }
 
 /// Replays payload files through the production scan path and times each
@@ -1154,6 +1163,12 @@ fn summary(
             "directory_walk_truncated": discovery_truncated,
             "stopped": stopped,
             "seconds": invocation.seconds,
+            "scan_seconds": {
+                "extract": invocation.extract_seconds,
+                "wide": invocation.wide_seconds,
+                "persist": invocation.persist_seconds,
+                "flush": store.flush_seconds(),
+            },
             "archives_started": invocation.archives_started,
             "archives_per_second": if invocation.seconds > 0.0 {
                 (invocation.archives_started as f64 / invocation.seconds) as u64
@@ -1464,6 +1479,33 @@ fn print_summary(document: &Value) {
             .map(|inputs| inputs.len())
             .unwrap_or(0),
         document["discovery"]["directory_walk_truncated"]
+    );
+    println!(
+        "time:       {:.1} s total, {:.1} s extracting, {:.1} s in wide text, {:.1} s persisting \
+         ({:.1} s writing), {:.1} s elsewhere",
+        document["discovery"]["seconds"].as_f64().unwrap_or(0.0),
+        document["discovery"]["scan_seconds"]["extract"]
+            .as_f64()
+            .unwrap_or(0.0),
+        document["discovery"]["scan_seconds"]["wide"]
+            .as_f64()
+            .unwrap_or(0.0),
+        document["discovery"]["scan_seconds"]["persist"]
+            .as_f64()
+            .unwrap_or(0.0),
+        document["discovery"]["scan_seconds"]["flush"]
+            .as_f64()
+            .unwrap_or(0.0),
+        (document["discovery"]["seconds"].as_f64().unwrap_or(0.0)
+            - document["discovery"]["scan_seconds"]["extract"]
+                .as_f64()
+                .unwrap_or(0.0)
+            - document["discovery"]["scan_seconds"]["wide"]
+                .as_f64()
+                .unwrap_or(0.0)
+            - document["discovery"]["scan_seconds"]["persist"]
+                .as_f64()
+                .unwrap_or(0.0))
     );
     for file in document["export"].as_array().into_iter().flatten() {
         println!(

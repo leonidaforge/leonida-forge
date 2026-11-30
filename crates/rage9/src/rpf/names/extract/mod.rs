@@ -26,8 +26,8 @@
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 
-use super::table::checked_name;
-use super::{Class, Key, Limits, path_like};
+use super::table::is_checked_name;
+use super::{Class, Key, Limits};
 
 /// The largest document this module parses structurally. A larger payload is
 /// scanned with the streaming scanner instead.
@@ -257,12 +257,29 @@ pub fn extract(kind: Kind, bytes: &[u8], limits: Limits) -> Extracted {
 /// `drain` after each chunk to bound memory: the returned candidates belong to
 /// the caller from then on. The same text is never returned twice by one
 /// scanner.
+///
+/// A binary payload yields hundreds of millions of runs, and almost every one
+/// of them is too short or wrongly shaped to be a candidate. The scanner
+/// therefore treats a run as a range of the chunk it came from and builds a
+/// string only for a run that survives every rule; the two counters make the
+/// ones that did not survive visible.
 pub struct Scanner {
     kind: Kind,
     limits: Limits,
-    current: String,
+    /// Whether a run's bytes lie in the buffer as they are. A UTF-8 payload
+    /// holds them; a UTF-16 one interleaves zero bytes, so its runs are
+    /// assembled from their characters instead.
+    narrow: bool,
+    /// Bytes of the run in progress that the chunk being scanned does not
+    /// hold, because the run began in an earlier one.
+    carry: Vec<u8>,
+    /// Bytes of the run in progress, carried or not.
+    run_bytes: usize,
+    /// The run in progress has grown past `max_len`, so it can no longer be a
+    /// candidate and its bytes are not kept.
     overflow: bool,
-    pending: Vec<u8>,
+    /// A character cut off by the end of the last chunk.
+    tail: Vec<u8>,
     seen: HashSet<String>,
     out: Vec<Candidate>,
     truncated: bool,
@@ -275,9 +292,11 @@ impl Scanner {
         Self {
             kind,
             limits,
-            current: String::new(),
+            narrow: !matches!(kind, Kind::Text(Encoding::Utf16Le | Encoding::Utf16Be)),
+            carry: Vec::new(),
+            run_bytes: 0,
             overflow: false,
-            pending: Vec::new(),
+            tail: Vec::new(),
             seen: HashSet::new(),
             out: Vec::new(),
             truncated: false,
@@ -287,20 +306,34 @@ impl Scanner {
     }
 
     pub fn push(&mut self, chunk: &[u8]) {
-        for &byte in chunk {
-            self.pending.push(byte);
+        if self.out.len() >= self.limits.max_strings {
+            self.truncated = true;
         }
-        match self.kind {
-            Kind::Text(Encoding::Utf16Le) => self.scan_utf16(false),
-            Kind::Text(Encoding::Utf16Be) => self.scan_utf16(true),
-            Kind::Text(Encoding::Utf8) | Kind::Binary => self.scan_utf8(),
-            _ => self.scan_utf8(),
+        if self.tail.is_empty() {
+            let consumed = self.scan(chunk);
+            self.tail.extend_from_slice(&chunk[consumed..]);
+        } else {
+            // A character was cut off by the last chunk. Joining costs one copy
+            // of the tail and nothing else.
+            let mut joined = std::mem::take(&mut self.tail);
+            joined.extend_from_slice(chunk);
+            let consumed = self.scan(&joined);
+            self.tail = joined.split_off(consumed);
         }
     }
 
+    /// Closes the run in progress and reports nothing further. A character cut
+    /// off by the end of the input cannot be a candidate.
     pub fn finish(&mut self) {
-        self.pending.clear();
-        self.flush();
+        self.tail.clear();
+        if self.run_bytes > 0 {
+            let carry = std::mem::take(&mut self.carry);
+            self.close(&carry);
+            self.carry = carry;
+        }
+        self.carry.clear();
+        self.run_bytes = 0;
+        self.overflow = false;
     }
 
     pub fn drain(&mut self) -> Vec<Candidate> {
@@ -323,123 +356,102 @@ impl Scanner {
         self.excluded_short
     }
 
-    fn at_limit(&mut self) -> bool {
-        if self.out.len() >= self.limits.max_strings {
-            self.truncated = true;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn scan_utf8(&mut self) {
-        let mut offset = 0;
-        while offset < self.pending.len() {
-            if self.at_limit() {
-                self.pending.clear();
-                return;
-            }
-            match decode_char(&self.pending[offset..]) {
-                Some((character, width)) => {
-                    if is_name_char(character) {
-                        self.push_char(character);
+    /// Scans one buffer and returns how many bytes it consumed. The rest start
+    /// a character that the next buffer completes.
+    fn scan(&mut self, buf: &[u8]) -> usize {
+        let mut pos = 0usize;
+        // Where the run in progress starts inside `buf`. A run carried from an
+        // earlier buffer resumes at the start of it.
+        let mut start = 0usize;
+        while pos < buf.len() {
+            match self.step(buf, pos) {
+                Step::Name { width, character } => {
+                    if self.narrow {
+                        if self.run_bytes == 0 {
+                            start = pos;
+                        }
+                        self.run_bytes += width;
+                        if self.run_bytes > self.limits.max_len && !self.overflow {
+                            // Nothing that follows can make it a candidate, and
+                            // the length limit excludes it rather than rejecting
+                            // it, so its bytes are dropped and it is counted as
+                            // neither.
+                            self.overflow = true;
+                        }
                     } else {
-                        self.flush();
+                        self.run_bytes += width;
+                        if !self.overflow {
+                            let mut encoded = [0u8; 4];
+                            self.carry
+                                .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+                            if self.carry.len() > self.limits.max_len {
+                                self.overflow = true;
+                                self.carry.clear();
+                            }
+                        }
                     }
-                    offset += width;
+                    pos += width;
                 }
-                None => {
-                    if incomplete_utf8(&self.pending[offset..]) {
-                        break;
+                Step::Break(width) => {
+                    if self.run_bytes > 0 {
+                        self.end_run(buf, start, pos);
                     }
-                    self.flush();
-                    offset += 1;
+                    pos += width;
                 }
+                Step::Incomplete => break,
             }
         }
-        if offset > 0 {
-            self.pending.drain(..offset);
+        // The buffer ends inside a run: keep the bytes for the next one. A
+        // character cut off at the end leaves the run open the same way.
+        if self.run_bytes > 0 && !self.overflow && self.narrow {
+            self.carry.extend_from_slice(&buf[start..pos]);
         }
+        pos
     }
 
-    fn scan_utf16(&mut self, big_endian: bool) {
-        let mut offset = 0;
-        while offset + 1 < self.pending.len() {
-            if self.at_limit() {
-                self.pending.clear();
-                return;
+    /// Closes the run that ends at `end`, whose bytes are `buf[start..end]` or
+    /// the carry followed by those bytes.
+    fn end_run(&mut self, buf: &[u8], start: usize, end: usize) {
+        match (self.narrow, self.carry.is_empty()) {
+            (true, true) => self.close(&buf[start..end]),
+            (true, false) => {
+                let mut joined = std::mem::take(&mut self.carry);
+                joined.extend_from_slice(&buf[start..end]);
+                self.close(&joined);
+                joined.clear();
+                self.carry = joined;
             }
-            let unit = self.unit_at(offset, big_endian);
-            if (0xD800..0xDC00).contains(&unit) {
-                if offset + 3 >= self.pending.len() {
-                    break;
-                }
-                let low = self.unit_at(offset + 2, big_endian);
-                if !(0xDC00..0xE000).contains(&low) {
-                    self.flush();
-                    offset += 2;
-                    continue;
-                }
-                let scalar =
-                    0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-                match char::from_u32(scalar) {
-                    Some(character) if is_name_char(character) => self.push_char(character),
-                    _ => self.flush(),
-                }
-                offset += 4;
-                continue;
+            (false, _) => {
+                let carry = std::mem::take(&mut self.carry);
+                self.close(&carry);
+                self.carry = carry;
             }
-            match char::from_u32(u32::from(unit)) {
-                Some(character) if is_name_char(character) => self.push_char(character),
-                _ => self.flush(),
-            }
-            offset += 2;
         }
-        if offset > 0 {
-            self.pending.drain(..offset);
-        }
-    }
-
-    fn unit_at(&self, offset: usize, big_endian: bool) -> u16 {
-        let pair = [self.pending[offset], self.pending[offset + 1]];
-        if big_endian {
-            u16::from_be_bytes(pair)
-        } else {
-            u16::from_le_bytes(pair)
-        }
-    }
-
-    fn push_char(&mut self, character: char) {
-        if self.overflow {
-            return;
-        }
-        self.current.push(character);
-        if self.current.len() > self.limits.max_len {
-            self.current.clear();
-            self.overflow = true;
-        }
-    }
-
-    fn flush(&mut self) {
-        if !self.overflow && !self.current.is_empty() {
-            let text = std::mem::take(&mut self.current);
-            self.add(&text, Origin::Binary);
-        }
-        self.current.clear();
+        self.carry.clear();
+        self.run_bytes = 0;
         self.overflow = false;
     }
 
-    fn add(&mut self, text: &str, origin: Origin) {
-        if self.seen.len() >= self.limits.max_strings || self.out.len() >= self.limits.max_strings {
-            self.truncated = true;
+    /// Classifies one finished run.
+    fn close(&mut self, bytes: &[u8]) {
+        if self.overflow || bytes.len() > self.limits.max_len {
             return;
         }
-        if text.len() < self.limits.min_len {
+        if bytes.len() < self.limits.min_len {
             self.excluded_short += 1;
             return;
         }
+        // Every byte of a run came from a decoded character, so this holds.
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            self.rejected += 1;
+            return;
+        };
         if !acceptable(text, &self.limits) || !candidate_shape(text) {
             self.rejected += 1;
+            return;
+        }
+        if self.seen.len() >= self.limits.max_strings || self.out.len() >= self.limits.max_strings {
+            self.truncated = true;
             return;
         }
         if !self.seen.insert(text.to_string()) {
@@ -447,8 +459,148 @@ impl Scanner {
         }
         self.out.push(Candidate {
             text: text.to_string(),
-            origin,
+            origin: Origin::Binary,
         });
+    }
+
+    fn step(&self, buf: &[u8], pos: usize) -> Step {
+        match self.kind {
+            Kind::Text(Encoding::Utf16Le) => step_utf16(buf, pos, false),
+            Kind::Text(Encoding::Utf16Be) => step_utf16(buf, pos, true),
+            _ => step_utf8(buf, pos),
+        }
+    }
+}
+
+/// What the character at an offset does to the run being assembled.
+enum Step {
+    /// A name character, this many bytes wide.
+    Name { width: usize, character: char },
+    /// Anything else, this many bytes wide.
+    Break(usize),
+    /// The buffer ends inside the character.
+    Incomplete,
+}
+
+const fn ascii_name_table() -> [bool; 128] {
+    let mut table = [false; 128];
+    let mut byte = 0u8;
+    while byte < 128 {
+        table[byte as usize] = matches!(
+            byte,
+            b'0'..=b'9'
+                | b'a'..=b'z'
+                | b'A'..=b'Z'
+                | b' '
+                | b'!'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'('
+                | b')'
+                | b'+'
+                | b','
+                | b'-'
+                | b'.'
+                | b'/'
+                | b':'
+                | b'@'
+                | b'['
+                | b'\\'
+                | b']'
+                | b'_'
+                | b'~'
+        );
+        byte += 1;
+    }
+    table
+}
+
+/// Whether each ASCII byte is a name character, as [`is_name_char`] decides for
+/// the same code point. A control byte is never one.
+const NAME_ASCII: [bool; 128] = ascii_name_table();
+
+fn step_utf8(buf: &[u8], pos: usize) -> Step {
+    let first = buf[pos];
+    if first < 0x80 {
+        return if NAME_ASCII[usize::from(first)] {
+            Step::Name {
+                width: 1,
+                character: char::from(first),
+            }
+        } else {
+            Step::Break(1)
+        };
+    }
+    match decode_char(&buf[pos..]) {
+        Some((character, width)) => {
+            if is_name_char(character) {
+                Step::Name { width, character }
+            } else {
+                Step::Break(width)
+            }
+        }
+        // A byte that starts no character interrupts the run; only a character
+        // cut off by the end of the buffer waits for the next one.
+        None => {
+            if incomplete_utf8(&buf[pos..]) {
+                Step::Incomplete
+            } else {
+                Step::Break(1)
+            }
+        }
+    }
+}
+
+fn step_utf16(buf: &[u8], pos: usize, big_endian: bool) -> Step {
+    if pos + 1 >= buf.len() {
+        return Step::Incomplete;
+    }
+    let unit = read_unit(buf, pos, big_endian);
+    if (0xD800..0xDC00).contains(&unit) {
+        if pos + 3 >= buf.len() {
+            return Step::Incomplete;
+        }
+        let low = read_unit(buf, pos + 2, big_endian);
+        if !(0xDC00..0xE000).contains(&low) {
+            return Step::Break(2);
+        }
+        let scalar = 0x1_0000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
+        return match char::from_u32(scalar) {
+            Some(character) if is_name_char(character) => Step::Name {
+                width: 4,
+                character,
+            },
+            _ => Step::Break(4),
+        };
+    }
+    if unit < 0x80 {
+        return if NAME_ASCII[usize::from(unit as u8)] {
+            Step::Name {
+                width: 2,
+                character: char::from(unit as u8),
+            }
+        } else {
+            Step::Break(2)
+        };
+    }
+    match char::from_u32(u32::from(unit)) {
+        Some(character) if is_name_char(character) => Step::Name {
+            width: 2,
+            character,
+        },
+        _ => Step::Break(2),
+    }
+}
+
+fn read_unit(buf: &[u8], pos: usize, big_endian: bool) -> u16 {
+    let pair = [buf[pos], buf[pos + 1]];
+    if big_endian {
+        u16::from_be_bytes(pair)
+    } else {
+        u16::from_le_bytes(pair)
     }
 }
 
@@ -470,7 +622,7 @@ fn scan_whole(encoding: Encoding, bytes: &[u8], limits: Limits, out: &mut Extrac
 pub fn acceptable(text: &str, limits: &Limits) -> bool {
     text.len() >= limits.min_len
         && text.len() <= limits.max_len
-        && checked_name(text).is_some()
+        && is_checked_name(text)
         && !text.bytes().all(|byte| byte.is_ascii_digit())
         && !text.starts_with("0x")
         && !text.starts_with("0X")
@@ -480,7 +632,7 @@ pub fn acceptable(text: &str, limits: &Limits) -> bool {
 ///
 /// Two shapes qualify:
 ///
-/// - a relative path, which [`path_like`] requires to contain a dot or a
+/// - a relative path, which [`path_shape`] requires to contain a dot or a
 ///   separator;
 /// - an engine identifier: at least six bytes of letters, digits, `_`, `@` and
 ///   `-`, holding a letter, and either at least twelve bytes or one of `_` and
@@ -488,21 +640,67 @@ pub fn acceptable(text: &str, limits: &Limits) -> bool {
 ///
 /// Binary payloads decode into millions of four to eight byte ASCII fragments.
 /// None of them is a name, and storing them costs more than every real
-/// candidate together, so they are counted and rejected instead.
+/// candidate together, so they are counted and rejected instead. This is the
+/// rule a rejected run failed, so it walks the bytes once and allocates
+/// nothing.
 pub fn candidate_shape(text: &str) -> bool {
-    path_like(text) || identifier_shape(text)
+    let bytes = text.as_bytes();
+    identifier_shape(bytes) || path_shape(bytes)
 }
 
-fn identifier_shape(text: &str) -> bool {
-    if text.len() < 6
-        || !text
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'@' | b'-'))
-        || !text.bytes().any(|byte| byte.is_ascii_alphabetic())
+/// Whether `bytes` is shaped like an engine identifier.
+fn identifier_shape(bytes: &[u8]) -> bool {
+    if bytes.len() < 6 {
+        return false;
+    }
+    let mut alphabetic = false;
+    let mut marked = false;
+    for &byte in bytes {
+        if byte.is_ascii_alphanumeric() {
+            alphabetic |= byte.is_ascii_alphabetic();
+        } else if matches!(byte, b'_' | b'@') {
+            marked = true;
+        } else if byte != b'-' {
+            return false;
+        }
+    }
+    alphabetic && (bytes.len() >= 12 || marked)
+}
+
+/// Whether `bytes` is shaped like a relative path: an ASCII alphanumeric
+/// character and a `.`, `/` or `\`, no leading or trailing separator or dot, no
+/// `..` component and no URL scheme.
+fn path_shape(bytes: &[u8]) -> bool {
+    if bytes.len() < 2
+        || bytes.starts_with(b"http://")
+        || bytes.starts_with(b"https://")
+        || matches!(bytes[0], b'/' | b'\\' | b'.')
+        || matches!(bytes[bytes.len() - 1], b'/' | b'\\' | b'.')
     {
         return false;
     }
-    text.len() >= 12 || text.contains(['_', '@'])
+    let mut alphanumeric = false;
+    let mut separator = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte.is_ascii_alphanumeric() {
+            alphanumeric = true;
+            continue;
+        }
+        if !matches!(byte, b'.' | b'/' | b'\\') {
+            continue;
+        }
+        separator = true;
+        let dotted = byte == b'.'
+            && bytes.get(index + 1) == Some(&b'.')
+            && (index == 0 || matches!(bytes[index - 1], b'/' | b'\\'))
+            && bytes
+                .get(index + 2)
+                .is_none_or(|next| matches!(next, b'/' | b'\\'));
+        if dotted {
+            return false;
+        }
+    }
+    alphanumeric && separator
 }
 
 /// A key written as a hexadecimal literal of a namespace's exact width.

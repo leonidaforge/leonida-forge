@@ -119,6 +119,8 @@ pub struct Outcome {
     pub bytes: u64,
     /// Time spent in the format-aware extraction.
     pub extract_seconds: f64,
+    /// Time spent in the UTF-16 passes a binary payload needs.
+    pub wide_seconds: f64,
     /// Time spent buffering the findings into the state.
     pub persist_seconds: f64,
     /// A recoverable warning, such as a fallback to the scanner.
@@ -162,6 +164,7 @@ pub fn scan_input(
                 excluded_short: 0,
                 bytes: 0,
                 extract_seconds: 0.0,
+                wide_seconds: 0.0,
                 persist_seconds: 0.0,
                 stage: Some("limit"),
                 reason: Some(format!(
@@ -201,6 +204,7 @@ pub fn scan_input(
             excluded_short: 0,
             bytes,
             extract_seconds,
+            wide_seconds: 0.0,
             persist_seconds,
             stage,
             reason,
@@ -282,6 +286,7 @@ pub fn scan_input(
             excluded_short: extracted.excluded_short,
             bytes,
             extract_seconds,
+            wide_seconds: 0.0,
             persist_seconds,
             stage,
             reason,
@@ -303,27 +308,22 @@ pub fn scan_input(
     let mut scanner = Scanner::new(stream_kind, limits.strings());
     let mut wide = Wide::new(stream_kind, limits.strings());
     let mut bytes = prefix.len() as u64;
-    let stream_start = std::time::Instant::now();
-    let mut persist_seconds = 0.0f64;
-    scanner.push(&prefix);
+    let mut seconds = StreamSeconds::default();
     let mut strings = 0u64;
     let mut truncated = false;
     let mut extra_pending = extra;
-    let drain =
-        |store: &mut Store, scanner: &mut Scanner, extra: &mut &[NewHash]| -> Result<u64, String> {
-            let candidates = scanner.drain();
-            let keys = std::mem::take(extra);
-            if candidates.is_empty() && keys.is_empty() {
-                return Ok(0);
-            }
-            persist_candidates(store, entry, kind, &candidates, keys)
-        };
-    let persisting = std::time::Instant::now();
-    strings += drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
-    strings += wide
-        .push(store, entry, &prefix)
-        .map_err(|err| ("storage", err))?;
-    persist_seconds += persisting.elapsed().as_secs_f64();
+    strings += stream_chunk(
+        store,
+        entry,
+        kind,
+        &mut scanner,
+        &mut wide,
+        &prefix,
+        &mut extra_pending,
+        &mut truncated,
+        &mut seconds,
+    )
+    .map_err(|err| ("storage", err))?;
     let mut buffer = vec![0u8; CHUNK_BYTES];
     loop {
         let n = input
@@ -333,24 +333,38 @@ pub fn scan_input(
             break;
         }
         bytes += n as u64;
-        scanner.push(&buffer[..n]);
-        let persisting = std::time::Instant::now();
-        strings +=
-            drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
-        strings += wide
-            .push(store, entry, &buffer[..n])
-            .map_err(|err| ("storage", err))?;
-        persist_seconds += persisting.elapsed().as_secs_f64();
-        truncated |= scanner.truncated();
+        strings += stream_chunk(
+            store,
+            entry,
+            kind,
+            &mut scanner,
+            &mut wide,
+            &buffer[..n],
+            &mut extra_pending,
+            &mut truncated,
+            &mut seconds,
+        )
+        .map_err(|err| ("storage", err))?;
     }
+    let extracting = std::time::Instant::now();
     scanner.finish();
-    let persisting = std::time::Instant::now();
-    strings += drain(store, &mut scanner, &mut extra_pending).map_err(|err| ("storage", err))?;
-    strings += wide.finish(store, entry).map_err(|err| ("storage", err))?;
-    persist_seconds += persisting.elapsed().as_secs_f64();
+    let candidates = scanner.drain();
+    let keyed = std::mem::take(&mut extra_pending);
     truncated |= scanner.truncated();
+    seconds.extract += extracting.elapsed().as_secs_f64();
+    let scanning = std::time::Instant::now();
+    let found = wide.finish();
+    seconds.wide += scanning.elapsed().as_secs_f64();
+    let persisting = std::time::Instant::now();
+    if !candidates.is_empty() || !keyed.is_empty() {
+        strings += persist_candidates(store, entry, kind, &candidates, keyed)
+            .map_err(|err| ("storage", err))?;
+    }
+    strings += wide
+        .persist(store, entry, found)
+        .map_err(|err| ("storage", err))?;
+    seconds.persist += persisting.elapsed().as_secs_f64();
     truncated |= wide.truncated();
-    let extract_seconds = (stream_start.elapsed().as_secs_f64() - persist_seconds).max(0.0);
     let mut stage = None;
     let mut reason = Vec::new();
     if kind.is_structural() {
@@ -382,11 +396,54 @@ pub fn scan_input(
         rejected: scanner.rejected() + wide.rejected(),
         excluded_short: scanner.excluded_short() + wide.excluded_short(),
         bytes,
-        extract_seconds,
-        persist_seconds,
+        extract_seconds: seconds.extract,
+        wide_seconds: seconds.wide,
+        persist_seconds: seconds.persist,
         stage,
         reason,
     })
+}
+
+/// How a streamed payload's time divides. The narrow pass, the wide passes and
+/// the state write have different costs and different remedies, so they are
+/// measured apart.
+#[derive(Debug, Default, Clone, Copy)]
+struct StreamSeconds {
+    extract: f64,
+    wide: f64,
+    persist: f64,
+}
+
+/// Scans one chunk of a streamed payload and writes what it found.
+#[allow(clippy::too_many_arguments)]
+fn stream_chunk(
+    store: &mut Store,
+    entry: i64,
+    kind: ExtractKind,
+    scanner: &mut Scanner,
+    wide: &mut Wide,
+    chunk: &[u8],
+    extra: &mut &[NewHash],
+    truncated: &mut bool,
+    seconds: &mut StreamSeconds,
+) -> Result<u64, String> {
+    let extracting = std::time::Instant::now();
+    scanner.push(chunk);
+    let candidates = scanner.drain();
+    let keyed = std::mem::take(extra);
+    *truncated |= scanner.truncated();
+    seconds.extract += extracting.elapsed().as_secs_f64();
+    let scanning = std::time::Instant::now();
+    let found = wide.scan(chunk);
+    seconds.wide += scanning.elapsed().as_secs_f64();
+    let persisting = std::time::Instant::now();
+    let mut strings = 0u64;
+    if !candidates.is_empty() || !keyed.is_empty() {
+        strings += persist_candidates(store, entry, kind, &candidates, keyed)?;
+    }
+    strings += wide.persist(store, entry, found)?;
+    seconds.persist += persisting.elapsed().as_secs_f64();
+    Ok(strings)
 }
 
 /// Reads the rest of a payload into one buffer, refusing to grow past `limit`.
@@ -434,14 +491,21 @@ fn scan_binary(
         .collect::<Vec<_>>()
         .into_iter();
     let hashes = pending.len() as u64;
+    let structured_seconds = extracting.elapsed().as_secs_f64();
     let mut scanner = Scanner::new(kind, limits.strings());
     let mut wide = Wide::new(kind, limits.strings());
-    let mut persist_seconds = 0.0f64;
+    let mut seconds = StreamSeconds::default();
     let mut strings = 0u64;
     let mut truncated = false;
     for chunk in document.chunks(CHUNK_BYTES) {
+        let scanning = std::time::Instant::now();
         scanner.push(chunk);
         let candidates = scanner.drain();
+        truncated |= scanner.truncated();
+        seconds.extract += scanning.elapsed().as_secs_f64();
+        let scanning = std::time::Instant::now();
+        let found = wide.scan(chunk);
+        seconds.wide += scanning.elapsed().as_secs_f64();
         let keys: Vec<NewHash> = pending.by_ref().collect();
         let persisting = std::time::Instant::now();
         if !candidates.is_empty() || !keys.is_empty() {
@@ -449,24 +513,28 @@ fn scan_binary(
                 .map_err(|err| ("storage", err))?;
         }
         strings += wide
-            .push(store, entry, chunk)
+            .persist(store, entry, found)
             .map_err(|err| ("storage", err))?;
-        persist_seconds += persisting.elapsed().as_secs_f64();
+        seconds.persist += persisting.elapsed().as_secs_f64();
     }
+    let scanning = std::time::Instant::now();
     scanner.finish();
     let candidates = scanner.drain();
+    truncated |= scanner.truncated();
+    seconds.extract += scanning.elapsed().as_secs_f64();
+    let scanning = std::time::Instant::now();
+    let found = wide.finish();
+    seconds.wide += scanning.elapsed().as_secs_f64();
+    let persisting = std::time::Instant::now();
     if !candidates.is_empty() {
-        let persisting = std::time::Instant::now();
         strings += persist_candidates(store, entry, kind, &candidates, &[])
             .map_err(|err| ("storage", err))?;
-        persist_seconds += persisting.elapsed().as_secs_f64();
     }
-    let persisting = std::time::Instant::now();
-    strings += wide.finish(store, entry).map_err(|err| ("storage", err))?;
-    persist_seconds += persisting.elapsed().as_secs_f64();
-    truncated |= scanner.truncated();
+    strings += wide
+        .persist(store, entry, found)
+        .map_err(|err| ("storage", err))?;
+    seconds.persist += persisting.elapsed().as_secs_f64();
     truncated |= wide.truncated();
-    let extract_seconds = (extracting.elapsed().as_secs_f64() - persist_seconds).max(0.0);
     let mut reason = Vec::new();
     if let Some(err) = structured.reason {
         reason.push(format!(
@@ -494,8 +562,9 @@ fn scan_binary(
         rejected: scanner.rejected() + wide.rejected(),
         excluded_short: scanner.excluded_short() + wide.excluded_short(),
         bytes,
-        extract_seconds,
-        persist_seconds,
+        extract_seconds: seconds.extract + structured_seconds,
+        wide_seconds: seconds.wide,
+        persist_seconds: seconds.persist,
         stage,
         reason: (!reason.is_empty()).then(|| reason.join("; ")),
     })
@@ -563,9 +632,12 @@ impl Wide {
         }
     }
 
-    fn push(&mut self, store: &mut Store, entry: i64, chunk: &[u8]) -> Result<u64, String> {
+    /// Scans one chunk in both byte orders and returns what they found. The
+    /// write is [`Wide::persist`]'s, so reading and storing are timed apart.
+    fn scan(&mut self, chunk: &[u8]) -> WideFound {
+        let mut found = WideFound::default();
         if !self.active {
-            return Ok(0);
+            return found;
         }
         if !self.enabled {
             // Wide text puts a zero byte beside every ASCII character. A chunk
@@ -573,38 +645,35 @@ impl Wide {
             // instead of two full passes. Once wide text appears the passes stay
             // on, so a string that crosses a boundary is still assembled.
             if !has_wide_pairs(chunk) {
-                return Ok(0);
+                return found;
             }
             self.enabled = true;
         }
-        let mut added = 0;
-        for (scanner, format) in self
-            .scanners
-            .iter_mut()
-            .zip(["binary-utf16le", "binary-utf16be"])
-        {
-            scanner.push(chunk);
-            let candidates = scanner.drain();
-            if candidates.is_empty() {
-                continue;
-            }
-            added += persist_with_format(store, entry, format, &candidates, &[])?;
-        }
-        Ok(added)
+        let [le, be] = &mut self.scanners;
+        le.push(chunk);
+        found.le = le.drain();
+        be.push(chunk);
+        found.be = be.drain();
+        found
     }
 
-    fn finish(&mut self, store: &mut Store, entry: i64) -> Result<u64, String> {
+    /// Closes both passes and returns what they had left.
+    fn finish(&mut self) -> WideFound {
+        let mut found = WideFound::default();
         if !self.active || !self.enabled {
-            return Ok(0);
+            return found;
         }
+        let [le, be] = &mut self.scanners;
+        le.finish();
+        found.le = le.drain();
+        be.finish();
+        found.be = be.drain();
+        found
+    }
+
+    fn persist(&self, store: &mut Store, entry: i64, found: WideFound) -> Result<u64, String> {
         let mut added = 0;
-        for (scanner, format) in self
-            .scanners
-            .iter_mut()
-            .zip(["binary-utf16le", "binary-utf16be"])
-        {
-            scanner.finish();
-            let candidates = scanner.drain();
+        for (candidates, format) in [(found.le, "binary-utf16le"), (found.be, "binary-utf16be")] {
             if candidates.is_empty() {
                 continue;
             }
@@ -632,12 +701,25 @@ impl Wide {
     }
 }
 
+/// What the two wide passes found in one chunk.
+#[derive(Debug, Default)]
+struct WideFound {
+    le: Vec<extract::Candidate>,
+    be: Vec<extract::Candidate>,
+}
+
 /// Whether the bytes could hold wide text: a zero byte beside an ASCII
 /// character, in either byte order.
 fn has_wide_pairs(chunk: &[u8]) -> bool {
-    chunk.windows(2).any(|pair| {
-        (pair[0] == 0 && pair[1].is_ascii_graphic()) || (pair[1] == 0 && pair[0].is_ascii_graphic())
-    })
+    let mut previous: u8 = 0;
+    for &byte in chunk {
+        if (previous == 0 && byte.is_ascii_graphic()) || (byte == 0 && previous.is_ascii_graphic())
+        {
+            return true;
+        }
+        previous = byte;
+    }
+    false
 }
 
 #[cfg(test)]

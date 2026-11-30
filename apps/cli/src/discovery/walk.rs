@@ -113,6 +113,14 @@ pub struct Progress {
     /// Byte runs this invocation excluded for being shorter than the scanner's
     /// minimum length. They were never candidates.
     pub excluded_short: u64,
+    /// Time spent choosing a parser and reading candidates out of payload
+    /// bytes, summed over every payload scanned.
+    pub extract_seconds: f64,
+    /// Time spent in the UTF-16 passes a binary payload needs.
+    pub wide_seconds: f64,
+    /// Time spent writing those candidates to the state, which the extraction
+    /// time excludes.
+    pub persist_seconds: f64,
     pub current_archive: String,
 }
 
@@ -218,6 +226,17 @@ impl<'a> Walker<'a> {
             self.progress.entries,
             self.progress.bytes / (1024 * 1024)
         );
+    }
+
+    /// Adds one scanned payload to the running totals. The two timings are the
+    /// scan's own measurement, so an archive that spends its time persisting
+    /// and one that spends it extracting can be told apart afterwards.
+    fn note_scan(&mut self, found: &scan::Outcome) {
+        self.progress.bytes += found.bytes;
+        self.progress.excluded_short += found.excluded_short;
+        self.progress.extract_seconds += found.extract_seconds;
+        self.progress.wide_seconds += found.wide_seconds;
+        self.progress.persist_seconds += found.persist_seconds;
     }
 
     fn scan_source(
@@ -469,8 +488,7 @@ impl<'a> Walker<'a> {
             match outcome {
                 Ok(Some(found)) => {
                     bytes += found.bytes;
-                    self.progress.bytes += found.bytes;
-                    self.progress.excluded_short += found.excluded_short;
+                    self.note_scan(&found);
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,
@@ -592,8 +610,7 @@ impl<'a> Walker<'a> {
         drop(input);
         match outcome {
             Ok(Some(found)) => {
-                self.progress.bytes += found.bytes;
-                self.progress.excluded_short += found.excluded_short;
+                self.note_scan(&found);
                 self.store.finish_entry(
                     entry_id,
                     status::SCANNED,
@@ -785,8 +802,7 @@ impl<'a> Walker<'a> {
             match (outcome, failure) {
                 (Some(outcome), _) => {
                     bytes += outcome.bytes;
-                    self.progress.bytes += outcome.bytes;
-                    self.progress.excluded_short += outcome.excluded_short;
+                    self.note_scan(&outcome);
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,
@@ -1010,8 +1026,7 @@ impl<'a> Walker<'a> {
             match outcome {
                 Ok(Some(found)) => {
                     bytes += found.bytes;
-                    self.progress.bytes += found.bytes;
-                    self.progress.excluded_short += found.excluded_short;
+                    self.note_scan(&found);
                     self.store.finish_entry(
                         entry_id,
                         status::SCANNED,
