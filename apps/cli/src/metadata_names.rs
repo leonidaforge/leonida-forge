@@ -446,6 +446,11 @@ struct FormatStorage {
     fault_examples: BTreeMap<&'static str, Vec<String>>,
     /// Every stored field value, by complete type word and representation.
     field_kinds: BTreeMap<u32, BTreeMap<&'static str, u64>>,
+    /// The resources that reported an unresolved reference, bounded.
+    reference_examples: Vec<String>,
+    /// The resources a value limit cut short, bounded, so the count can be
+    /// opened and looked at.
+    truncated_examples: Vec<String>,
     /// Container failures by the stable category the decoder reports.
     container_faults: BTreeMap<&'static str, u64>,
     /// Pools whose element values are kept as bytes.
@@ -502,7 +507,11 @@ impl StorageReport {
                 // same values: a report and a document cannot disagree.
                 let counts = lforge_core::pso::counts(inner);
                 format.absorb_counts(&counts);
+                if counts.truncated {
+                    format.note_truncated(reference);
+                }
                 format.note_faults(&counts.container_faults, reference);
+                format.note_references(counts.unresolved_references, reference);
                 format.note_fields(lforge_core::pso::unresolved_fields(inner), reference);
                 format.note_opaque(lforge_core::pso::opaque_fields(inner));
                 format.note_kinds(lforge_core::pso::field_kinds(inner));
@@ -514,6 +523,7 @@ impl StorageReport {
                 let counts = lforge_core::odrp::counts(inner);
                 format.absorb_counts_odrp(&counts);
                 format.note_faults(&counts.container_faults, reference);
+                format.note_references(counts.unresolved_references as usize, reference);
                 format.note_fields(
                     lforge_core::pso::unresolved_in_contents(
                         inner.blocks.iter().map(|block| &block.content),
@@ -528,6 +538,7 @@ impl StorageReport {
                 ));
                 if inner.truncated {
                     format.truncated_documents += 1;
+                    format.note_truncated(reference);
                 }
             }
             Document::Rbf0(_) => {}
@@ -613,6 +624,16 @@ impl FormatStorage {
         }
     }
 
+    /// One resource whose read a value limit cut short, bounded.
+    fn note_truncated(&mut self, reference: &DocumentRef<'_>) {
+        let example = format!("{}!{}", reference.archive, reference.row);
+        if self.truncated_examples.len() < MAX_EXAMPLES
+            && !self.truncated_examples.contains(&example)
+        {
+            self.truncated_examples.push(example);
+        }
+    }
+
     /// The values a document's records hold whose type its decoder could not
     /// read, by complete type word and reason, with the evidence the survey
     /// gathered. Counted from the decoded values, not from the schema: a
@@ -673,6 +694,20 @@ impl FormatStorage {
             if list.len() < MAX_EXAMPLES && !list.contains(&example) {
                 list.push(example.clone());
             }
+        }
+    }
+
+    /// The resources that reported an unresolved reference, bounded, so the
+    /// figure can be traced to the documents that produced it.
+    fn note_references(&mut self, count: usize, reference: &DocumentRef<'_>) {
+        if count == 0 {
+            return;
+        }
+        let example = format!("{}!{}", reference.archive, reference.row);
+        if self.reference_examples.len() < MAX_EXAMPLES
+            && !self.reference_examples.contains(&example)
+        {
+            self.reference_examples.push(example);
         }
     }
 }
@@ -799,6 +834,8 @@ fn storage_json(storage: &StorageReport) -> Json {
                     "undecodedContainers": data.undecoded_containers,
                     "containerFaults": data.container_faults,
                     "containerFaultExamples": data.fault_examples,
+                    "unresolvedReferenceExamples": data.reference_examples,
+                    "truncatedDocumentExamples": data.truncated_examples,
                     "arrays": data.arrays,
                     "arraysDecoded": data.arrays_decoded,
                     "arraysEmptyUnknownType": data.arrays_empty_unknown_type,
