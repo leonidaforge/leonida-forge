@@ -160,6 +160,10 @@ impl Render for TextField {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     this.cursor = this.cursor_at(event.position.x, window);
                     this.focus(window, cx);
+                    // The field keeps the click: a window that focuses its own
+                    // content on mouse down must not take focus back from the
+                    // field that was just clicked.
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )
