@@ -198,13 +198,14 @@ representations across versions.
 | Measure | PSIN | 0DRP | RBF0 |
 | ------- | ---: | ---: | ---: |
 | Resources carrying the form | 2,573 | 15,768 | 1,462 |
-| Documents decoded | 2,514 | 15,768 | 1,462 |
+| Documents decoded | 2,570 | 15,768 | 1,462 |
 | Documents partial | 3 | 0 | 0 |
-| Undecodable | 56 (`PMAP`) | 0 | 0 |
+| Undecodable | 0 | 0 | 0 |
 
-19,803 recognised metadata resources, of which 19,747 are supported forms and 56
-are `PMAP`; the structural status over the supported forms is 19,744 decoded, 3
-partial, 0 failed.
+19,803 recognised metadata resources, all of supported forms; the structural
+status over them is 19,800 decoded, 3 partial, 0 failed. The 2,573 `PSIN`
+documents are 2,517 `LSCH` and 56 `PMAP`, and the three partial documents are
+`LSCH`.
 
 ## Limits
 

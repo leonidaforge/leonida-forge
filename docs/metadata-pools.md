@@ -317,13 +317,13 @@ The rows account for every resource the walk recognized:
 | `RBF0` rows | 1,462 |
 | `PSIN` rows | 2,573 |
 | Recognized metadata resources, all three signatures | 19,803 |
-| `PSIN` containers the walk does not open (`PMAP`) | 56 |
-| Documents decoded or partial | 19,747 |
+| `PSIN` containers the walk does not open | 0 |
+| Documents decoded or partial | 19,803 |
 
-19,803 − 56 = 19,747, and 19,747 = 2,517 `PSIN` + 1,462 `RBF0` + 15,768 `0DRP`. The
+Every recognized resource is a supported form: 19,803 = 2,573 `PSIN` + 1,462 `RBF0` + 15,768 `0DRP`, and the 2,573 `PSIN` rows are 2,517 `LSCH` and 56 `PMAP`. The
 earlier figure of 19,675 decoded came from the same walk before pool decoding;
-72 documents were partial then and 31 are now, 30 of which the pool-shape review
-made visible rather than fixed away.
+72 documents were partial then, 30 of which the pool-shape review made visible
+rather than fixed away.
 
 The completeness counters over the same population, per format:
 

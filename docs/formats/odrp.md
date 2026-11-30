@@ -394,4 +394,4 @@ family says it means, and that is not established for any field of this form.
 
 Exporter and website schema changes, committed game-derived tables, general
 metadata name discovery, `PSIN`/`LSCH` block interpretation, and the `PMAP`
-family's instance data.
+family, which has its own document (`pmap.md`).

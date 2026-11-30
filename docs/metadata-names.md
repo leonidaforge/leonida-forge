@@ -61,15 +61,13 @@ resources the decoder can read.
 | `PSIN` signatures | 2,573 |
 | `RBF0` signatures | 1,462 |
 | `0DRP` signatures | 15,768 |
-| `PSIN` documents decoded | 2,517 |
+| `PSIN` documents decoded | 2,573 |
 | `RBF0` documents decoded | 1,462 |
 | `0DRP` documents decoded | 15,768 |
-| Resources decoded | 19,747 |
-| `PSIN` payloads this build does not decode | 56 |
+| Resources decoded | 19,803 |
+| Resources this build does not decode | 0 |
 
-The 56 are the `PMAP` family of `PSIN`: recognised, framed, and out of scope
-here. So 2,573 = 2,517 decoded + 56 undecodable, and the exhaustive counts of
-2,573 `PSIN`, 1,462 `RBF0` and 15,768 `0DRP` resources are reproduced exactly.
+The 2,573 `PSIN` documents are 2,517 `LSCH` and 56 `PMAP`; both families decode, so the exhaustive counts of 2,573 `PSIN`, 1,462 `RBF0` and 15,768 `0DRP` resources are reproduced exactly and no row is left undecodable.
 
 An earlier inventory reported 2,225 `PSIN` and 1,419 `RBF0` documents. The
 difference was not a decoding failure: `--types 11,111` skipped 335 rows whose
@@ -86,20 +84,20 @@ caller asks.
 {
   "schema": "leonida-forge.metadata-identifiers/1",
   "domain": "metadata32",
-  "documents": 18285,
-  "resources": 19747,
-  "occurrences": 933330,
-  "distinct": 64438,
-  "generatedStructures": 34004,
+  "documents": 18341,
+  "resources": 19803,
+  "occurrences": 939695,
+  "distinct": 65235,
+  "generatedStructures": 34011,
   "generatedRange": { "low": "0x00000100", "high": "0x00000120" },
   "lowestIdentifier": "0x00013DFA",
-  "categories": { "field": { "distinct": 31553, "occurrences": 413284 } },
+  "categories": { "field": { "distinct": 32030, "occurrences": 416880 } },
   "walk": {
     "rows": 23075,
     "signatures": { "0drp": 15768, "pso": 2573, "rbf0": 1462 },
-    "decoded": { "0drp": 15768, "pso": 2517, "rbf0": 1462 },
+    "decoded": { "0drp": 15768, "pso": 2573, "rbf0": 1462 },
     "notMetadata": 3272,
-    "undecodable": 56,
+    "undecodable": 0,
     "skipped": {},
     "truncated": false
   },

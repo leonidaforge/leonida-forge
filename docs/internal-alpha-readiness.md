@@ -126,10 +126,12 @@ pushed.
 - The `.zmt` population the archives on disk reach is 865 rows, counted by
   outcome: 837 carry the `PSIN` signature, of which 686 decode completely, 89
   keep at least one block whose type no structure or pool defines, and 62 are
-  the `PMAP` family; 27 are `RBF0` payloads and 1 is the `0DRP` resource form.
-  None is text. The counts are exhaustive for that population and say nothing
-  about the 4,664 `.zmt` rows inside archives stored in `data.rpf`, which a
-  recursive search reaches but which were not decoded when this was written.
+  the `PMAP` family, which the PMAP decoder reads; that split was counted before
+  the decoder landed and is not re-measured here. 27 are `RBF0` payloads and 1
+  is the `0DRP` resource form. None is text. The counts are exhaustive for that
+  population and say nothing about the 4,664 `.zmt` rows inside archives stored
+  in `data.rpf`, which a recursive search reaches but which were not decoded when
+  this was written.
 
 ## Unsupported functionality
 
@@ -149,13 +151,12 @@ pushed.
   codec, decodes no audio and does not materialise packets; KB2 decodes no frame
   and names no codec; texture dictionaries expose their records but decode no
   pixel and resolve no texture reference.
-- Metadata containers whose instance data is not decoded still open, and say so.
-  A `PMAP` container carries the `PSIN` signature, so it opens in the metadata
-  viewer, which reports the `PMAP` family and that its instance data is not
-  decoded; the bytes stay reachable through File → Open in Binary Inspector.
-  An `RBF0` payload and a `0DRP` resource are not metadata containers; they do
-  not carry the `PSIN` sections. Both are recognised by signature and decoded
-  into the metadata viewer, which reports the form it read.
+- Metadata families whose values are not established still open, and say so.
+  A `PMAP` field whose kind the population does not establish keeps its bytes
+  and is reported as opaque, and a block that does not divide into records is
+  reported rather than guessed at. An `RBF0` payload and a `0DRP` resource are
+  not `PSIN` containers; they do not carry its sections. Both are recognised by
+  signature and decoded into the metadata viewer, which reports the form it read.
   A block whose type names neither a structure nor a pool keeps its bytes and
   is reported as unsupported rather than guessed at.
 - Vertex semantics. A drawable's bounds, layout codes, declaration bytes, index

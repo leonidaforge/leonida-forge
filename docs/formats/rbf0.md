@@ -313,6 +313,6 @@ Concrete opportunities for a later task, none of them implemented here:
 
 ## Deliberately out of scope
 
-Decoding of `PSIN`/`PMAP` instance data, undefined `PSIN`/`LSCH` block
-interpretation, general metadata name discovery, and any exporter or website
-schema change.
+Decoding of `PSIN`/`LSCH` instance data, undefined `PSIN`/`LSCH` block
+interpretation, general metadata name discovery, the `PMAP` family (see
+`pmap.md`), and any exporter or website schema change.
