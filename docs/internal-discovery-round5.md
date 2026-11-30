@@ -102,9 +102,35 @@ classification was wrong. An unrecognised state now reports its own name.
 | the same, populated state | `debug discovery bench` | 7.4 MB | 14.4 MiB/s |
 | `game_scarlett_master.exe` | `debug discovery scan` | 120.2 MB | 11.3 MiB/s |
 | `script.rpf` | `debug discovery scan` | 7.1 MiB | complete, 0 failures |
+| `data.rpf`, one job | `debug discovery scan --jobs 1` | 1396 MiB | 117.8 s |
+| `data.rpf`, eight jobs | `debug discovery scan --jobs 8` | 1396 MiB | 55.1 s |
 
-Stage times for the fresh bench run: extract 0.152 s, persist 0.249 s, flush
-0.024 s, reconcile 0.015 s, total 0.560 s. Persistence is the largest stage.
+`data.rpf` is 42 archives and 23075 entries. The eight-job run decodes 25.3
+MiB/s, and both runs report the same findings: 504890 strings, 16253 hashes,
+5907 named keys, 5239 name records, 2168 string records and 8373 match records.
+
+Where the time went on that archive, before and after the three changes below,
+as the scan reported it:
+
+| Stage | Before | After |
+| ----- | ------ | ----- |
+| Narrow scan | 30.3 s | 15.7 s |
+| Wide (UTF-16) passes | 104.4 s | 61.3 s of thread time |
+| State write | 53.3 s | 15.2 s |
+| Read and reconcile | 54.2 s | 33.4 s |
+| Wall | 189.8 s | 55.1 s |
+
+Three costs were removed, and each is measured rather than argued. The scanner
+built a string for every byte run and allocated again inside the name check,
+when a binary payload yields about 357 million runs and keeps 500 thousand. The
+match compared every hashed variant with every stored key in one SQL join, so
+millions of variants had to be written and indexed first; the keys fit in
+memory, and a variant that addresses nothing is no longer stored. And the rows
+of one archive ran on one core, because the scan wrote to the state as it read.
+
+Gateing the wide passes per chunk instead of latching them per payload was
+tried and reverted: it scans fewer bytes, measured no faster, and it moved the
+run counters, which are evidence.
 
 Installation inventory: 109 files, 208.6 GiB, of which 22 RPF9 archives, 18 PE
 images and 69 other files. This matches the historical inventory.
@@ -141,22 +167,25 @@ warnings` and `cargo test --workspace` pass. New coverage:
 ## Two-phase pipeline
 
 One pass over the installation interleaves hash discovery with string scanning,
-which ties the two costs together. The pipeline is being split instead.
+which ties the two costs together. Two of the three costs that made that
+interleaving expensive are gone: the match no longer stores a row per hashed
+variant, and the scan no longer needs the connection while it reads. The base
+map is still written by the same pass that reads the strings, so one archive is
+the unit of work and a worker is a row.
 
-Phase 1 collects the base map and nothing else: every row key, and the
-identifier positions of each decoded document. `--hashes-only` does that. It
-skips string extraction, so the bytes of a payload no decoder recognises are
-never scanned, and it skips the matching pass including its per-archive joins.
+`--jobs N` reads N rows of one archive at the same time. A row is scanned on a
+worker when nothing about it needs the state, and comes back to the writer when
+its payload is itself an archive, is stored behind the payload transform, is
+malformed or is past a limit, so the hard cases keep one implementation. Eight
+jobs is this machine's plateau: the writer, at 15.2 s of a 55.1 s run, is the
+serial floor.
 
-Phase 2 probes that map. Each worker loads it into memory, scans one source,
-hashes each candidate and asks whether the value is present. A miss costs one
-hash and no database write, which removes the thirteen `candidate_key` rows per
-string and the watermark joins that dominate the single-pass run.
+`--hashes-only` still collects the base map and nothing else, and is what a
+later phase would read instead of rescanning.
 
-Known gaps to close inside phase 2: a payload is currently decoded twice, once
-to classify and once to scan, and binary payloads are scanned three times for
-UTF-8, UTF-16LE and UTF-16BE. Parallelism multiplies both, so they should be
-fixed before the worker count is raised.
+Known gaps: a payload is decoded twice, once to classify and once to scan, and
+a binary payload is still scanned three times, for UTF-8, UTF-16LE and
+UTF-16BE. The wide passes are half the remaining scan cost.
 
 ## Where the command lives
 
@@ -171,6 +200,7 @@ scan is research tooling, not part of the public archive interface.
   --executable "D:\GTA VI\game_scarlett_master.exe" `
   --state C:\research\archive-string-hash-discovery\state\installation.sqlite `
   --temp C:\research\archive-string-hash-discovery\temp `
+  --jobs 8 `
   --lut C:\research\archive-string-hash-discovery\output\run `
   --baseline C:\research\archive-string-hash-discovery\baseline-c24095f `
   --overwrite --json
