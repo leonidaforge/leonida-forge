@@ -550,8 +550,38 @@ impl StorageReport {
                 // document cannot disagree.
                 let counts = lforge_core::pmap::counts(inner);
                 format.records += counts.instance_blocks as u64;
+                format.unresolved += counts.name_references_unresolved as u64;
                 format.note_references(counts.name_references_unresolved, reference);
-                if inner.truncated {
+                for block in &inner.blocks {
+                    let lforge_rage9::psin::pmap::Content::Opaque { reason } = &block.content
+                    else {
+                        continue;
+                    };
+                    // A block no grammar reads is an unsupported block, whether
+                    // its id is below 0x100 or its shape does not divide into
+                    // records. The id keys the report the same way an LSCH type
+                    // word does.
+                    format.unsupported += 1;
+                    let (category, detail) = match reason {
+                        Some(reason) => ("pmap_opaque_block", Some(reason.clone())),
+                        None => ("pmap_no_grammar", None),
+                    };
+                    let entry = format.unsupported_types.entry(block.block.id).or_default();
+                    entry.blocks += 1;
+                    *entry.lengths.entry(block.block.len).or_default() += 1;
+                    *entry.categories.entry(category).or_default() += 1;
+                    if let Some(detail) = detail {
+                        *entry.reasons.entry(detail).or_default() += 1;
+                    }
+                    if entry.examples.len() < MAX_EXAMPLES {
+                        let example = format!("{}!{}", reference.archive, reference.row);
+                        if !entry.examples.contains(&example) {
+                            entry.examples.push(example);
+                        }
+                    }
+                }
+                if inner.status() == "partial" {
+                    format.truncated_documents += 1;
                     format.note_truncated(reference);
                 }
             }
@@ -1091,13 +1121,23 @@ fn decode_entry(
     };
     match metadata::decode_with_split(&bytes, split) {
         Ok(document) => Ok(Decoded::Document {
-            format,
+            // The document names its own format, so a PMAP row is reported as
+            // PMAP rather than under the container's magic.
+            format: document.format(),
             document: Box::new(document),
         }),
-        Err(reason) => Ok(Decoded::Undecodable {
-            format,
-            reason: reason.to_string(),
-        }),
+        Err(error) => {
+            // A PSIN container of either family is counted under the family the
+            // decoder tried, so a PMAP failure is not reported as an LSCH one.
+            let format = match error {
+                metadata::Error::Pmap(_) => "pmap",
+                _ => format,
+            };
+            Ok(Decoded::Undecodable {
+                format,
+                reason: error.to_string(),
+            })
+        }
     }
 }
 

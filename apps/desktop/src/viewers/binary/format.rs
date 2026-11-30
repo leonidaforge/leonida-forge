@@ -188,6 +188,24 @@ fn fields(summary: Option<&Summary>) -> Vec<(&'static str, String)> {
             }
             fields
         }
+        Some(Summary::Pmap {
+            family,
+            sections,
+            checksum,
+            types,
+            instance_blocks,
+            records,
+            records_decoded,
+        }) => vec![
+            ("Family", (*family).to_string()),
+            ("Sections", sections.to_string()),
+            ("Integrity", (*checksum).to_string()),
+            ("Schema", format!("{types} types")),
+            (
+                "Instances",
+                format!("{instance_blocks} blocks, {records_decoded}/{records} records"),
+            ),
+        ],
         Some(Summary::Edup {
             count,
             first_distinct,

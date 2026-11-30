@@ -328,6 +328,12 @@ impl Inventory {
     /// type id is a structure or an enumeration, a field name a field, and an
     /// enumeration member name an enum member. A field's `reference` is also a
     /// type id, so it counts as a reference only when this document defines it.
+    /// A zero `reference` names nothing and is skipped.
+    ///
+    /// A type id in the generated helper range is treated as the `LSCH` family
+    /// treats one: it is an ordinal, not a name, so it is counted as generated
+    /// and never recorded. The verdict the decoder prints for such a type is the
+    /// same, which is what makes the two passes agree.
     pub fn collect_pmap(&mut self, document: &crate::psin::pmap::Document, resource: Option<u32>) {
         self.documents += 1;
         let structure_ids = unique_names(document.structures().map(|(entry, _)| entry.id));
@@ -337,6 +343,9 @@ impl Inventory {
             for field in &structure.fields {
                 if !field.is_descriptor() {
                     self.record(field.name, Category::Field, Some(entry.id), resource);
+                }
+                if field.reference == 0 {
+                    continue;
                 }
                 if structure_ids.contains(&field.reference) {
                     self.record(
@@ -489,6 +498,7 @@ impl Inventory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::psin::pmap;
     use crate::psin::pso::{EnumValue, Field};
 
     fn field(name: u32, type_word: u32, auxiliary: u32) -> Field {
@@ -677,7 +687,6 @@ mod tests {
     /// A `PMAP` document whose field refers to a type the same document
     /// defines, and to one it does not.
     fn pmap_document() -> crate::psin::pmap::Document {
-        use crate::psin::pmap;
         pmap::Document {
             mode: 3,
             second: 0,
@@ -752,5 +761,48 @@ mod tests {
         // A reference to a type defined here counts; one that is not does not.
         assert!(has(0x2000_0000, Category::EnumerationReference));
         assert!(!inventory.contains(0x3000_0000));
+    }
+
+    #[test]
+    fn a_pmap_zero_reference_is_not_a_reference() {
+        let mut document = pmap_document();
+        let pmap::Definition::Structure(structure) = &mut document.types[0].definition else {
+            panic!("a structure type");
+        };
+        structure.fields.push(pmap::Field {
+            reference: 0,
+            name: 0xAAAA_0003,
+            kind: 0x0B,
+            qualifier: 7,
+            offset: 8,
+        });
+        let mut inventory = Inventory::new();
+        inventory.collect_pmap(&document, None);
+        assert!(!inventory.contains(0));
+        // The field name is still a field.
+        assert!(inventory.contains(0xAAAA_0003));
+    }
+
+    #[test]
+    fn a_pmap_type_id_in_the_generated_range_is_counted_and_not_recorded() {
+        let mut document = pmap_document();
+        // A generated helper type: an ordinal, not a name.
+        document.types[0].id = 0x100;
+        let pmap::Definition::Structure(structure) = &mut document.types[0].definition else {
+            panic!("a structure type");
+        };
+        structure.fields[0].reference = 0x100;
+        let mut inventory = Inventory::new();
+        inventory.collect_pmap(&document, None);
+        assert!(!inventory.contains(0x100));
+        assert_eq!(inventory.generated(), 1);
+        // The enumeration is still a definition, but nothing references it.
+        let enumeration = inventory.get(0x2000_0000).expect("the enumeration");
+        assert!(enumeration.categories.contains_key(&Category::Enumeration));
+        assert!(
+            !enumeration
+                .categories
+                .contains_key(&Category::EnumerationReference)
+        );
     }
 }
