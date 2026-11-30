@@ -620,11 +620,44 @@ fn a_block_that_starts_inside_the_header_is_reported() {
     // The first record's offset word; the id word sits four bytes earlier.
     payload[directory + 0x14..directory + 0x18].copy_from_slice(&8u32.to_be_bytes());
     let document = decode(&payload).expect("a PMAP document");
+    // A block that overlaps the container header is a boundary fault, not an
+    // observation: the document does not claim to have read it.
+    assert_eq!(document.status(), "partial");
     assert!(
         document
             .issues
             .iter()
             .any(|issue| issue.contains("inside the container header"))
+    );
+}
+
+#[test]
+fn a_block_offset_off_the_predicted_chain_is_partial() {
+    let ty = structure(0x0010_0000, 1, &[], 0);
+    // Two blocks: the second one is moved four bytes past where the first
+    // block's aligned length places it.
+    let mut payload = container(
+        &[(1, names(&["chassis"])), (0x0010_0000, vec![1])],
+        &[ty],
+        None,
+        None,
+        None,
+    );
+    let first = u32::from_be_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let directory = first + 8;
+    // The second record starts at +0x10 in the directory; its offset is the
+    // second word.
+    let second = directory + 0x10 + 0x10;
+    payload[second + 4..second + 8].copy_from_slice(&0x24u32.to_be_bytes());
+    let document = decode(&payload).expect("a PMAP document");
+    assert_eq!(document.status(), "partial");
+    assert!(
+        document
+            .issues
+            .iter()
+            .any(|issue| issue.contains("the block lengths place it at")),
+        "{:?}",
+        document.issues
     );
 }
 

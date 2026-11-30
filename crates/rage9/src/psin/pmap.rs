@@ -282,7 +282,8 @@ pub enum NameFault {
     NotNameBlock,
     /// The block number is outside the block table.
     BlockOutside,
-    /// The offset is past the name table.
+    /// The offset is past the name table. `this` covers an offset that starts no
+    /// entry, such as one inside an entry.
     OffsetPastTable,
     /// The bytes at the offset are not a terminated printable string.
     NotAString,
@@ -293,7 +294,7 @@ impl NameFault {
         match self {
             NameFault::NotNameBlock => "the reference names a block that is not the name table",
             NameFault::BlockOutside => "the reference names a block that does not exist",
-            NameFault::OffsetPastTable => "the offset is past the name table",
+            NameFault::OffsetPastTable => "no name entry starts at the offset",
             NameFault::NotAString => "the bytes at the offset are not a terminated string",
         }
     }
@@ -502,6 +503,17 @@ impl Document {
             .sum()
     }
 
+    /// Records the instance blocks state, whether or not each was decoded.
+    pub fn stored_record_count(&self) -> usize {
+        self.blocks
+            .iter()
+            .map(|block| match &block.content {
+                Content::Instances { total, .. } => *total as usize,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Values the decoder interpreted, and values it kept opaque. A partial
     /// value is a structural fault and is counted by
     /// [`Document::partial_value_count`].
@@ -516,7 +528,7 @@ impl Document {
                 for field in &record.fields {
                     match &field.value {
                         Value::Partial { .. } => {}
-                        Value::Opaque { .. } | Value::Empty => opaque += 1,
+                        Value::Opaque { .. } => opaque += 1,
                         _ => interpreted += 1,
                     }
                 }
@@ -655,10 +667,16 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
     }
     let mut blocks: Vec<Block> = Vec::with_capacity(directory.blocks.len());
     let mut directory_notes = 0usize;
+    let mut directory_fault = false;
+    // The established block table starts at 0x10 and chains through 16-byte
+    // boundaries, with no padding after the last block. A record that leaves
+    // that chain is a boundary fault, not an observation about padding.
+    let mut expected_offset = 0x10u32;
     for (index, record) in directory.blocks.iter().enumerate() {
         let number = index + 1;
         let end = u64::from(record.offset) + u64::from(record.len);
-        let mut note = |issues: &mut Vec<String>, message: String| {
+        let mut note = |issues: &mut Vec<String>, fault: bool, message: String| {
+            directory_fault |= fault;
             directory_notes += 1;
             if directory_notes <= MAX_DIRECTORY_ISSUES {
                 issues.push(message);
@@ -667,6 +685,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         if end > payload.len() as u64 {
             note(
                 &mut issues,
+                true,
                 format!(
                     "block {number} spans {:#x}..{end:#x}, past the {:#x} byte payload",
                     record.offset,
@@ -677,6 +696,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         if record.offset < 0x10 {
             note(
                 &mut issues,
+                true,
                 format!(
                     "block {number} starts at {:#x}, inside the container header and pre-section marker",
                     record.offset
@@ -686,14 +706,30 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         if end > u64::from(report.first_offset) {
             note(
                 &mut issues,
+                true,
                 format!(
                     "block {number} ends at {end:#x}, past the first section at {:#x}",
                     report.first_offset
                 ),
             );
         }
+        if record.offset != expected_offset {
+            note(
+                &mut issues,
+                true,
+                format!(
+                    "block {number} starts at {:#x}; the block lengths place it at {expected_offset:#x}",
+                    record.offset
+                ),
+            );
+        }
+        expected_offset = u32::try_from(end)
+            .ok()
+            .and_then(|end| end.checked_next_multiple_of(16))
+            .unwrap_or(u32::MAX);
         if record.len == 0 {
-            note(&mut issues, format!("block {number} is empty"));
+            // An empty block holds no records; it is odd, not a boundary fault.
+            note(&mut issues, false, format!("block {number} is empty"));
         }
         if directory.blocks[..index]
             .iter()
@@ -701,6 +737,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         {
             note(
                 &mut issues,
+                true,
                 format!("block {number} repeats the id 0x{:08X}", record.id),
             );
         }
@@ -722,7 +759,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         .ok_or_else(|| invalid("the PMAP family has no PSCH section"))?;
     let psch = section_body(payload, psch_section);
     let (mut types, types_whole) = read_types(psch, limits, &mut issues)?;
-    let mut structural_fault = !types_whole;
+    let mut structural_fault = !types_whole || directory_fault;
     match read_signatures(payload, &report.sections, types.len()) {
         Ok(signatures) => {
             for (entry, signature) in types.iter_mut().zip(signatures) {
@@ -736,8 +773,15 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
     }
 
     // The names block is read before the values, because a name reference
-    // resolves against it.
+    // resolves against it. Only the first block with the name-table id is read
+    // as one; a repeat names another block's bytes.
+    let name_block = blocks.iter().position(|block| block.id == NAME_BLOCK);
     let name_table = read_names(payload, &blocks, &mut issues);
+    if let Some((_, complete)) = &name_table
+        && !complete
+    {
+        structural_fault = true;
+    }
 
     let mut contents = Vec::with_capacity(blocks.len());
     let mut record_budget = limits.records;
@@ -747,7 +791,8 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
             payload,
             *block,
             &types,
-            name_table.as_ref(),
+            name_table.as_ref().map(|(entries, _)| entries),
+            name_block,
             blocks.len(),
             &mut record_budget,
             &mut node_budget,
@@ -998,12 +1043,13 @@ fn read_signatures(payload: &[u8], sections: &[Section], types: usize) -> Result
         .collect())
 }
 
-/// Reads block id `1` as the name table.
+/// Reads block id `1` as the name table. The second value says whether the walk
+/// reached the end of the block rather than stopping at the entry limit.
 fn read_names(
     payload: &[u8],
     blocks: &[Block],
     issues: &mut Vec<String>,
-) -> Option<Vec<NameEntry>> {
+) -> Option<(Vec<NameEntry>, bool)> {
     let block = blocks.iter().find(|block| block.id == NAME_BLOCK)?;
     let start = block.offset as usize;
     let end = start.checked_add(block.len as usize)?;
@@ -1011,7 +1057,7 @@ fn read_names(
         issues.push(format!(
             "the name block spans {start:#x}..{end:#x}, past the payload"
         ));
-        return Some(Vec::new());
+        return Some((Vec::new(), false));
     };
     let mut entries = Vec::new();
     let mut at = 0usize;
@@ -1038,13 +1084,14 @@ fn read_names(
         });
         at += nul + 1;
     }
-    if at < bytes.len() {
+    let complete = at >= bytes.len();
+    if !complete {
         issues.push(format!(
             "the name block was cut at {MAX_NODES} entries; {} bytes are not read",
             bytes.len() - at
         ));
     }
-    Some(entries)
+    Some((entries, complete))
 }
 
 /// Reads one block.
@@ -1054,6 +1101,7 @@ fn read_block(
     block: Block,
     types: &[TypeEntry],
     names: Option<&Vec<NameEntry>>,
+    name_block: Option<usize>,
     block_count: usize,
     record_budget: &mut usize,
     node_budget: &mut usize,
@@ -1071,8 +1119,13 @@ fn read_block(
         };
     };
     if block.id == NAME_BLOCK {
-        let entries = names.cloned().unwrap_or_default();
-        return Content::Names(entries);
+        if name_block == Some(block.index as usize - 1) {
+            let entries = names.cloned().unwrap_or_default();
+            return Content::Names(entries);
+        }
+        return Content::Opaque {
+            reason: Some("a second block carries the name-table id".to_string()),
+        };
     }
     let Some(structure) = types.iter().find_map(|entry| match &entry.definition {
         Definition::Structure(structure) if entry.id == block.id => Some(structure),
@@ -1398,10 +1451,16 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
                             parsed = false;
                             break;
                         }
-                        let Some(bytes) = body.get(at..at + length) else {
+                        let Some(end) = at.checked_add(*length) else {
                             issues.push(format!(
-                                "STNS table {index} spans {at:#x}..{:#x}, past the body",
-                                at + length
+                                "STNS table {index} ends past an addressable offset"
+                            ));
+                            parsed = false;
+                            break;
+                        };
+                        let Some(bytes) = body.get(at..end) else {
+                            issues.push(format!(
+                                "STNS table {index} spans {at:#x}..{end:#x}, past the body"
                             ));
                             parsed = false;
                             break;
