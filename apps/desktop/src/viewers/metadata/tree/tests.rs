@@ -892,6 +892,7 @@ fn rows_carry_the_name_state_of_a_real_document() {
     }
     let (tree, hashes) = match &document {
         lforge_core::metadata::Document::Pso(inner) => (build(inner, &catalog), true),
+        lforge_core::metadata::Document::Pmap(inner) => (build_pmap(inner, &catalog), true),
         lforge_core::metadata::Document::Odrp(inner) => (build_odrp(inner, &catalog), true),
         lforge_core::metadata::Document::Rbf0(inner) => (build_rbf0(inner), false),
     };
@@ -997,4 +998,331 @@ fn a_qualified_type_word_is_shown_whole() {
         .expect("the opaque row");
     assert!(row.detail.contains("0x005A"), "{}", row.detail);
     assert!(row.detail.contains("qualifier 0x0001"), "{}", row.detail);
+}
+
+use lforge_rage9::psin::pmap::{self, Definition, EnumMember, Enumeration};
+
+fn field(name: u32, kind: u8, qualifier: u8, offset: u16) -> pmap::Field {
+    pmap::Field {
+        reference: 0,
+        name,
+        kind,
+        qualifier,
+        offset,
+    }
+}
+
+fn pmap_document() -> pmap::Document {
+    let structure = pmap::Structure {
+        subtype: 0,
+        size: 8,
+        fields: vec![
+            field(0x0000_0001, 0x00, 0, 0),
+            field(0x0000_0002, 0x0C, 1, 1),
+            field(0x0000_0003, 0x0B, 2, 4),
+            field(0x0000_0004, 0x0B, 2, 6),
+        ],
+        trailer: 0,
+    };
+    pmap::Document {
+        mode: 3,
+        second: 0,
+        types: vec![
+            pmap::TypeEntry {
+                id: 0x0010_0000,
+                signature: 0xAAAA_AAAA,
+                definition: Definition::Structure(structure.clone()),
+            },
+            pmap::TypeEntry {
+                id: 0x2000_0000,
+                signature: 0xBBBB_BBBB,
+                definition: Definition::Enumeration(Enumeration {
+                    subtype: 0,
+                    members: vec![EnumMember {
+                        name: 0x0101_0101,
+                        value: 2,
+                    }],
+                }),
+            },
+        ],
+        blocks: vec![
+            pmap::BlockContent {
+                block: pmap::Block {
+                    index: 1,
+                    id: 1,
+                    offset: 0x10,
+                    len: 10,
+                },
+                content: pmap::Content::Names(vec![pmap::NameEntry {
+                    offset: 0,
+                    text: Ok("chassis".to_string()),
+                }]),
+            },
+            pmap::BlockContent {
+                block: pmap::Block {
+                    index: 2,
+                    id: 0x0010_0000,
+                    offset: 0x30,
+                    len: 8,
+                },
+                content: pmap::Content::Instances {
+                    structure: 0x0010_0000,
+                    size: 8,
+                    total: 1,
+                    records: vec![pmap::Instance {
+                        index: 0,
+                        offset: 0x30,
+                        fields: vec![
+                            pmap::InstanceField {
+                                field: structure.fields[0],
+                                extent: 1,
+                                value: pmap::Value::Bool(true),
+                            },
+                            pmap::InstanceField {
+                                field: structure.fields[1],
+                                extent: 1,
+                                value: pmap::Value::Opaque {
+                                    width: 1,
+                                    bytes: vec![0xDE, 0xAD],
+                                },
+                            },
+                            pmap::InstanceField {
+                                field: structure.fields[2],
+                                extent: 2,
+                                value: pmap::Value::Name {
+                                    word: 0x0000_0001,
+                                    block: 1,
+                                    offset: 0,
+                                    text: Ok("chassis".to_string()),
+                                },
+                            },
+                            pmap::InstanceField {
+                                field: structure.fields[3],
+                                extent: 2,
+                                value: pmap::Value::Name {
+                                    word: 0x0000_0001,
+                                    block: 1,
+                                    offset: 0x7FFF,
+                                    text: Err(pmap::NameFault::OffsetPastTable),
+                                },
+                            },
+                        ],
+                    }],
+                },
+            },
+            pmap::BlockContent {
+                block: pmap::Block {
+                    index: 3,
+                    id: 0x0F,
+                    offset: 0x40,
+                    len: 4,
+                },
+                content: pmap::Content::Opaque { reason: None },
+            },
+        ],
+        identifiers: vec![pmap::Identifiers {
+            tag: *b"STDN",
+            leading: None,
+            tables: vec![pmap::IdentifierTable {
+                id: None,
+                entries: vec![[0x11; 16]],
+            }],
+            parsed: true,
+            body_len: 16,
+        }],
+        truncated: false,
+        issues: vec!["a note".to_string()],
+    }
+}
+
+#[test]
+fn pmap_rows_walk_the_schema_then_the_blocks() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    assert_eq!(tree.status, "decoded");
+    assert!(tree.summary.contains("2 types"), "{}", tree.summary);
+    assert!(
+        tree.summary.contains("1 instance blocks"),
+        "{}",
+        tree.summary
+    );
+    assert!(tree.summary.contains("1 records"), "{}", tree.summary);
+    let labels: Vec<&str> = tree.rows.iter().map(|row| row.label.as_str()).collect();
+    assert_eq!(labels[0], "schema");
+    assert!(labels.contains(&"structure 0x00100000"));
+    assert!(labels.contains(&"enum 0x20000000"));
+    assert!(labels.contains(&"member 0x01010101"));
+    assert!(labels.contains(&"instances"));
+    assert!(labels.contains(&"block 1  \u{00B7}  name table"));
+    assert!(labels.contains(&"block 2  \u{00B7}  records"));
+    assert!(labels.contains(&"block 3  \u{00B7}  opaque"));
+    assert!(labels.contains(&"identifiers"));
+    assert!(labels.contains(&"issues"));
+    // The schema group holds the structure and enum, so it expands.
+    assert!(tree.rows[0].expandable);
+}
+
+#[test]
+fn a_pmap_structure_row_states_its_size_and_signature() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "structure 0x00100000")
+        .expect("the structure row");
+    assert!(row.detail.contains("8 bytes, 4 fields"), "{}", row.detail);
+    assert!(row.detail.contains("0xAAAAAAAA"), "{}", row.detail);
+    assert!(row.expandable);
+    let field = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "0x00000001")
+        .expect("the flag field row");
+    assert!(field.detail.contains("kind 0x00"), "{}", field.detail);
+    assert!(field.detail.contains("1 B"), "{}", field.detail);
+}
+
+#[test]
+fn a_pmap_descriptor_field_says_it_has_no_storage() {
+    let mut document = pmap_document();
+    let Definition::Structure(structure) = &mut document.types[0].definition else {
+        panic!("a structure type");
+    };
+    structure.fields.push(pmap::Field {
+        reference: 0x0010_0000,
+        name: 0x100,
+        kind: 0x00,
+        qualifier: 0,
+        offset: 8,
+    });
+    let tree = build_pmap(&document, &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.contains("element descriptor"))
+        .expect("the descriptor row");
+    assert!(row.detail.contains("no storage"), "{}", row.detail);
+}
+
+#[test]
+fn a_pmap_opaque_value_keeps_its_exact_bytes() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.depth == 3 && row.label == "0x00000002")
+        .expect("the opaque value row");
+    assert!(
+        row.detail.contains("value not established"),
+        "{}",
+        row.detail
+    );
+    assert!(row.detail.contains("DE AD"), "{}", row.detail);
+    assert_eq!(row.tone, Tone::Muted);
+}
+
+#[test]
+fn a_pmap_resolved_name_is_an_accent_and_a_fault_a_warning() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let resolved = tree
+        .rows
+        .iter()
+        .find(|row| row.depth == 3 && row.label == "0x00000003")
+        .expect("the resolved name row");
+    assert!(
+        resolved.detail.contains("\"chassis\""),
+        "{}",
+        resolved.detail
+    );
+    assert_eq!(resolved.tone, Tone::Accent);
+    let fault = tree
+        .rows
+        .iter()
+        .find(|row| row.depth == 3 && row.label == "0x00000004")
+        .expect("the name fault row");
+    assert!(
+        fault.detail.contains("the offset is past the name table"),
+        "{}",
+        fault.detail
+    );
+    assert_eq!(fault.tone, Tone::Warning);
+}
+
+#[test]
+fn a_pmap_record_states_its_index_and_offset() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.starts_with("record 0"))
+        .expect("the record row");
+    assert_eq!(row.detail, "4 fields");
+    assert!(row.expandable);
+}
+
+#[test]
+fn a_pmap_name_table_shows_each_string_at_its_offset() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "0x0" && row.detail.contains("chassis"))
+        .expect("the string row");
+    assert_eq!(row.detail, "\"chassis\"");
+}
+
+#[test]
+fn a_pmap_opaque_block_reason_is_a_warning() {
+    let mut document = pmap_document();
+    document.blocks[2].content = pmap::Content::Opaque {
+        reason: Some("the block id has no grammar here".to_string()),
+    };
+    let tree = build_pmap(&document, &Catalog::new());
+    // A block the decoder could not read as records makes the document partial.
+    assert_eq!(tree.status, "partial");
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label.contains("opaque"))
+        .expect("the opaque block row");
+    assert_eq!(row.tone, Tone::Warning);
+    assert_eq!(row.detail, "the block id has no grammar here");
+}
+
+#[test]
+fn a_pmap_identifier_section_shows_its_tables() {
+    let tree = build_pmap(&pmap_document(), &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "STDN")
+        .expect("the identifier section row");
+    assert!(row.detail.contains("1 tables"), "{}", row.detail);
+    assert!(row.detail.contains("1 entries"), "{}", row.detail);
+    let table = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("16 B each"))
+        .expect("the identifier table row");
+    assert_eq!(table.label, "table");
+}
+
+#[test]
+fn a_pmap_row_cap_is_reported() {
+    let tree = build_pmap_with(&pmap_document(), &Catalog::new(), 3);
+    assert!(tree.truncated);
+    assert_eq!(tree.rows.len(), 3);
+}
+
+#[test]
+fn a_pmap_document_with_no_instances_says_so() {
+    let mut document = pmap_document();
+    document.blocks.clear();
+    let tree = build_pmap(&document, &Catalog::new());
+    let instances = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "instances")
+        .expect("the instances group");
+    assert!(!instances.expandable);
+    assert!(instances.detail.contains("0 records decoded"));
 }

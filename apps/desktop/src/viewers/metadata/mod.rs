@@ -604,6 +604,19 @@ fn decode(path: &Path, access: &Access) -> Result<(tree::Tree, String), String> 
             note_naming(&mut tree, names.1);
             Ok((tree, named_line(&names.0)))
         }
+        lforge_core::metadata::Document::Pmap(document) => {
+            let mut tree = tree::build_pmap(document, &names.0);
+            note_naming(&mut tree, names.1);
+            Ok((
+                tree,
+                format!(
+                    "{}  \u{00B7}  {} types  \u{00B7}  {} records",
+                    named_line(&names.0),
+                    document.types.len(),
+                    document.record_count()
+                ),
+            ))
+        }
         lforge_core::metadata::Document::Rbf0(document) => Ok((
             tree::build_rbf0(document),
             format!("{} names in the document", document.names.len()),

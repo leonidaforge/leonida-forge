@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use lforge_rage9::psin::pmap;
 use lforge_rage9::psin::pso::{
     ArrayElements, Block, Content, Document, Field, FieldValue, PoolEntry, Record, Reference,
     Scalar, Value,
@@ -1690,6 +1691,416 @@ impl<'a> Rbf0Walker<'a> {
                 Tone::Muted,
             ),
             rbf::Value::Fixed { bytes, .. } => (bytes_text(bytes), Tone::Warning),
+        }
+    }
+}
+
+/// Builds the rows of one decoded `PMAP` metadata container.
+///
+/// A `PMAP` document is not an `LSCH` one: its schema is a list of structures
+/// and enumerations keyed by a 32-bit type id, and its instance blocks hold
+/// records of the declared size. The rows keep the identities the document
+/// stores — type ids and field-name hashes stay hashes, with a candidate added
+/// beside them — and show, for every field, the extent the schema implies and
+/// the value the decoder established, or the exact bytes it kept instead.
+pub fn build_pmap(document: &pmap::Document, names: &Catalog) -> Tree {
+    build_pmap_with(document, names, MAX_ROWS)
+}
+
+/// [`build_pmap`] with an explicit row cap, so truncation can be exercised
+/// without building a document large enough to hit the real one.
+fn build_pmap_with(document: &pmap::Document, names: &Catalog, max_rows: usize) -> Tree {
+    let mut walker = Walker::with_max_rows(names, max_rows);
+    walker.group(
+        0,
+        "schema".to_string(),
+        format!(
+            "{} types  \u{00B7}  {} structures, {} enums",
+            document.types.len(),
+            document.structure_count(),
+            document.enumeration_count()
+        ),
+        !document.types.is_empty(),
+    );
+    for entry in &document.types {
+        match &entry.definition {
+            pmap::Definition::Structure(structure) => {
+                walker.pmap_structure_rows(entry, structure);
+            }
+            pmap::Definition::Enumeration(enumeration) => {
+                walker.pmap_enumeration_rows(entry, enumeration);
+            }
+        }
+    }
+
+    let records = document.record_count();
+    walker.group(
+        0,
+        "instances".to_string(),
+        format!(
+            "{} blocks, {records} records decoded",
+            document.blocks.len()
+        ),
+        !document.blocks.is_empty(),
+    );
+    for block in &document.blocks {
+        walker.pmap_block_rows(block);
+    }
+
+    if !document.identifiers.is_empty() {
+        let tables: usize = document
+            .identifiers
+            .iter()
+            .map(|identifiers| identifiers.tables.len())
+            .sum();
+        let entries: usize = document
+            .identifiers
+            .iter()
+            .flat_map(|identifiers| identifiers.tables.iter())
+            .map(|table| table.entries.len())
+            .sum();
+        walker.group(
+            0,
+            "identifiers".to_string(),
+            format!(
+                "{} sections, {tables} tables, {entries} entries",
+                document.identifiers.len()
+            ),
+            true,
+        );
+        for identifiers in &document.identifiers {
+            walker.pmap_identifier_rows(identifiers);
+        }
+    }
+
+    let issues = document.issues.clone();
+    if !issues.is_empty() {
+        walker.group(
+            0,
+            "issues".to_string(),
+            format!("{} reported", issues.len()),
+            true,
+        );
+        for issue in &issues {
+            walker.push(Row {
+                depth: 1,
+                label: issue.clone(),
+                detail: String::new(),
+                copy: issue.clone(),
+                expandable: false,
+                tone: Tone::Warning,
+            });
+        }
+    }
+    // The document states its own status; the tree adds no second opinion.
+    let status = document.status();
+    let summary = format!(
+        "{} types  \u{00B7}  {} instance blocks  \u{00B7}  {records} records",
+        document.types.len(),
+        document.instance_blocks()
+    );
+    Tree {
+        rows: walker.rows,
+        status,
+        summary,
+        issues,
+        truncated: walker.truncated,
+    }
+}
+
+/// The label of one `PMAP` field: the stored hash and any candidate beside it.
+fn pmap_field_label(field: &pmap::Field, names: &Catalog) -> String {
+    if field.is_descriptor() {
+        return format!("element descriptor  \u{00B7}  field {}", hash32(field.name));
+    }
+    format!("{}{}", hash32(field.name), name_of(names, field.name))
+}
+
+/// The text of one `PMAP` value, with the reading its kind establishes.
+fn pmap_value_text(value: &pmap::Value, names: &Catalog) -> (String, Tone) {
+    match value {
+        pmap::Value::Bool(flag) => (flag.to_string(), Tone::Normal),
+        pmap::Value::Hash32(hash) => (
+            format!("{}{}", hash32(*hash), name_of(names, *hash)),
+            if names.resolves(*hash) {
+                Tone::Accent
+            } else {
+                Tone::Muted
+            },
+        ),
+        pmap::Value::Text(text) => (format!("\"{text}\""), Tone::Normal),
+        pmap::Value::Name {
+            block,
+            offset,
+            text,
+            ..
+        } => match text {
+            Ok(text) => (
+                format!("\"{text}\"  \u{00B7}  block {block} + {offset:#x}"),
+                Tone::Accent,
+            ),
+            Err(fault) => (
+                format!("unresolved name reference  \u{00B7}  {}", fault.text()),
+                Tone::Warning,
+            ),
+        },
+        pmap::Value::Empty => ("no storage".to_string(), Tone::Muted),
+        pmap::Value::Opaque { width, bytes } => (
+            format!(
+                "{width} B  \u{00B7}  {}  \u{00B7}  value not established",
+                bytes_text(bytes)
+            ),
+            Tone::Muted,
+        ),
+        pmap::Value::Partial { width, bytes } => (
+            format!(
+                "{width} B  \u{00B7}  {}  \u{00B7}  the record ends before the field",
+                bytes_text(bytes)
+            ),
+            Tone::Warning,
+        ),
+    }
+}
+
+impl Walker<'_> {
+    fn pmap_structure_rows(&mut self, entry: &pmap::TypeEntry, structure: &pmap::Structure) {
+        self.group(
+            1,
+            format!(
+                "structure {}{}",
+                hash32(entry.id),
+                name_of(self.names, entry.id)
+            ),
+            format!(
+                "{} bytes, {} fields  \u{00B7}  signature {}  \u{00B7}  subtype {}",
+                structure.size,
+                structure.fields.len(),
+                hash32(entry.signature),
+                structure.subtype
+            ),
+            !structure.fields.is_empty(),
+        );
+        for field in &structure.fields {
+            let label = pmap_field_label(field, self.names);
+            let extent = structure
+                .extent(field)
+                .map_or_else(|| "no storage".to_string(), |extent| format!("{extent} B"));
+            let detail = format!(
+                "kind 0x{:02X}  \u{00B7}  qualifier {}  \u{00B7}  offset {}  \u{00B7}  {extent}",
+                field.kind, field.qualifier, field.offset
+            );
+            self.push(Row {
+                depth: 2,
+                copy: format!("{label}  {detail}"),
+                label,
+                detail,
+                expandable: false,
+                tone: Tone::Muted,
+            });
+        }
+    }
+
+    fn pmap_enumeration_rows(&mut self, entry: &pmap::TypeEntry, enumeration: &pmap::Enumeration) {
+        self.group(
+            1,
+            format!("enum {}{}", hash32(entry.id), name_of(self.names, entry.id)),
+            format!(
+                "{} members  \u{00B7}  signature {}  \u{00B7}  subtype {}",
+                enumeration.members.len(),
+                hash32(entry.signature),
+                enumeration.subtype
+            ),
+            !enumeration.members.is_empty(),
+        );
+        for member in &enumeration.members {
+            let label = format!(
+                "member {}{}",
+                hash32(member.name),
+                name_of(self.names, member.name)
+            );
+            let detail = format!("value {}", member.value);
+            self.push(Row {
+                depth: 2,
+                copy: format!("{label}  {detail}"),
+                label,
+                detail,
+                expandable: false,
+                tone: Tone::Muted,
+            });
+        }
+    }
+
+    fn pmap_block_rows(&mut self, block: &pmap::BlockContent) {
+        let (label, detail, expandable, tone) = match &block.content {
+            pmap::Content::Instances {
+                structure,
+                size,
+                total,
+                records,
+            } => (
+                format!("block {}  \u{00B7}  records", block.block.index),
+                format!(
+                    "type {}{}  \u{00B7}  {total} \u{00D7} {size} B  \u{00B7}  {} decoded",
+                    hash32(*structure),
+                    name_of(self.names, *structure),
+                    records.len()
+                ),
+                !records.is_empty(),
+                Tone::Normal,
+            ),
+            pmap::Content::Names(entries) => (
+                format!("block {}  \u{00B7}  name table", block.block.index),
+                format!(
+                    "{} strings  \u{00B7}  {} bytes",
+                    entries.len(),
+                    block.block.len
+                ),
+                !entries.is_empty(),
+                Tone::Normal,
+            ),
+            pmap::Content::Opaque { reason } => (
+                format!("block {}  \u{00B7}  opaque", block.block.index),
+                reason
+                    .clone()
+                    .unwrap_or_else(|| format!("{} bytes kept in the payload", block.block.len)),
+                false,
+                if reason.is_some() {
+                    Tone::Warning
+                } else {
+                    Tone::Muted
+                },
+            ),
+        };
+        self.push(Row {
+            depth: 1,
+            copy: format!("{label}  {detail}"),
+            label,
+            detail,
+            expandable,
+            tone,
+        });
+        match &block.content {
+            pmap::Content::Instances { records, .. } => {
+                for record in records.iter().take(MAX_CHILDREN) {
+                    self.pmap_record_rows(2, record);
+                }
+                if records.len() > MAX_CHILDREN {
+                    self.group(
+                        2,
+                        format!("\u{2026} {} more records", records.len() - MAX_CHILDREN),
+                        String::new(),
+                        false,
+                    );
+                }
+            }
+            pmap::Content::Names(entries) => {
+                for entry in entries.iter().take(MAX_CHILDREN) {
+                    let (text, tone) = match &entry.text {
+                        Ok(text) => (format!("\"{text}\""), Tone::Normal),
+                        Err(reason) => (reason.clone(), Tone::Warning),
+                    };
+                    self.push(Row {
+                        depth: 2,
+                        label: format!("{:#x}", entry.offset),
+                        copy: text.clone(),
+                        detail: text,
+                        expandable: false,
+                        tone,
+                    });
+                }
+                if entries.len() > MAX_CHILDREN {
+                    self.group(
+                        2,
+                        format!("\u{2026} {} more strings", entries.len() - MAX_CHILDREN),
+                        String::new(),
+                        false,
+                    );
+                }
+            }
+            pmap::Content::Opaque { .. } => {}
+        }
+    }
+
+    fn pmap_record_rows(&mut self, depth: usize, record: &pmap::Instance) {
+        let label = format!("record {}  \u{00B7}  {:#x}", record.index, record.offset);
+        let detail = format!("{} fields", record.fields.len());
+        self.push(Row {
+            depth,
+            copy: format!("{label}  {detail}"),
+            label,
+            detail,
+            expandable: !record.fields.is_empty(),
+            tone: Tone::Normal,
+        });
+        for field in &record.fields {
+            let label = pmap_field_label(&field.field, self.names);
+            let (text, tone) = pmap_value_text(&field.value, self.names);
+            self.push(Row {
+                depth: depth + 1,
+                copy: format!("{label} = {text}"),
+                label,
+                detail: format!("{text}  \u{00B7}  {} B", field.extent),
+                expandable: false,
+                tone,
+            });
+        }
+    }
+
+    fn pmap_identifier_rows(&mut self, identifiers: &pmap::Identifiers) {
+        let entries: usize = identifiers
+            .tables
+            .iter()
+            .map(|table| table.entries.len())
+            .sum();
+        let mut detail = format!(
+            "{} tables  \u{00B7}  {entries} entries  \u{00B7}  body {} bytes",
+            identifiers.tables.len(),
+            identifiers.body_len
+        );
+        if let Some(leading) = identifiers.leading {
+            detail.push_str(&format!("  \u{00B7}  leading {leading}"));
+        }
+        if !identifiers.parsed {
+            detail.push_str("  \u{00B7}  the body did not tile into tables");
+        }
+        let tag = String::from_utf8_lossy(&identifiers.tag).into_owned();
+        let tone = if identifiers.parsed {
+            Tone::Normal
+        } else {
+            Tone::Warning
+        };
+        self.push(Row {
+            depth: 1,
+            copy: format!("{tag}  {detail}"),
+            label: tag,
+            detail,
+            expandable: !identifiers.tables.is_empty(),
+            tone,
+        });
+        for table in identifiers.tables.iter().take(MAX_CHILDREN) {
+            let label = table
+                .id
+                .map_or_else(|| "table".to_string(), |id| format!("table 0x{id:08X}"));
+            let detail = format!("{} entries  \u{00B7}  16 B each", table.entries.len());
+            self.push(Row {
+                depth: 2,
+                copy: format!("{label}  {detail}"),
+                label,
+                detail,
+                expandable: false,
+                tone: Tone::Muted,
+            });
+        }
+        if identifiers.tables.len() > MAX_CHILDREN {
+            self.group(
+                2,
+                format!(
+                    "\u{2026} {} more tables",
+                    identifiers.tables.len() - MAX_CHILDREN
+                ),
+                String::new(),
+                false,
+            );
         }
     }
 }
