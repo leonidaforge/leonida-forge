@@ -76,9 +76,10 @@ structural fault, not an unread value.
 A name reference is `(byte offset << 20) | block` and resolves only into the
 document's own name table (block 1), and only at an offset that starts an entry.
 A null block, a block outside the directory, a block that exists but is not the
-name table, an offset past the table and bytes that are not a terminated string
-are distinct faults, reported rather than followed. A stored hash is never
-replaced by a name.
+name table, an offset that starts no entry and bytes that are not a terminated
+string are distinct faults, reported rather than followed. A stored hash is
+never replaced by a name. Only the first block with the name-table id is read as
+the name table; a repeat keeps its bytes and is reported.
 
 On the validated population the four interpreted forms cover 14,055 of the
 47,583 field values; the remaining 33,528 keep their exact bytes. Nothing is
@@ -90,28 +91,30 @@ written as a number, a float or a vector that the evidence does not support.
 
 | Status | Meaning |
 | ------ | ------- |
-| `decoded` | Every structural check passed: the type table tiled, every block that names a structure divided into whole records, every identifier body tiled, and no read limit stopped a walk |
-| `partial` | A structural fault was recorded: a cut type table, a block that is not a whole number of records, a field placed outside its record, an identifier body that does not tile, a checksum mismatch, or a read limit |
+| `decoded` | Every structural check passed: the type table tiled, the block table followed its own chain, every block that names a structure divided into whole records, every identifier body tiled, and no read limit stopped a walk |
+| `partial` | A structural fault was recorded: a cut type table, a block table that leaves the 0x10/16-byte chain, a block that is not a whole number of records, a field placed outside its record, an identifier body that does not tile, a checksum mismatch, or a read limit |
 
 A decode that cannot proceed at all is an `Err`, which the shared API reports as
 `failed`: the payload is not a `PSIN` container, its framing is broken, the first
 section is not `PMAP`, or the type table cannot be read.
 
 An opaque field value does not make a document partial: its extent is
-established and its bytes are kept. A block whose id has no decoded grammar is
-not a fault either; it is counted by `unread_blocks` and keeps its bytes. A block
-that names a structure but does not divide into its records, a span past a body,
-an unknown type kind and a read limit do make a document partial.
+established and its bytes are kept. A block whose id is below `0x100` and names
+no type is not a fault either; it is counted by `unread_blocks()` and keeps its
+bytes. A block that names a structure but does not divide into its records, a
+block whose offset leaves the directory's chain, a span past a body, an unknown
+type kind and a read limit do make a document partial.
 
 ### Limits
 
-`pmap::Limits` bounds one decode: 65,536 types, 2²⁰ instance field values and
-2²⁰ instance records across the document, and 2²⁰ identifier entries per table.
-The type count, the member count and the value budget are checked before
-allocation, the value budget bounds records times fields rather than each alone,
-offsets use checked arithmetic, and a malformed span stops the walk with a note
-instead of guessing. The declared member count is 16 bits wide, so the member
-limit only binds a caller that supplies a lower one.
+`pmap::Limits` bounds records, instance field values and the fields one type may
+declare. The type count, the name-table entry count and the identifier entry
+count are the module constants `MAX_TYPES`, `MAX_NODES` and `MAX_IDENTIFIERS`,
+which a caller cannot lower. The type count, the member count and the value
+budget are checked before allocation, the value budget bounds records times
+fields rather than each alone, offsets use checked arithmetic, and a malformed
+span stops the walk with a note instead of guessing. The declared member count is
+16 bits wide, so the member limit only binds a caller that supplies a lower one.
 
 ## Shared metadata API
 
@@ -140,7 +143,9 @@ references, name entries, identifier tables, identifier entries and unread
 blocks. `records` is the stored total and `recordsDecoded` the number read, as in
 the `LSCH` view. `sample` bounds how many instance blocks are written record by
 record; the rest state their record count and the number decoded, so a sampled
-view never reads as a complete one. The name table is written whenever `sample`
+view never reads as a complete one. XML marks every instance block with
+`written` for the same reason, and JSON marks a written block with
+`recordsWritten`. The name table is written whenever `sample`
 is non-zero, because no part of it is an instance record. Opaque values are
 written with their width and their exact bytes in hex, so a reader can work from
 the payload.
