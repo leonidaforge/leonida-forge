@@ -7,6 +7,23 @@ which containers the decoder links rather than copies. The format facts are in
 the research repository (`formats/metadata/psin/README.md`,
 `formats/metadata/odrp/README.md`); this file is the implementation.
 
+## The type word, at three levels
+
+A field's type word is one 32-bit word and it is read at three levels, which are
+not interchangeable:
+
+| Level | Bits | What it selects |
+| ----- | ---- | --------------- |
+| The word | 0 to 31 | the code and its qualifier |
+| The code | 0 to 15 | the storage family, or the interpreted type; for a composite code its low byte names the family and its high byte was one of `0x01`, `0x02`, `0x03`, `0x04`, `0x05`, `0x06`, `0x07`, `0x08`, `0x0e`, `0x0f`, `0x12`, `0x1d` or `0x1e` |
+| The qualifier | 16 to 31 | the bit count of a bit set, the element descriptor index of an inline array, the width of an identifier, or nothing |
+
+The low byte of a composite code names the family whose width applies, and the
+byte above it is not established as anything. The rule therefore covers the pairs
+that were observed: a composite code of one of those byte pairs is read at the
+family's width, and a combination that was never observed stays `unresolved`
+rather than borrowing a width.
+
 ## The value model
 
 `Value` distinguishes five outcomes, and the counts keep them apart:
@@ -25,9 +42,10 @@ with a reason (`no_established_width`, `storage_narrower_than_type`,
 ## Widths established by the population
 
 Every width below was measured over every metadata document of `data.rpf` on
-2026-11-29, not over one field. The width is the extent the great majority of
-fields of that type occupy, and in every field whose extent is wider the bytes past
-the width are zero, so the wider slot is the value plus padding.
+2026-11-30, not over one field. Each type word's fields were counted by the extent
+the schema gives them: none is narrower than the width, and every field whose
+extent is wider has an all-zero tail, so the wider slot is the value plus padding.
+`0x31` never has a wider slot, so its width rests on the fields agreeing.
 
 | Type word | Width | What it is |
 | --------- | ----: | ---------- |
