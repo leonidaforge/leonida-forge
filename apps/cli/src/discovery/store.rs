@@ -24,7 +24,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// The schema of every document this command writes.
 pub const DOCUMENT_SCHEMA: &str = "leonida-forge.discovery/1";
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 /// The extraction and matching rules that a checkpoint depends on. A run
 /// recorded with another value is invalidated before it is extended.
 pub const PIPELINE_VERSION: i64 = 4;
@@ -146,17 +146,6 @@ CREATE INDEX IF NOT EXISTS occurrence_entry ON occurrence(entry);
 -- archive scans the whole hash table once per deleted entry.
 CREATE INDEX IF NOT EXISTS hash_entry ON hash(entry);
 
-CREATE TABLE IF NOT EXISTS candidate_key (
-    seq       INTEGER PRIMARY KEY,
-    run       INTEGER NOT NULL REFERENCES run(id),
-    namespace TEXT NOT NULL,
-    value     TEXT NOT NULL,
-    candidate INTEGER NOT NULL REFERENCES candidate(id),
-    variant   TEXT NOT NULL,
-    text      TEXT NOT NULL,
-    UNIQUE (run, namespace, value, candidate, variant)
-);
-
 CREATE TABLE IF NOT EXISTS match (
     run         INTEGER NOT NULL REFERENCES run(id),
     namespace   TEXT NOT NULL,
@@ -165,9 +154,14 @@ CREATE TABLE IF NOT EXISTS match (
     variant     TEXT NOT NULL,
     text        TEXT NOT NULL,
     hash_method TEXT NOT NULL,
-    row_type    INTEGER,
-    UNIQUE (run, namespace, value, candidate, variant, hash_method, row_type)
+    row_type    INTEGER
 );
+
+-- The evidence a match records. A row type the entry did not carry is unknown,
+-- and SQLite treats each NULL as distinct, so it is mapped to a value no type
+-- uses: without that a repeated sweep would record the same match again.
+CREATE UNIQUE INDEX IF NOT EXISTS match_identity
+    ON match(run, namespace, value, candidate, variant, hash_method, ifnull(row_type, -1));
 ";
 
 /// One status a run, archive or entry can have.
@@ -428,6 +422,8 @@ pub struct Store {
     conn: Connection,
     run: RunRow,
     pending: Pending,
+    /// The keys this run stored, indexed for matching.
+    keys: KeyIndex,
     /// Time spent writing batches to the state.
     flush_seconds: f64,
     /// Held for the life of a writing store; the operating system releases it
@@ -464,9 +460,208 @@ struct Pending {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Flushed {
     pub new_candidates: u64,
-    pub new_keys: u64,
+    /// Matches the batch's texts found in the keys the run holds.
+    pub new_matches: u64,
     pub occurrences: u64,
     pub new_hashes: u64,
+}
+
+/// The namespace a stored key belongs to, as one byte. The four namespaces are
+/// fixed; anything else is kept apart so it can never match a candidate.
+const NAMESPACE_HASH64: u8 = 0;
+const NAMESPACE_KEY32: u8 = 1;
+const NAMESPACE_METADATA32: u8 = 2;
+const NAMESPACE_OTHER: u8 = 3;
+
+fn namespace_byte(name: &str) -> u8 {
+    match name {
+        "hash64" => NAMESPACE_HASH64,
+        "key32" => NAMESPACE_KEY32,
+        "metadata32" => NAMESPACE_METADATA32,
+        _ => NAMESPACE_OTHER,
+    }
+}
+
+fn namespace_name(byte: u8) -> &'static str {
+    match byte {
+        NAMESPACE_HASH64 => "hash64",
+        NAMESPACE_KEY32 => "key32",
+        NAMESPACE_METADATA32 => "metadata32",
+        _ => "unclassified",
+    }
+}
+
+/// How one stored key was established: the method that found it and the row
+/// type it came from. Both belong to the key's identity, because a match
+/// record says which evidence addressed the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct KeyEvidence {
+    method: u32,
+    row_type: Option<u8>,
+}
+
+/// The run's stored keys, indexed for matching.
+///
+/// Every candidate is hashed into three namespaces to find out whether an entry
+/// stored that value. That comparison used to be a join against one stored row
+/// per hashed variant, which meant writing and indexing millions of rows to
+/// answer a question the keys themselves can answer: they are few, they only
+/// grow, and they fit in memory. Nothing hashed is stored any more.
+#[derive(Debug, Default)]
+struct KeyIndex {
+    /// The evidence per `(namespace, value)`. More than one method can address
+    /// the same value, and each is reported separately.
+    keys: std::collections::HashMap<(u8, u64), Vec<KeyEvidence>>,
+    /// The method names, interned so a key holds an index instead of a string.
+    methods: Vec<String>,
+    /// How many keys were indexed, for the counters that report coverage.
+    indexed: u64,
+}
+
+impl KeyIndex {
+    fn method_id(&mut self, method: &str) -> u32 {
+        if let Some(index) = self.methods.iter().position(|known| known == method) {
+            return index as u32;
+        }
+        self.methods.push(method.to_string());
+        (self.methods.len() - 1) as u32
+    }
+
+    fn method_name(&self, id: u32) -> &str {
+        self.methods
+            .get(id as usize)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    fn insert(&mut self, namespace: u8, value: u64, method: &str, row_type: Option<u8>) {
+        let evidence = KeyEvidence {
+            method: self.method_id(method),
+            row_type,
+        };
+        let slot = self.keys.entry((namespace, value)).or_default();
+        if slot.contains(&evidence) {
+            return;
+        }
+        slot.push(evidence);
+        self.indexed += 1;
+    }
+
+    fn evidence(&self, namespace: u8, value: u64) -> &[KeyEvidence] {
+        self.keys
+            .get(&(namespace, value))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Reads every key the run already stored. A resumed invocation needs the
+    /// keys earlier invocations found, or it would match only what it discovers.
+    fn load(conn: &Connection, run: i64) -> Result<Self, String> {
+        let mut index = Self::default();
+        let mut statement = conn
+            .prepare(
+                "SELECT namespace, value, method, row_type FROM hash
+                  WHERE run = ?1 AND namespace != 'unclassified'",
+            )
+            .map_err(|err| format!("cannot prepare the key query: {err}"))?;
+        let rows = statement
+            .query_map(params![run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .map_err(|err| format!("cannot read the keys: {err}"))?;
+        for row in rows {
+            let (namespace, value, method, row_type) =
+                row.map_err(|err| format!("cannot read a key: {err}"))?;
+            let Some(value) = parse_key_value(&value) else {
+                continue;
+            };
+            index.insert(
+                namespace_byte(&namespace),
+                value,
+                &method,
+                row_type.and_then(|value| u8::try_from(value).ok()),
+            );
+        }
+        Ok(index)
+    }
+}
+
+/// The number a stored key's canonical text holds, or `None` when it is not a
+/// hexadecimal literal.
+fn parse_key_value(text: &str) -> Option<u64> {
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    u64::from_str_radix(body, 16).ok()
+}
+
+/// A key as the state spells it, at its namespace's width.
+fn canonical_key(namespace: u8, value: u64) -> String {
+    if namespace == NAMESPACE_HASH64 {
+        format!("0x{value:016X}")
+    } else {
+        format!("0x{value:08X}")
+    }
+}
+
+/// How many candidates one sweep batch tests.
+const SWEEP_BATCH: usize = 20_000;
+
+/// Adds every way `text` addresses a stored key to `found`.
+///
+/// The variants are the same bounded set the export uses, and the metadata
+/// identifier is the case-sensitive function over the whole text. A variant
+/// that addresses nothing is simply not recorded.
+fn find_matches(keys: &KeyIndex, candidate: i64, text: &str, found: &mut Vec<FoundMatch>) {
+    for variant in candidate_variants(text) {
+        for class in [Class::Hash64, Class::Key32] {
+            let Some(key) = hash_variant(&variant, class) else {
+                continue;
+            };
+            let namespace = namespace_byte(class.namespace());
+            for evidence in keys.evidence(namespace, key.value()) {
+                found.push(FoundMatch {
+                    namespace,
+                    value: key.value(),
+                    candidate,
+                    variant: variant.kind.text(),
+                    text: variant.display.clone(),
+                    evidence: *evidence,
+                });
+            }
+        }
+    }
+    // A metadata identifier is a different function over a different
+    // domain: no case folding, the whole text and nothing else. Its variant
+    // name keeps it out of the filename records, which only read `exact`
+    // and `stem`.
+    let identifier = u64::from(identifier_hash(text.as_bytes()));
+    for evidence in keys.evidence(NAMESPACE_METADATA32, identifier) {
+        found.push(FoundMatch {
+            namespace: NAMESPACE_METADATA32,
+            value: identifier,
+            candidate,
+            variant: "identity",
+            text: text.to_string(),
+            evidence: *evidence,
+        });
+    }
+}
+
+/// One match a batch found, ready for insertion.
+struct FoundMatch {
+    namespace: u8,
+    value: u64,
+    candidate: i64,
+    variant: &'static str,
+    text: String,
+    evidence: KeyEvidence,
 }
 
 /// The most texts, text bytes, occurrences and hashes one write holds.
@@ -578,9 +773,11 @@ impl Store {
             conn,
             run,
             pending: Pending::default(),
+            keys: KeyIndex::default(),
             flush_seconds: 0.0,
             _lock: lock,
         };
+        store.keys = KeyIndex::load(&store.conn, store.run.id)?;
         if write {
             store.invalidate_other_pipeline()?;
         }
@@ -605,6 +802,7 @@ impl Store {
             conn,
             run,
             pending: Pending::default(),
+            keys: KeyIndex::default(),
             flush_seconds: 0.0,
             _lock: None,
         })
@@ -632,7 +830,6 @@ impl Store {
             for statement in [
                 "DELETE FROM match WHERE run = ?1",
                 "DELETE FROM occurrence WHERE run = ?1",
-                "DELETE FROM candidate_key WHERE run = ?1",
                 "DELETE FROM candidate WHERE run = ?1",
                 "DELETE FROM hash WHERE run = ?1 AND method != 'baseline'",
                 "DELETE FROM entry WHERE archive IN (SELECT id FROM archive WHERE run = ?1)",
@@ -1203,7 +1400,7 @@ impl Store {
         hashes: &[NewHash],
     ) -> Result<(), String> {
         self.add_batch(entry, texts, hashes)?;
-        self.reconcile()?;
+        self.reconcile(true)?;
         Ok(())
     }
 
@@ -1232,6 +1429,17 @@ impl Store {
 
     fn write_pending(&mut self) -> Result<Flushed, String> {
         let mut flushed = Flushed::default();
+        for (_, hash) in &self.pending.hashes {
+            if matches!(hash.namespace, Namespace::Unclassified(_)) {
+                continue;
+            }
+            self.keys.insert(
+                namespace_byte(hash.namespace.name()),
+                hash.value,
+                &hash.method,
+                hash.row_type,
+            );
+        }
         let candidate_before: i64 = self
             .conn
             .query_row(
@@ -1247,14 +1455,12 @@ impl Store {
         tx.execute_batch(
             "CREATE TEMP TABLE IF NOT EXISTS batch_text (text TEXT PRIMARY KEY, path_like INTEGER NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS batch_id (text TEXT PRIMARY KEY, id INTEGER NOT NULL, fresh INTEGER NOT NULL);
-             CREATE TEMP TABLE IF NOT EXISTS batch_key (namespace TEXT NOT NULL, value TEXT NOT NULL,
-               candidate INTEGER NOT NULL, variant TEXT NOT NULL, text TEXT NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS batch_occ (text TEXT NOT NULL, entry INTEGER NOT NULL,
                origin TEXT NOT NULL, format TEXT NOT NULL);
              CREATE TEMP TABLE IF NOT EXISTS batch_hash (namespace TEXT NOT NULL, value TEXT NOT NULL,
                entry INTEGER NOT NULL, method TEXT NOT NULL, field TEXT NOT NULL,
                confidence TEXT NOT NULL, row_type INTEGER, width INTEGER NOT NULL, kind TEXT NOT NULL);
-             DELETE FROM batch_text; DELETE FROM batch_id; DELETE FROM batch_key;
+             DELETE FROM batch_text; DELETE FROM batch_id;
              DELETE FROM batch_occ; DELETE FROM batch_hash;",
         )
         .map_err(|err| format!("cannot prepare the batch tables: {err}"))?;
@@ -1290,68 +1496,48 @@ impl Store {
                 })
                 .map(|count| count as u64)
                 .map_err(|err| format!("cannot count the new candidates: {err}"))?;
-            // Keys for the texts this flush created.
-            let mut keys: Vec<(String, String, i64, &'static str, String)> = Vec::new();
+            // Match this batch's texts against the keys the run has stored.
+            // Nothing hashed is written: a text that finds no key here is
+            // tested again by the sweep, against the keys later archives add.
+            let mut found = Vec::new();
             {
                 let mut statement = tx
-                    .prepare("SELECT id, text FROM batch_id WHERE fresh = 1")
-                    .map_err(|err| format!("cannot prepare the new text query: {err}"))?;
+                    .prepare("SELECT id, text FROM batch_id")
+                    .map_err(|err| format!("cannot prepare the batch text query: {err}"))?;
                 let rows = statement
                     .query_map([], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
-                    .map_err(|err| format!("cannot read the new texts: {err}"))?;
+                    .map_err(|err| format!("cannot read the batch texts: {err}"))?;
                 for row in rows {
-                    let (id, text) = row.map_err(|err| format!("cannot read a new text: {err}"))?;
-                    for variant in candidate_variants(&text) {
-                        for class in [Class::Hash64, Class::Key32] {
-                            let Some(key) = hash_variant(&variant, class) else {
-                                continue;
-                            };
-                            keys.push((
-                                class.namespace().to_string(),
-                                key.canonical(),
-                                id,
-                                variant.kind.text(),
-                                variant.display.clone(),
-                            ));
-                        }
-                    }
-                    // A metadata identifier is a different function over a
-                    // different domain: no case folding, the whole text and
-                    // nothing else. Its variant name keeps it out of the
-                    // filename records, which only read `exact` and `stem`.
-                    let identifier = identifier_hash(text.as_bytes());
-                    keys.push((
-                        "metadata32".to_string(),
-                        format!("0x{identifier:08X}"),
-                        id,
-                        "identity",
-                        text.clone(),
-                    ));
+                    let (id, text) = row.map_err(|err| format!("cannot read a text: {err}"))?;
+                    find_matches(&self.keys, id, &text, &mut found);
                 }
             }
             {
-                let mut insert_key = tx
+                let mut insert_match = tx
                     .prepare(
-                        "INSERT INTO batch_key (namespace, value, candidate, variant, text)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        "INSERT OR IGNORE INTO match
+                           (run, namespace, value, candidate, variant, text, hash_method, row_type)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     )
-                    .map_err(|err| format!("cannot prepare a key insert: {err}"))?;
-                for key in &keys {
-                    insert_key
-                        .execute(params![key.0, key.1, key.2, key.3, key.4])
-                        .map_err(|err| format!("cannot buffer a key: {err}"))?;
+                    .map_err(|err| format!("cannot prepare a match insert: {err}"))?;
+                for found in &found {
+                    flushed.new_matches += insert_match
+                        .execute(params![
+                            self.run.id,
+                            namespace_name(found.namespace),
+                            canonical_key(found.namespace, found.value),
+                            found.candidate,
+                            found.variant,
+                            found.text,
+                            self.keys.method_name(found.evidence.method),
+                            found.evidence.row_type.map(i64::from)
+                        ])
+                        .map(|count| count as u64)
+                        .map_err(|err| format!("cannot record a match: {err}"))?;
                 }
             }
-            flushed.new_keys = tx
-                .execute(
-                    "INSERT INTO candidate_key (run, namespace, value, candidate, variant, text)
-                     SELECT ?1, namespace, value, candidate, variant, text FROM batch_key",
-                    params![self.run.id],
-                )
-                .map(|count| count as u64)
-                .map_err(|err| format!("cannot insert the keys: {err}"))?;
             {
                 let mut insert_occ = tx
                     .prepare("INSERT INTO batch_occ (text, entry, origin, format) VALUES (?1, ?2, ?3, ?4)")
@@ -1418,63 +1604,96 @@ impl Store {
         Ok(flushed)
     }
 
-    /// Matches every key not yet joined with every candidate and the reverse.
-    /// Both passes are watermark-driven on their primary-key ranges, so a
-    /// batch costs what it added and never rescans the tables.
-    pub fn reconcile(&mut self) -> Result<u64, String> {
+    /// Matches this batch's findings, and optionally every candidate the run
+    /// holds, against every key it holds.
+    ///
+    /// A batch matches the texts it wrote against the keys known so far. A key
+    /// stored afterwards cannot be compared with a text that was already
+    /// tested, so `sweep` repeats the test across every candidate; the work is
+    /// one hash per variant and it makes the result equal to joining the two
+    /// tables, whatever order the archives arrived in.
+    pub fn reconcile(&mut self, sweep: bool) -> Result<u64, String> {
         self.flush()?;
-        let candidate_watermark = self.watermark("matched_candidate_seq")?;
-        let hash_watermark = self.watermark("matched_hash_id")?;
+        let mut added = 0u64;
+        if sweep {
+            added = self.sweep()?;
+        }
+        self.checkpoint()?;
+        Ok(added)
+    }
+
+    /// Tests every candidate of the run against the keys it holds and records
+    /// the matches that earlier batches could not have seen.
+    fn sweep(&mut self) -> Result<u64, String> {
+        let mut added = 0u64;
+        let mut after = 0i64;
+        loop {
+            let batch: Vec<(i64, String)> = {
+                let mut statement = self
+                    .conn
+                    .prepare(
+                        "SELECT id, text FROM candidate WHERE run = ?1 AND id > ?2
+                         ORDER BY id LIMIT ?3",
+                    )
+                    .map_err(|err| format!("cannot prepare the sweep query: {err}"))?;
+                let rows = statement
+                    .query_map(params![self.run.id, after, SWEEP_BATCH as i64], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| format!("cannot read the candidates: {err}"))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|err| format!("cannot read a candidate: {err}"))?
+            };
+            if batch.is_empty() {
+                return Ok(added);
+            }
+            after = batch[batch.len() - 1].0;
+            let mut found = Vec::new();
+            for (id, text) in &batch {
+                find_matches(&self.keys, *id, text, &mut found);
+            }
+            added += self.write_matches(&found)?;
+        }
+    }
+
+    /// Records the matches one sweep batch found, and reports how many were
+    /// new.
+    fn write_matches(&mut self, found: &[FoundMatch]) -> Result<u64, String> {
+        if found.is_empty() {
+            return Ok(0);
+        }
         let tx = self
             .conn
             .transaction()
             .map_err(|err| format!("cannot start a transaction: {err}"))?;
-        let new_candidates: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(seq), 0) FROM candidate_key WHERE run = ?1",
-                params![self.run.id],
-                |row| row.get(0),
-            )
-            .map_err(|err| format!("cannot read the candidate watermark: {err}"))?;
-        let new_hashes: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(id), 0) FROM hash WHERE run = ?1",
-                params![self.run.id],
-                |row| row.get(0),
-            )
-            .map_err(|err| format!("cannot read the hash watermark: {err}"))?;
-        let matched_candidates = tx
-            .execute(
-                "INSERT OR IGNORE INTO match
-                   (run, namespace, value, candidate, variant, text, hash_method, row_type)
-                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.text,
-                        h.method, h.row_type
-                 FROM candidate_key ck
-                 JOIN hash h
-                   ON h.run = ck.run AND h.namespace = ck.namespace AND h.value = ck.value
-                 WHERE ck.seq > ?1",
-                params![candidate_watermark],
-            )
-            .map_err(|err| format!("cannot match new candidates: {err}"))?;
-        let matched_hashes = tx
-            .execute(
-                "INSERT OR IGNORE INTO match
-                   (run, namespace, value, candidate, variant, text, hash_method, row_type)
-                 SELECT ck.run, ck.namespace, ck.value, ck.candidate, ck.variant, ck.text,
-                        h.method, h.row_type
-                 FROM hash h
-                 JOIN candidate_key ck
-                   ON ck.run = h.run AND ck.namespace = h.namespace AND ck.value = h.value
-                 WHERE h.id > ?1",
-                params![hash_watermark],
-            )
-            .map_err(|err| format!("cannot match new hashes: {err}"))?;
+        let mut added = 0u64;
+        {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR IGNORE INTO match
+                       (run, namespace, value, candidate, variant, text, hash_method, row_type)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|err| format!("cannot prepare a match insert: {err}"))?;
+            for found in found {
+                added += insert
+                    .execute(params![
+                        self.run.id,
+                        namespace_name(found.namespace),
+                        canonical_key(found.namespace, found.value),
+                        found.candidate,
+                        found.variant,
+                        found.text,
+                        self.keys.method_name(found.evidence.method),
+                        found.evidence.row_type.map(i64::from)
+                    ])
+                    .map(|count| count as u64)
+                    .map_err(|err| format!("cannot record a match: {err}"))?;
+            }
+        }
         tx.commit()
-            .map_err(|err| format!("cannot commit the reconciliation: {err}"))?;
-        self.set_watermark("matched_candidate_seq", new_candidates)?;
-        self.set_watermark("matched_hash_id", new_hashes)?;
-        self.checkpoint()?;
-        Ok((matched_candidates + matched_hashes) as u64)
+            .map_err(|err| format!("cannot commit the matches: {err}"))?;
+        Ok(added)
     }
 
     /// Folds the write-ahead log back into the state file and truncates it.
@@ -1502,30 +1721,6 @@ impl Store {
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        Ok(())
-    }
-
-    fn watermark(&self, key: &str) -> Result<i64, String> {
-        let value: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![format!("run:{}:{key}", self.run.id)],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| format!("cannot read a watermark: {err}"))?;
-        Ok(value.and_then(|value| value.parse().ok()).unwrap_or(0))
-    }
-
-    fn set_watermark(&mut self, key: &str, value: i64) -> Result<(), String> {
-        self.conn
-            .execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                params![format!("run:{}:{key}", self.run.id), value.to_string()],
-            )
-            .map_err(|err| format!("cannot record a watermark: {err}"))?;
         Ok(())
     }
 
@@ -2325,19 +2520,6 @@ fn migrate(conn: &Connection) -> Result<(), String> {
             )
             .map_err(|err| format!("cannot add {table}.{column}: {err}"))?;
         }
-    }
-    if has_column(conn, "candidate_key", "name")? {
-        if !has_column(conn, "candidate_key", "text")? {
-            conn.execute(
-                "ALTER TABLE candidate_key ADD COLUMN text TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .map_err(|err| format!("cannot add candidate_key.text: {err}"))?;
-        }
-        conn.execute("UPDATE candidate_key SET text = name WHERE text = ''", [])
-            .map_err(|err| format!("cannot backfill the candidate text: {err}"))?;
-        conn.execute("ALTER TABLE candidate_key DROP COLUMN name", [])
-            .map_err(|err| format!("cannot drop the copied candidate names: {err}"))?;
     }
     if has_column(conn, "match", "name")? {
         conn.execute("UPDATE match SET text = name WHERE text = ''", [])

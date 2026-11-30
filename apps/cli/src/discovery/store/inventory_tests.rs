@@ -244,17 +244,12 @@ fn a_schema_one_file_is_migrated_in_place() {
            method TEXT NOT NULL, field TEXT NOT NULL DEFAULT '',
            confidence TEXT NOT NULL, row_type INTEGER);
          CREATE TABLE entry (id INTEGER PRIMARY KEY, rejected INTEGER NOT NULL DEFAULT 0);
-         CREATE TABLE candidate_key (seq INTEGER PRIMARY KEY, run INTEGER NOT NULL,
-           namespace TEXT NOT NULL, value TEXT NOT NULL, candidate INTEGER NOT NULL,
-           variant TEXT NOT NULL, name TEXT NOT NULL,
-           UNIQUE (run, namespace, value, candidate, variant));
          CREATE TABLE match (run INTEGER NOT NULL, namespace TEXT NOT NULL,
            value TEXT NOT NULL, candidate INTEGER NOT NULL, variant TEXT NOT NULL,
            name TEXT NOT NULL, hash_method TEXT NOT NULL, row_type INTEGER,
            UNIQUE (run, namespace, value, candidate, variant, hash_method, row_type));
          INSERT INTO meta VALUES ('schema', '1');
          INSERT INTO run (id, root, started_at, status) VALUES (1, 'r', 't', 'running');
-         INSERT INTO candidate_key VALUES (1, 1, 'hash64', '0x1', 1, 'exact', 'a/b.c');
          INSERT INTO match VALUES (1, 'hash64', '0x1', 1, 'exact', 'a/b.c', 'rpf_row', 0);",
     )
     .unwrap();
@@ -262,18 +257,10 @@ fn a_schema_one_file_is_migrated_in_place() {
     assert!(has_column(&conn, "run", "pipeline").unwrap());
     assert!(has_column(&conn, "archive", "root").unwrap());
     assert!(has_column(&conn, "hash", "kind").unwrap());
-    assert!(has_column(&conn, "candidate_key", "text").unwrap());
-    assert!(!has_column(&conn, "candidate_key", "name").unwrap());
     assert!(!has_column(&conn, "match", "name").unwrap());
-    let (candidate_text, match_text): (String, String) = conn
-        .query_row(
-            "SELECT k.text, m.text FROM candidate_key k JOIN match m
-             ON m.run = k.run AND m.value = k.value",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
+    let match_text: String = conn
+        .query_row("SELECT text FROM match", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(candidate_text, "a/b.c");
     assert_eq!(match_text, "a/b.c");
 }
 
@@ -368,7 +355,7 @@ fn a_batch_is_invisible_until_it_is_flushed() {
 }
 
 #[test]
-fn a_flush_writes_each_text_once_and_keeps_its_key() {
+fn a_flush_writes_each_text_once_and_matches_its_key() {
     let mut store = Store::in_memory().unwrap();
     let entry = entry(&mut store, "a.rpf", 0);
     let key = hash64("levels/props/a");
@@ -384,18 +371,16 @@ fn a_flush_writes_each_text_once_and_keeps_its_key() {
         .unwrap();
     let flushed = store.flush().unwrap();
     assert_eq!(flushed.new_candidates, 1);
-    // A 64-bit key is the stem, a 32-bit key covers the exact text and its
-    // stem, and the text's metadata identifier is a fourth key, so one
-    // candidate yields four keys.
-    assert_eq!(flushed.new_keys, 4);
+    // The stem of the text is the stored key, so the text addresses it once.
+    assert_eq!(flushed.new_matches, 1);
     assert_eq!(flushed.occurrences, 1);
     assert_eq!(flushed.new_hashes, 1);
-    // A second flush of the same text adds no candidate and no key.
+    // A second flush of the same text adds no candidate and no match.
     store
         .add_batch(entry, &[text("levels/props/a.rpf", "value")], &[])
         .unwrap();
     let again = store.flush().unwrap();
     assert_eq!(again.new_candidates, 0);
-    assert_eq!(again.new_keys, 0);
+    assert_eq!(again.new_matches, 0);
     assert_eq!(store.stats().unwrap().strings, 1);
 }

@@ -472,7 +472,7 @@ fn scan(
             store.mark_root(&logical, &status, None)?;
         }
     }
-    let matched = store.reconcile()?;
+    let matched = store.reconcile(true)?;
     store.add_excluded_short(progress.excluded_short)?;
     let stats = store.stats()?;
     let roots_complete = stats.roots == stats.roots_complete;
@@ -705,9 +705,9 @@ fn bench(
     let flushing = Instant::now();
     let flushed = store.flush()?;
     seconds.flush = flushing.elapsed().as_secs_f64();
-    let reconciling = Instant::now();
-    let matched = store.reconcile()?;
-    seconds.reconcile = reconciling.elapsed().as_secs_f64();
+    let matching = Instant::now();
+    let matched = store.reconcile(true)?;
+    seconds.reconcile = matching.elapsed().as_secs_f64();
     seconds.total = started.elapsed().as_secs_f64();
     store.finish_archive(
         archive,
@@ -727,7 +727,7 @@ fn bench(
         "rejected": totals.rejected,
         "hashes": totals.hashes,
         "new_candidates": flushed.new_candidates,
-        "new_keys": flushed.new_keys,
+        "new_keys": flushed.new_matches,
         "occurrences": flushed.occurrences,
         "new_hashes": flushed.new_hashes,
         "matches": matched,
@@ -1028,7 +1028,7 @@ fn retry(state: &Path, json: bool) -> Result<(), String> {
 
 fn reconcile(state: &Path, json: bool) -> Result<(), String> {
     let mut store = Store::open(state, None, false, true)?;
-    let added = store.reconcile()?;
+    let added = store.reconcile(true)?;
     let stats = store.stats()?;
     let document = json!({
         "schema": DOCUMENT_SCHEMA,

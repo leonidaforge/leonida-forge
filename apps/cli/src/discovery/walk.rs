@@ -328,7 +328,10 @@ impl<'a> Walker<'a> {
                 // no candidate to join against yet.
                 self.store.flush()?;
                 if !self.limits.scan.hashes_only {
-                    self.store.reconcile()?;
+                    // The invocation reconciles with a sweep once every archive
+                    // is in, so a per-archive pass only has to cover what this
+                    // archive added.
+                    self.store.reconcile(false)?;
                 }
                 self.store.finish_archive(id, state, None, entries, bytes)?;
                 self.progress.archives_completed += 1;

@@ -46,7 +46,7 @@ fn scan(
         &cancel,
     )?;
     // The pipeline batches its writes; a test reads them back at once.
-    store.reconcile().unwrap();
+    store.reconcile(true).unwrap();
     Ok(outcome)
 }
 
