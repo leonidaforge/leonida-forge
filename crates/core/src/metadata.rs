@@ -29,8 +29,9 @@ pub use lforge_rage9::rbf0::Document as Rbf0Document;
 /// Version 3 reports three additions the earlier identifiers could not describe
 /// without lying about their bytes: a value whose stored width is established
 /// and whose meaning is not (`opaque`, with its width and evidence), a bit set
-/// kept whole rather than cut to one 64-bit word (`bytes`, `width`, `lane`), and
-/// a map entry that names a record the document did not decode (`decoded`).
+/// kept whole rather than cut to one 64-bit word (`bytes`, `width`, `lane`, and
+/// `bitsLow64` for the low 64 bits alone), and a map entry that names a record
+/// the document did not decode (`decoded`).
 ///
 /// Version 2 states four name states — `unresolved`, `unique`, `ambiguous` and
 /// `verified` — and carries each candidate's sources. Version 1 reported

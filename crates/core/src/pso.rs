@@ -1162,7 +1162,7 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
         }),
         Value::Bitset(bitset) => json!({
             "kind": "bitset",
-            "bits": hash64(bitset.bits()),
+            "bitsLow64": hash64(bitset.bits()),
             "bitsWide": bitset.is_wide(),
             "bytes": bytes_hex(&bitset.bytes),
             "width": bitset.width,
@@ -1170,6 +1170,7 @@ pub(crate) fn value_json(value: &Value, names: &Catalog) -> Json {
             "bitCount": bitset.bit_count,
             "enumeration": hash32(bitset.enumeration),
             "enumerationCandidates": named(names, bitset.enumeration),
+            "note": "bitsLow64 is the value's low 64 bits; bytes holds every stored byte and is the whole value",
         }),
         Value::Text(text) => {
             let mut document = json!({
@@ -1782,7 +1783,7 @@ pub(crate) fn value_xml(out: &mut String, value: &Value, names: &Catalog, depth:
         Value::Bitset(bitset) => {
             open(out, "value", depth);
             attribute(out, "kind", "bitset");
-            attribute(out, "bits", hash64(bitset.bits()));
+            attribute(out, "bitsLow64", hash64(bitset.bits()));
             attribute(out, "bitsWide", bitset.is_wide());
             attribute(out, "bytes", bytes_hex(&bitset.bytes));
             attribute(out, "width", bitset.width);

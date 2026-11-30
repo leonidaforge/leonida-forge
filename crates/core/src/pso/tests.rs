@@ -692,6 +692,16 @@ fn a_wide_bitset_serializes_every_byte() {
     assert_eq!(value["lane"], 4);
     assert_eq!(value["bitCount"], 205);
     assert_eq!(value["bytes"].as_str().expect("hex").len(), 56);
+    // The 64-bit word is named as the low half it is, so no reader takes it for
+    // the whole value.
+    assert!(value.get("bits").is_none());
+    assert_eq!(value["bitsLow64"], "0x0101010101010101");
+    assert!(
+        value["note"]
+            .as_str()
+            .expect("note")
+            .contains("low 64 bits")
+    );
     let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
     let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
     let node = parsed
@@ -700,6 +710,8 @@ fn a_wide_bitset_serializes_every_byte() {
         .expect("a bit set node");
     assert_eq!(node.attribute("width"), Some("28"));
     assert_eq!(node.attribute("bitsWide"), Some("true"));
+    assert_eq!(node.attribute("bitsLow64"), Some("0x0101010101010101"));
+    assert_eq!(node.attribute("bits"), None);
     assert_eq!(counts(&document).bitsets_wide, 1);
 }
 
