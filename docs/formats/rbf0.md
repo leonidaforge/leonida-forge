@@ -99,7 +99,10 @@ four real payloads. A limit that real documents exceed is a bug in the limit.
 - `counts_json()` — counts in a shape both formats share.
 - `document_json(names, sample)` — the whole document.
 - `document_xml(source)` — the whole document, with provenance. An `RBF0`
-  document stores its own names, so the shared name catalog is not passed.
+  document stores its own names, so the shared name catalog is not passed. The
+  root element carries `generator` and `schema`, so a reader can tell a
+  generated document from a textual resource the game ships and can reject a
+  contract it does not know.
 - `schema()` — `leonida-forge.psin-document/3` or
   `leonida-forge.rbf0-document/1`.
 
