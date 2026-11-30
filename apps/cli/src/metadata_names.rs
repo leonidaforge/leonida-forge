@@ -390,6 +390,9 @@ fn collect(
                 Document::Odrp(inner) => {
                     inventory.collect(&inner.structures, &inner.enums, resource);
                 }
+                Document::Pmap(inner) => {
+                    inventory.collect_pmap(inner, resource);
+                }
                 Document::Rbf0(_) => {}
             }
         },
@@ -542,6 +545,16 @@ impl StorageReport {
                 }
             }
             Document::Rbf0(_) => {}
+            Document::Pmap(inner) => {
+                // The counts the document states, so the report and the
+                // document cannot disagree.
+                let counts = lforge_core::pmap::counts(inner);
+                format.records += counts.instance_blocks as u64;
+                format.note_references(counts.name_references_unresolved, reference);
+                if inner.truncated {
+                    format.note_truncated(reference);
+                }
+            }
         }
     }
 }
@@ -1751,6 +1764,7 @@ fn harvest_documents(
                 }
             }
             Document::Pso(_) => {}
+            Document::Pmap(_) => {}
         },
     )
 }
