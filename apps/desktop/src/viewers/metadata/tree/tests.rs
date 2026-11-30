@@ -283,6 +283,90 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
     assert_eq!(empty.tone, Tone::Muted);
 }
 
+/// A map entry is a link. Copying it must identify its target block and
+/// record, not just the structure both entries share.
+/// Times the row build and the filter scan of one large decoded document, so
+/// the cost a window pays per keystroke can be measured without a window.
+/// Set `LF_TEST_METADATA_BLOB` to a stored payload.
+#[test]
+#[ignore]
+fn profile_large_document_filter() {
+    let Ok(path) = std::env::var("LF_TEST_METADATA_BLOB") else {
+        return;
+    };
+    let bytes = std::fs::read(path).expect("the payload");
+    let document =
+        lforge_core::metadata::decode_with_split(&bytes, None).expect("a decoded document");
+    let start = std::time::Instant::now();
+    let tree = match &document {
+        lforge_core::metadata::Document::Pso(inner) => build(inner, &Catalog::new()),
+        lforge_core::metadata::Document::Pmap(inner) => build_pmap(inner, &Catalog::new()),
+        lforge_core::metadata::Document::Rbf0(inner) => build_rbf0(inner),
+        lforge_core::metadata::Document::Odrp(inner) => build_odrp(inner, &Catalog::new()),
+    };
+    println!("build: {:?} rows {}", start.elapsed(), tree.rows.len());
+    for filter in ["", "type", "type 0x004", "opaque", "zzzznotfound"] {
+        let start = std::time::Instant::now();
+        let visible = tree.visible(&HashSet::new(), filter);
+        println!(
+            "filter {filter:?}: {:?} visible {}",
+            start.elapsed(),
+            visible.len()
+        );
+    }
+}
+
+#[test]
+fn a_map_entry_copy_identifies_its_block_and_record() {
+    use lforge_rage9::psin::pso::{
+        MapEntries, MapValue, RecordLink, Resolution, Span, SpanLayout, Target,
+    };
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].value = Value::Map(Box::new(MapValue {
+        span: Span {
+            word: 0x0100_0000_0100,
+            resolution: Resolution::Null,
+            count: 1,
+            capacity: 1,
+            tail: 0,
+            leading: Some(1),
+            layout: SpanLayout::MapLeading,
+        },
+        key_descriptor: 0,
+        value_descriptor: 1,
+        entries: Ok(MapEntries {
+            structure: 0x3333_3333,
+            stride: 16,
+            links: vec![RecordLink {
+                index: 0,
+                target: Target {
+                    block: 2,
+                    record: 5,
+                    offset: 0x40,
+                    structure: 0x3333_3333,
+                },
+                decoded: true,
+            }],
+            available: 1,
+            unavailable: 0,
+        }),
+    }));
+    let tree = build(&document, &Catalog::new());
+    let link = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "[0]" && row.detail.contains("block 2"))
+        .expect("the map entry row");
+    assert!(link.detail.contains("record 5"), "{}", link.detail);
+    assert!(link.detail.contains("0x33333333"), "{}", link.detail);
+    assert!(link.copy.contains("block 2"), "{}", link.copy);
+    assert!(link.copy.contains("record 5"), "{}", link.copy);
+    assert!(link.copy.contains("0x33333333"), "{}", link.copy);
+}
+
 #[test]
 fn issues_are_reported_as_rows() {
     let mut document = document();
@@ -406,6 +490,58 @@ fn an_rbf0_row_copies_a_value_and_finds_it_by_filter() {
         .map(|index| tree.rows[*index].label.as_str())
         .collect();
     assert_eq!(labels, ["document", "screen", "text"]);
+}
+
+/// A text node longer than the detail line may show is still copied whole:
+/// the clipboard is not a rendering.
+#[test]
+fn an_rbf0_text_row_copies_the_whole_text() {
+    fn u16v(value: u16) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+    fn named(name: &[u8]) -> Vec<u8> {
+        let mut bytes = u16v(name.len() as u16);
+        bytes.extend_from_slice(name);
+        bytes
+    }
+    let long = "x".repeat(300);
+    let mut stored = long.as_bytes().to_vec();
+    stored.push(0);
+    let mut body = u16v(0xFFFD);
+    body.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+    body.extend_from_slice(&stored);
+
+    let mut root = u16v(0);
+    root.extend_from_slice(&named(b"screen"));
+    root.extend_from_slice(&[0; 4]);
+    root.extend_from_slice(&u16v(0));
+    root.extend_from_slice(&body);
+    root.extend_from_slice(&u16v(0xFFFF));
+
+    let mut bytes = b"RBF0".to_vec();
+    bytes.extend_from_slice(&u16v(0xFFFB));
+    bytes.extend_from_slice(&u16v(1));
+    bytes.extend_from_slice(&root);
+    let document = rbf::decode(
+        &bytes,
+        &rbf::Limits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("a readable payload");
+    let tree = build_rbf0(&document);
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "text")
+        .expect("the text row");
+    assert_eq!(
+        row.detail.chars().count(),
+        MAX_RBF0_TEXT + 1,
+        "{}",
+        row.detail
+    );
+    assert!(row.detail.ends_with('…'));
+    assert_eq!(row.copy, long);
 }
 
 #[test]
