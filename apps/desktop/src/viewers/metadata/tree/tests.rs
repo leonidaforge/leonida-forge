@@ -544,6 +544,51 @@ fn an_rbf0_text_row_copies_the_whole_text() {
     assert_eq!(row.copy, long);
 }
 
+/// Bytes that are not text are copied whole as well.
+#[test]
+fn an_rbf0_byte_value_copies_every_byte() {
+    fn u16v(value: u16) -> Vec<u8> {
+        value.to_le_bytes().to_vec()
+    }
+    fn named(name: &[u8]) -> Vec<u8> {
+        let mut bytes = u16v(name.len() as u16);
+        bytes.extend_from_slice(name);
+        bytes
+    }
+    let raw = [0xFFu8; 16];
+    let mut attribute = u16v((6u16 << 12) | 1);
+    attribute.extend_from_slice(&named(b"blob"));
+    attribute.extend_from_slice(&u16v(raw.len() as u16));
+    attribute.extend_from_slice(&raw);
+
+    let mut root = u16v(0);
+    root.extend_from_slice(&named(b"screen"));
+    root.extend_from_slice(&[0; 4]);
+    root.extend_from_slice(&u16v(1));
+    root.extend_from_slice(&attribute);
+    root.extend_from_slice(&u16v(0xFFFF));
+
+    let mut bytes = b"RBF0".to_vec();
+    bytes.extend_from_slice(&u16v(0xFFFB));
+    bytes.extend_from_slice(&u16v(1));
+    bytes.extend_from_slice(&root);
+    let document = rbf::decode(
+        &bytes,
+        &rbf::Limits::default(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("a readable payload");
+    let tree = build_rbf0(&document);
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.label == "@blob")
+        .expect("the byte value row");
+    assert!(row.detail.contains("(4 more)"), "{}", row.detail);
+    assert_eq!(row.copy.matches("FF").count(), 16, "{}", row.copy);
+    assert!(!row.copy.contains("more"), "{}", row.copy);
+}
+
 #[test]
 fn an_rbf0_document_that_stopped_reports_it_as_a_warning_row() {
     let mut bytes = rbf0_bytes();
@@ -1112,6 +1157,32 @@ fn an_opaque_value_and_a_wide_bitset_are_rows() {
     assert!(bitset.detail.contains("0, 5"), "{}", bitset.detail);
 }
 
+/// A value wider than the detail line keeps every byte on the clipboard.
+#[test]
+fn a_sixteen_byte_opaque_value_copies_every_byte() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("a structure block");
+    };
+    records[0].fields[0].value = Value::Opaque {
+        code: 0x14,
+        upper: 0,
+        auxiliary: 0,
+        width: 16,
+        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
+        raw: (0u8..16).collect(),
+    };
+    let tree = build(&document, &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.detail.contains("opaque"))
+        .expect("the opaque row");
+    assert!(row.detail.ends_with("(4 more)"), "{}", row.detail);
+    assert!(row.copy.ends_with("0E 0F"), "{}", row.copy);
+    assert!(!row.copy.contains("more"), "{}", row.copy);
+}
+
 #[test]
 fn a_qualified_type_word_is_shown_whole() {
     let mut document = document();
@@ -1354,6 +1425,28 @@ fn a_pmap_opaque_value_keeps_its_exact_bytes() {
     );
     assert!(row.detail.contains("DE AD"), "{}", row.detail);
     assert_eq!(row.tone, Tone::Muted);
+}
+
+#[test]
+fn a_pmap_opaque_value_copies_every_byte() {
+    let mut document = pmap_document();
+    let pmap::Content::Instances { records, .. } = &mut document.blocks[1].content else {
+        panic!("an instance block");
+    };
+    records[0].fields[1].value = pmap::Value::Opaque {
+        width: 16,
+        bytes: (0u8..16).collect(),
+    };
+    records[0].fields[1].extent = 16;
+    let tree = build_pmap(&document, &Catalog::new());
+    let row = tree
+        .rows
+        .iter()
+        .find(|row| row.depth == 3 && row.label == "0x00000002")
+        .expect("the opaque value row");
+    assert!(row.detail.contains("(4 more)"), "{}", row.detail);
+    assert!(row.copy.contains("0E 0F"), "{}", row.copy);
+    assert!(!row.copy.contains("more"), "{}", row.copy);
 }
 
 #[test]

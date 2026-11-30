@@ -200,12 +200,21 @@ fn name_of(names: &Catalog, hash: u32) -> String {
 }
 
 fn bytes_text(bytes: &[u8]) -> String {
+    bytes_text_with(bytes, MAX_BYTES_SHOWN)
+}
+
+/// Every byte as hex, for the copy action.
+fn bytes_full(bytes: &[u8]) -> String {
+    bytes_text_with(bytes, usize::MAX)
+}
+
+fn bytes_text_with(bytes: &[u8], limit: usize) -> String {
     let shown: Vec<String> = bytes
         .iter()
-        .take(MAX_BYTES_SHOWN)
+        .take(limit)
         .map(|byte| format!("{byte:02X}"))
         .collect();
-    let more = bytes.len().saturating_sub(MAX_BYTES_SHOWN);
+    let more = bytes.len().saturating_sub(limit);
     if more == 0 {
         shown.join(" ")
     } else {
@@ -268,6 +277,16 @@ fn reference_text(reference: &Reference) -> (String, Tone) {
 
 /// The detail text of one field value.
 fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
+    value_text_with(value, names, MAX_BYTES_SHOWN)
+}
+
+/// The value text for the copy action: the row's reading, but every byte of a
+/// value the row only samples.
+fn value_copy_text(value: &Value, names: &Catalog) -> String {
+    value_text_with(value, names, usize::MAX).0
+}
+
+fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String, Tone) {
     match value {
         Value::Scalar(scalar) => {
             let text = scalar_text(scalar);
@@ -445,7 +464,10 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
             Ok(value) => (format!("text \"{value}\""), Tone::Accent),
             Err(reason) => (format!("text unread  \u{00B7}  {reason}"), Tone::Warning),
         },
-        Value::TextSlot { raw } => (format!("text slot  {}", bytes_text(raw)), Tone::Warning),
+        Value::TextSlot { raw } => (
+            format!("text slot  {}", bytes_text_with(raw, byte_limit)),
+            Tone::Warning,
+        ),
         Value::Descriptor { code, upper, .. } => (
             format!("element descriptor  \u{00B7}  type 0x{code:04X} upper {upper}"),
             Tone::Muted,
@@ -460,7 +482,7 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
             format!(
                 "type {} not read ({category})  \u{00B7}  {}",
                 type_word(*code, *upper),
-                bytes_text(raw)
+                bytes_text_with(raw, byte_limit)
             ),
             Tone::Warning,
         ),
@@ -476,7 +498,7 @@ fn value_text(value: &Value, names: &Catalog) -> (String, Tone) {
                 "type {} opaque, {width} B ({})  \u{00B7}  {}",
                 type_word(*code, *upper),
                 evidence.name(),
-                bytes_text(raw)
+                bytes_text_with(raw, byte_limit)
             ),
             Tone::Warning,
         ),
@@ -844,8 +866,8 @@ impl<'a> Walker<'a> {
             }
             Content::Pool { entries, .. } => {
                 for (index, entry) in entries.iter().take(MAX_CHILDREN).enumerate() {
-                    let (text, tone) = match entry {
-                        PoolEntry::Text(text) => (format!("\"{text}\""), Tone::Normal),
+                    let (text, tone, full) = match entry {
+                        PoolEntry::Text(text) => (format!("\"{text}\""), Tone::Normal, None),
                         PoolEntry::Hash32(value) => (
                             format!("{}{}", hash32(*value), name_of(self.names, *value)),
                             if self.names.resolves(*value) {
@@ -853,18 +875,24 @@ impl<'a> Walker<'a> {
                             } else {
                                 Tone::Muted
                             },
+                            None,
                         ),
                         PoolEntry::Reference(word) | PoolEntry::Word64(word) => {
-                            (hash64(*word), Tone::Muted)
+                            (hash64(*word), Tone::Muted, None)
                         }
-                        PoolEntry::Bytes(bytes) => (bytes_text(bytes), Tone::Warning),
-                        PoolEntry::Word32(word) => (format!("0x{word:08X}"), Tone::Muted),
-                        PoolEntry::Word128(bytes) => (bytes_text(bytes), Tone::Muted),
+                        PoolEntry::Bytes(bytes) => {
+                            (bytes_text(bytes), Tone::Warning, Some(bytes_full(bytes)))
+                        }
+                        PoolEntry::Word32(word) => (format!("0x{word:08X}"), Tone::Muted, None),
+                        PoolEntry::Word128(bytes) => {
+                            (bytes_text(bytes), Tone::Muted, Some(bytes_full(bytes)))
+                        }
                     };
+                    let copy = full.unwrap_or_else(|| text.clone());
                     self.push(Row {
                         depth: base,
                         label: format!("[{index}]"),
-                        copy: text.clone(),
+                        copy,
                         detail: text,
                         expandable: false,
                         tone,
@@ -909,7 +937,7 @@ impl<'a> Walker<'a> {
                     self.push(Row {
                         depth: base,
                         label: format!("[{index}]"),
-                        copy: text.clone(),
+                        copy: bytes_full(chunk),
                         detail: text,
                         expandable: false,
                         tone: Tone::Muted,
@@ -991,10 +1019,12 @@ impl<'a> Walker<'a> {
             field_label(&field.field, self.names)
         };
         let (text, tone) = value_text(&field.value, self.names);
+        // The detail shortens a sampled value; the clipboard does not.
+        let copy = format!("{label} = {}", value_copy_text(&field.value, self.names));
         let expandable = self.has_children(&field.value);
         self.push(Row {
             depth,
-            copy: format!("{label} = {text}"),
+            copy,
             label,
             detail: text,
             expandable,
@@ -1093,7 +1123,7 @@ impl<'a> Walker<'a> {
                         self.push(Row {
                             depth: depth + 1,
                             label: format!("[{index}]"),
-                            copy: text.clone(),
+                            copy: bytes_full(chunk),
                             detail: text,
                             expandable: false,
                             tone: Tone::Muted,
@@ -1732,7 +1762,16 @@ impl<'a> Rbf0Walker<'a> {
     fn copy_text(&self, value: &rbf::Value, detail: &str) -> String {
         match value.text() {
             Some((text, _)) => text.to_string(),
-            None => detail.to_string(),
+            // Bytes that are not text are still the value: copy all of them.
+            None => match value {
+                rbf::Value::Bytes {
+                    bytes, declared, ..
+                } if bytes.len() == *declared => format!(
+                    "{declared} bytes, not text  \u{00B7}  {}",
+                    bytes_full(bytes)
+                ),
+                _ => detail.to_string(),
+            },
         }
     }
 }
@@ -1860,6 +1899,15 @@ fn pmap_field_label(field: &pmap::Field, names: &Catalog) -> String {
 
 /// The text of one `PMAP` value, with the reading its kind establishes.
 fn pmap_value_text(value: &pmap::Value, names: &Catalog) -> (String, Tone) {
+    pmap_value_text_with(value, names, MAX_BYTES_SHOWN)
+}
+
+/// The `PMAP` value text for the copy action: every byte of a sampled value.
+fn pmap_value_copy_text(value: &pmap::Value, names: &Catalog) -> String {
+    pmap_value_text_with(value, names, usize::MAX).0
+}
+
+fn pmap_value_text_with(value: &pmap::Value, names: &Catalog, byte_limit: usize) -> (String, Tone) {
     match value {
         pmap::Value::Bool(flag) => (flag.to_string(), Tone::Normal),
         pmap::Value::Hash32(hash) => (
@@ -1890,14 +1938,14 @@ fn pmap_value_text(value: &pmap::Value, names: &Catalog) -> (String, Tone) {
         pmap::Value::Opaque { width, bytes } => (
             format!(
                 "{width} B  \u{00B7}  {}  \u{00B7}  value not established",
-                bytes_text(bytes)
+                bytes_text_with(bytes, byte_limit)
             ),
             Tone::Muted,
         ),
         pmap::Value::Partial { width, bytes } => (
             format!(
                 "{width} B  \u{00B7}  {}  \u{00B7}  the record ends before the field",
-                bytes_text(bytes)
+                bytes_text_with(bytes, byte_limit)
             ),
             Tone::Warning,
         ),
@@ -2077,9 +2125,14 @@ impl Walker<'_> {
         for field in &record.fields {
             let label = pmap_field_label(&field.field, self.names);
             let (text, tone) = pmap_value_text(&field.value, self.names);
+            // The detail shortens a sampled value; the clipboard does not.
+            let copy = format!(
+                "{label} = {}",
+                pmap_value_copy_text(&field.value, self.names)
+            );
             self.push(Row {
                 depth: depth + 1,
-                copy: format!("{label} = {text}"),
+                copy,
                 label,
                 detail: format!("{text}  \u{00B7}  {} B", field.extent),
                 expandable: false,
