@@ -1115,17 +1115,22 @@ impl<'a> Walker<'a> {
             Value::Map(map) => {
                 if let Ok(entries) = &map.entries {
                     for (index, link) in entries.links.iter().take(MAX_CHILDREN).enumerate() {
+                        // A map entry is the link, not the structure it points
+                        // at: the target block and record are what identifies
+                        // it, so the detail and the copy both carry them.
+                        let text = format!(
+                            "block {} record {} of {}{} at offset {}",
+                            link.target.block,
+                            link.target.record,
+                            hash32(link.target.structure),
+                            name_of(self.names, link.target.structure),
+                            link.target.offset
+                        );
                         self.push(Row {
                             depth: depth + 1,
                             label: format!("[{index}]"),
-                            detail: format!(
-                                "record {} of {}{} at offset {}",
-                                link.target.record,
-                                hash32(link.target.structure),
-                                name_of(self.names, link.target.structure),
-                                link.target.offset
-                            ),
-                            copy: format!("0x{:08X}", link.target.structure),
+                            detail: text.clone(),
+                            copy: format!("[{index}]  {text}"),
                             expandable: false,
                             tone: Tone::Muted,
                         });
@@ -1599,10 +1604,11 @@ impl<'a> Rbf0Walker<'a> {
             shown += 1;
             let name = self.name(attribute.index);
             let (detail, tone) = self.value_text(&attribute.value);
+            let copy = self.copy_text(&attribute.value, &detail);
             if !self.push(Row {
                 depth: depth + 1,
                 label: format!("@{name}"),
-                copy: format!("@{name} = {detail}"),
+                copy: format!("@{name} = {copy}"),
                 detail,
                 expandable: false,
                 tone,
@@ -1620,10 +1626,11 @@ impl<'a> Rbf0Walker<'a> {
                 rbf::Node::Field(field) => {
                     let name = self.name(field.index);
                     let (detail, tone) = self.value_text(&field.value);
+                    let copy = self.copy_text(&field.value, &detail);
                     if !self.push(Row {
                         depth: depth + 1,
                         label: name.clone(),
-                        copy: format!("{name} = {detail}"),
+                        copy: format!("{name} = {copy}"),
                         detail,
                         expandable: false,
                         tone,
@@ -1632,25 +1639,29 @@ impl<'a> Rbf0Walker<'a> {
                     }
                 }
                 rbf::Node::Text(text) => {
-                    let (detail, tone) = match text.text() {
+                    let (detail, tone, copy) = match text.text() {
                         Some((value, _)) => {
                             let mut shown: String = value.chars().take(MAX_RBF0_TEXT).collect();
                             if value.chars().count() > MAX_RBF0_TEXT {
                                 shown.push('…');
                             }
-                            (shown, Tone::Normal)
+                            (shown, Tone::Normal, value.to_string())
                         }
                         // Bytes the read budget dropped are not the same as
                         // bytes that are not text.
                         None if text.bytes.len() < text.declared => {
-                            (format!("{} bytes, not kept", text.declared), Tone::Warning)
+                            let detail = format!("{} bytes, not kept", text.declared);
+                            (detail.clone(), Tone::Warning, detail)
                         }
-                        None => (format!("{} bytes, not text", text.declared), Tone::Warning),
+                        None => {
+                            let detail = format!("{} bytes, not text", text.declared);
+                            (detail.clone(), Tone::Warning, detail)
+                        }
                     };
                     if !self.push(Row {
                         depth: depth + 1,
                         label: "text".to_string(),
-                        copy: detail.clone(),
+                        copy,
                         detail,
                         expandable: false,
                         tone,
@@ -1713,6 +1724,15 @@ impl<'a> Rbf0Walker<'a> {
                 Tone::Muted,
             ),
             rbf::Value::Fixed { bytes, .. } => (bytes_text(bytes), Tone::Warning),
+        }
+    }
+
+    /// The whole text a value establishes, for the copy action. The detail
+    /// line shortens a long value; the clipboard must not.
+    fn copy_text(&self, value: &rbf::Value, detail: &str) -> String {
+        match value.text() {
+            Some((text, _)) => text.to_string(),
+            None => detail.to_string(),
         }
     }
 }
