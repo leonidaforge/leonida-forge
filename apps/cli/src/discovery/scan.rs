@@ -25,6 +25,9 @@ pub struct ScanLimits {
     pub max_document_bytes: u64,
     /// Largest payload read whole so its decoded structures can be read.
     pub max_structured_bytes: u64,
+    /// Collect hashes and nothing else. No string is extracted, so the bytes
+    /// of a payload the decoders do not recognise are never scanned.
+    pub hashes_only: bool,
     pub max_strings: usize,
     pub min_len: usize,
     pub max_len: usize,
@@ -35,6 +38,7 @@ impl Default for ScanLimits {
         Self {
             max_document_bytes: 64 * 1024 * 1024,
             max_structured_bytes: 64 * 1024 * 1024,
+            hashes_only: false,
             max_strings: 100_000,
             min_len: 4,
             max_len: 512,
@@ -146,6 +150,62 @@ pub fn scan_input(
     // positions can be read from the parsed structure instead of guessed from
     // its bytes. Payloads past the limit are streamed and say so.
     let structured_fits = declared <= limits.max_structured_bytes;
+    if limits.hashes_only && !kind.is_structural() {
+        // Only a payload a decoder reads can carry hashes. The rest is bytes,
+        // and bytes are somebody else's phase.
+        if !structured_fits {
+            return Ok(Outcome {
+                format: kind.name().to_string(),
+                strings: 0,
+                hashes: 0,
+                rejected: 0,
+                excluded_short: 0,
+                bytes: 0,
+                extract_seconds: 0.0,
+                persist_seconds: 0.0,
+                stage: Some("limit"),
+                reason: Some(format!(
+                    "the payload is {declared} bytes, past the {} byte structured read limit; \
+                     its hash positions were not read",
+                    limits.max_structured_bytes
+                )),
+            });
+        }
+        let document = read_whole(input, prefix, limits.max_structured_bytes, cancel)
+            .map_err(|err| ("decoding", err))?;
+        let bytes = document.len() as u64;
+        let extracting = std::time::Instant::now();
+        let structured = structured::hashes(&document, chunks);
+        let built: Vec<NewHash> = structured
+            .hashes
+            .into_iter()
+            .chain(extra.iter().cloned())
+            .collect();
+        let extract_seconds = extracting.elapsed().as_secs_f64();
+        let hashes = built.len() as u64;
+        let persisting = std::time::Instant::now();
+        persist_candidates(store, entry, kind, &[], &built).map_err(|err| ("storage", err))?;
+        let persist_seconds = persisting.elapsed().as_secs_f64();
+        let (stage, reason) = match structured.reason {
+            Some(err) => (
+                Some("warning"),
+                Some(format!("the payload's structures were not read: {err}")),
+            ),
+            None => (None, None),
+        };
+        return Ok(Outcome {
+            format: structured.format.unwrap_or(kind.name()).to_string(),
+            strings: 0,
+            hashes,
+            rejected: 0,
+            excluded_short: 0,
+            bytes,
+            extract_seconds,
+            persist_seconds,
+            stage,
+            reason,
+        });
+    }
     if !kind.is_structural() && structured_fits {
         return read_whole(input, prefix, limits.max_structured_bytes, cancel)
             .map_err(|err| ("decoding", err))
@@ -188,7 +248,12 @@ pub fn scan_input(
             .collect();
         let hashes = built.len() as u64;
         let persisting = std::time::Instant::now();
-        let strings = persist_candidates(store, entry, kind, &extracted.candidates, &built)
+        let candidates: &[extract::Candidate] = if limits.hashes_only {
+            &[]
+        } else {
+            &extracted.candidates
+        };
+        let strings = persist_candidates(store, entry, kind, candidates, &built)
             .map_err(|err| ("storage", err))?;
         let persist_seconds = persisting.elapsed().as_secs_f64();
         let (stage, reason) = if extracted.parsed {

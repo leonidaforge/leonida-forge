@@ -77,6 +77,12 @@ pub fn hashes(document: &[u8], chunks: Option<&ChunkTable>) -> Found {
             hashes: Vec::new(),
             reason: None,
         },
+        // The PMAP family carries page maps, not identifiers.
+        Document::Pmap(_) => Found {
+            format: Some("pmap"),
+            hashes: Vec::new(),
+            reason: None,
+        },
     }
 }
 

@@ -77,6 +77,9 @@ pub enum Command {
         /// Largest payload read whole so its decoded structures can be read
         #[arg(long, default_value_t = 64 * 1024 * 1024)]
         max_structured_bytes: u64,
+        /// Collect hashes only, without scanning a single string
+        #[arg(long)]
+        hashes_only: bool,
         #[arg(long, default_value_t = 100_000)]
         max_strings: usize,
         /// Print the final summary as JSON
@@ -270,6 +273,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             max_entry_bytes,
             max_document_bytes,
             max_structured_bytes,
+            hashes_only,
             max_strings,
             json,
         } => scan(
@@ -289,6 +293,7 @@ fn dispatch(command: Command) -> Result<(), Failure> {
                 scan: scan::ScanLimits {
                     max_document_bytes,
                     max_structured_bytes,
+                    hashes_only,
                     max_strings,
                     ..scan::ScanLimits::default()
                 },

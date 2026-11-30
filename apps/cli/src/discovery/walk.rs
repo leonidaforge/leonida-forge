@@ -305,8 +305,12 @@ impl<'a> Walker<'a> {
                     status::COMPLETE
                 };
                 // The archive is complete only once its findings are durable.
+                // Matching is skipped when only hashes were collected: there is
+                // no candidate to join against yet.
                 self.store.flush()?;
-                self.store.reconcile()?;
+                if !self.limits.scan.hashes_only {
+                    self.store.reconcile()?;
+                }
                 self.store.finish_archive(id, state, None, entries, bytes)?;
                 self.progress.archives_completed += 1;
                 if let Err(err) = fs::remove_dir_all(&temp_dir) {
