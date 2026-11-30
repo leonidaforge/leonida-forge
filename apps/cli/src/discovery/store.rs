@@ -665,10 +665,10 @@ struct FoundMatch {
 }
 
 /// The most texts, text bytes, occurrences and hashes one write holds.
-const BATCH_TEXTS: usize = 20_000;
-const BATCH_BYTES: usize = 8 * 1024 * 1024;
-const BATCH_OCCURRENCES: usize = 60_000;
-const BATCH_HASHES: usize = 8_000;
+const BATCH_TEXTS: usize = 100_000;
+const BATCH_BYTES: usize = 32 * 1024 * 1024;
+const BATCH_OCCURRENCES: usize = 400_000;
+const BATCH_HASHES: usize = 100_000;
 
 /// The most the write-ahead log may keep on disk once a checkpoint resets it.
 ///
