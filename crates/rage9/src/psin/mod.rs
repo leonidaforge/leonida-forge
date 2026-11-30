@@ -12,6 +12,7 @@
 //! `LSCH` family also carries a self-describing schema and instance data,
 //! which [`pso`] decodes into typed structures, arrays, maps and references.
 
+pub mod pmap;
 pub mod pso;
 
 #[cfg(test)]

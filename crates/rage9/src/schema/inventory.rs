@@ -321,6 +321,48 @@ impl Inventory {
         }
     }
 
+    /// Collects every identifier a `PMAP` document stores.
+    ///
+    /// The document keys its schema by type id and hashes its field names in
+    /// the same domain as the `LSCH` family, so the categories are the same: a
+    /// type id is a structure or an enumeration, a field name a field, and an
+    /// enumeration member name an enum member. A field's `reference` is also a
+    /// type id, so it counts as a reference only when this document defines it.
+    pub fn collect_pmap(&mut self, document: &crate::psin::pmap::Document, resource: Option<u32>) {
+        self.documents += 1;
+        let structure_ids = unique_names(document.structures().map(|(entry, _)| entry.id));
+        let enum_ids = unique_names(document.enumerations().map(|(entry, _)| entry.id));
+        for (entry, structure) in document.structures() {
+            self.record_definition(entry.id, Category::Structure, None, resource);
+            for field in &structure.fields {
+                if !field.is_descriptor() {
+                    self.record(field.name, Category::Field, Some(entry.id), resource);
+                }
+                if structure_ids.contains(&field.reference) {
+                    self.record(
+                        field.reference,
+                        Category::StructureReference,
+                        Some(entry.id),
+                        resource,
+                    );
+                } else if enum_ids.contains(&field.reference) {
+                    self.record(
+                        field.reference,
+                        Category::EnumerationReference,
+                        Some(entry.id),
+                        resource,
+                    );
+                }
+            }
+        }
+        for (entry, enumeration) in document.enumerations() {
+            self.record_definition(entry.id, Category::Enumeration, None, resource);
+            for member in &enumeration.members {
+                self.record(member.name, Category::EnumMember, Some(entry.id), resource);
+            }
+        }
+    }
+
     fn collect_field(
         &mut self,
         field: &Field,
@@ -630,5 +672,85 @@ mod tests {
         assert_eq!(inventory.generated(), 34_004);
         assert_eq!(inventory.generated_range(), Some((0x100, 0x120)));
         assert!(inventory.truncated());
+    }
+
+    /// A `PMAP` document whose field refers to a type the same document
+    /// defines, and to one it does not.
+    fn pmap_document() -> crate::psin::pmap::Document {
+        use crate::psin::pmap;
+        pmap::Document {
+            mode: 3,
+            second: 0,
+            types: vec![
+                pmap::TypeEntry {
+                    id: 0x0010_0000,
+                    signature: 0,
+                    definition: pmap::Definition::Structure(pmap::Structure {
+                        subtype: 0,
+                        size: 8,
+                        fields: vec![
+                            pmap::Field {
+                                reference: 0x2000_0000,
+                                name: 0xAAAA_0001,
+                                kind: 0x0B,
+                                qualifier: 7,
+                                offset: 0,
+                            },
+                            pmap::Field {
+                                reference: 0x0000_0100,
+                                name: 0x100,
+                                kind: 0x00,
+                                qualifier: 0,
+                                offset: 4,
+                            },
+                            pmap::Field {
+                                reference: 0x3000_0000,
+                                name: 0xAAAA_0002,
+                                kind: 0x0B,
+                                qualifier: 7,
+                                offset: 6,
+                            },
+                        ],
+                        trailer: 0,
+                    }),
+                },
+                pmap::TypeEntry {
+                    id: 0x2000_0000,
+                    signature: 0,
+                    definition: pmap::Definition::Enumeration(pmap::Enumeration {
+                        subtype: 0,
+                        members: vec![pmap::EnumMember {
+                            name: 0xBBBB_0001,
+                            value: 1,
+                        }],
+                    }),
+                },
+            ],
+            blocks: Vec::new(),
+            identifiers: Vec::new(),
+            truncated: false,
+            issues: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_pmap_document_contributes_the_same_categories() {
+        let mut inventory = Inventory::new();
+        inventory.collect_pmap(&pmap_document(), Some(0));
+        assert_eq!(inventory.documents(), 1);
+        let has = |hash: u32, category: Category| {
+            inventory
+                .get(hash)
+                .is_some_and(|identifier| identifier.categories.contains_key(&category))
+        };
+        assert!(has(0x0010_0000, Category::Structure));
+        assert!(has(0x2000_0000, Category::Enumeration));
+        assert!(has(0xAAAA_0001, Category::Field));
+        assert!(has(0xBBBB_0001, Category::EnumMember));
+        // The descriptor field carries no identifier of its own.
+        assert!(!inventory.contains(0x100));
+        // A reference to a type defined here counts; one that is not does not.
+        assert!(has(0x2000_0000, Category::EnumerationReference));
+        assert!(!inventory.contains(0x3000_0000));
     }
 }
