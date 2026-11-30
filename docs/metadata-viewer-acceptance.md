@@ -14,18 +14,18 @@ rendering, interaction and lifetime.
 
 | Item | Value |
 | ---- | ----- |
-| Branch | `feat/metadata-viewer-acceptance`, from `main` `65d9d62` |
-| Head at the run | `7e1dcd2`, plus the acceptance-document commit |
-| Worktree | `E:\source\leonidaforge\worktrees\metadata-viewer-acceptance\leonida-forge` |
-| Target directory | `E:\source\leonidaforge\build\metadata-viewer-acceptance` |
-| Game root | `D:\GTA VI`, read only |
-| Executable | `D:\GTA VI\game_scarlett_master.exe` |
-| Screen resolution | 1920 x 1080 (also exercised at the 720 x 420 minimum) |
+| Branch | `feat/metadata-viewer-acceptance`, based on `main` `65d9d62` |
+| Graphical run | `7e1dcd2` |
+| Review corrections | `b9a6313` (clipboard), `7d9c41a` (filter equivalence) |
+| Builds | workspace debug and release binaries |
+| Game installation | configured in the application, read only |
+| Executable | the installation's `game_scarlett_master.exe` |
+| Machine | Windows 11 Pro build 26300, NVIDIA GeForce RTX 4070 Ti, 1920 x 1080 (also exercised at the 720 x 420 minimum) |
 
 The game installation was not written to. No resource was extracted into the
 repositories, and no screenshot containing game content was committed. The
-screenshots and the exported documents used during the run live under
-`C:\research\viewer-acceptance`, outside version control.
+screenshots and the exported documents used during the run were kept outside the
+repository.
 
 ## Evidence classes
 
@@ -152,8 +152,8 @@ and the first viewport contained document rows.
 The row list keeps its height because it sits in a flex column that takes the
 space between the toolbar and the status bar; the wrapper comment states why.
 `content_area` has unit tests for the loading, failed, empty and filtered-empty
-states, so a regression to an unexplained blank area fails a test rather than a
-review.
+states. The layout itself has no automated test, so the flex column was re-read
+in every window of this run.
 
 ## Expansion and collapse
 
@@ -209,6 +209,10 @@ Responsiveness, measured from the key event to the first repainted frame:
 Before the correction the same scan took 15.1 s per filter change in a debug
 build and the window stopped responding while twenty keystrokes queued.
 
+The one-pass filter is compared with the scan it replaced: on every metadata
+form's synthetic tree, and on the real 200,000-row document when
+`LF_TEST_METADATA_BLOB` is set (`the_one_pass_filter_matches_the_scan_it_replaced`).
+
 ## Keyboard navigation
 
 Keys were sent to a window that owned the foreground, and the resulting row was
@@ -224,14 +228,15 @@ read from the clipboard.
 | Escape | no action; the viewer does not assign one | Interaction |
 | Ctrl+C | copies the selected row | Interaction |
 
-While the filter has focus, Down, Up, Page Up, Page Down, Left, Right and Ctrl+C
-still reach the tree; Home and End stay with the filter and move its caret.
+While the filter has focus, Down, Up, Page Up, Page Down and Ctrl+C reach the
+tree; Left, Right, Home and End stay with the filter and move its caret.
 Clicking a row moves the focus to the tree.
 
 ## Clipboard
 
-The clipboard was read after each copy. The text is what the row shows, with the
-stored identifier kept.
+The clipboard was read after each copy. The text is the row's value with its
+stored identifier; where the detail line shortens a sampled value, the copy does
+not.
 
 | Row | Copied text | Evidence |
 | --- | ----------- | -------- |
@@ -243,11 +248,17 @@ stored identifier kept.
 | Map entry | `[0]  block 38 record 0 of 0x00000101 at offset 0` | Interaction |
 | Bitset | the row detail: every set bit index and the kept byte count; copied by the same `label = detail` path that was verified on the other value rows | Rendered, Interaction (other value rows) |
 | RBF0 text | the stored text, unshortened | Unit: `an_rbf0_text_row_copies_the_whole_text` |
+| Sampled value (16 B) | every byte, while the detail line keeps `… (4 more)` | Unit: `a_sixteen_byte_opaque_value_copies_every_byte`, `a_pmap_opaque_value_copies_every_byte`, `an_rbf0_byte_value_copies_every_byte` |
 
 A candidate name is copied beside its hash, never instead of it. An ambiguous
 hash copies `ambiguous (N candidates)`, not one spelling. A wide bit set copies
 its set bits and the byte count, so the low 64 bits are never presented as the
-whole set.
+whole set. A value the row only samples — an opaque field, a kept array element,
+a pool entry, an RBF0 byte value — is copied whole; the shortened detail stays a
+rendering concern.
+
+The clipboard never carries more than one row. A row's copy is built when the
+row is built, so copying does not decode, re-read or serialize the document.
 
 ## Partial, failed and opaque documents
 
@@ -325,8 +336,9 @@ Explorer's index of `data.rpf`, not a demonstrated leak.
 | Filtering a 200,000-row document took 15 s per keystroke and the window stopped responding | one-pass ancestor marking and an allocation-free ASCII fold | `4e8454f` |
 | A map-entry copy kept only the structure hash | the copy carries the target block, record, structure and offset | `6fcba47` |
 | An RBF0 text row copied the shortened detail line | the copy is the stored text | `6fcba47` |
+| A value the row samples copied only its first 12 bytes | the copy carries every byte; the detail keeps its marker | `b9a6313` |
 
-Regression tests were added in `7e1dcd2`:
+Regression tests were added in `7e1dcd2`, `b9a6313` and `7d9c41a`:
 
 | Test | Covers |
 | ---- | ------ |
@@ -334,7 +346,11 @@ Regression tests were added in `7e1dcd2`:
 | `a_selection_beyond_the_shown_rows_moves_inside_them` | the clamp |
 | `a_map_entry_copy_identifies_its_block_and_record` | the map-entry copy |
 | `an_rbf0_text_row_copies_the_whole_text` | the RBF0 text copy |
-| `profile_large_document_filter` (ignored, `LF_TEST_METADATA_BLOB`) | row build and filter cost on a real 200,000-row document |
+| `a_sixteen_byte_opaque_value_copies_every_byte` | a PSIN sampled value |
+| `a_pmap_opaque_value_copies_every_byte` | a PMAP sampled value |
+| `an_rbf0_byte_value_copies_every_byte` | an RBF0 byte value |
+| `the_one_pass_filter_matches_the_scan_it_replaced` | the one-pass filter on every form |
+| `profile_large_document_filter` (ignored, `LF_TEST_METADATA_BLOB`) | row build and filter cost, and the same equivalence on a real 200,000-row document |
 
 ## Regression validation
 
@@ -360,8 +376,9 @@ environment variable; none failed, and none were skipped silently.
 - A link row identifies its target but does not navigate to it.
 - Alternative candidate names and candidate provenance are not inspectable in
   the viewer; an ambiguous hash shows its candidate count only.
-- While the filter has focus, Home and End move the filter caret rather than the
-  tree selection.
+- While the filter has focus, Left, Right, Home and End move the filter caret
+  rather than the tree selection; Down, Up, Page Up, Page Down and Ctrl+C reach
+  the tree.
 - Row and decoder limits were left as they are. A document that exceeds the row
   cap is marked `row limit reached` rather than shown in full.
 - The document export path can produce very large JSON for large `LSCH` and
@@ -372,6 +389,6 @@ environment variable; none failed, and none were skipped silently.
 Graphical acceptance is complete for the four metadata forms on the tested
 revision: every resource in the matrix was opened in a real window, its content
 was read from rendered frames, and the interactions listed above were performed
-with real input. Six defects were corrected with regression tests.
+with real input. Seven defects were corrected with regression tests.
 
 The branch is not merged into `main`, and nothing was pushed.
