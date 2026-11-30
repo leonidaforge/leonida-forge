@@ -394,6 +394,9 @@ walk through the explorer: if the peacock still opens as a model, the model
 route is intact; if the two `.zmt` rows open as metadata, that route is intact
 too.
 
+The four metadata forms and the viewer's interactions are covered in
+[metadata-viewer-acceptance.md](metadata-viewer-acceptance.md).
+
 ## Correction to the previous handoff
 
 The earlier selector list gave `levels.rpf!5!0` for the four-member dictionary.
