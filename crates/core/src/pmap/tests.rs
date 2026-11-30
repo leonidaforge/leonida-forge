@@ -274,3 +274,107 @@ fn the_schema_identifier_is_the_module_constant() {
     // The metadata API must publish the same identifier the views write.
     assert_eq!(crate::metadata::PMAP_SCHEMA, SCHEMA);
 }
+
+#[test]
+fn the_record_count_states_the_stored_total_and_the_decoded_count() {
+    let mut document = document();
+    let Content::Instances { total, records, .. } = &mut document.blocks[1].content else {
+        panic!("the second block holds records");
+    };
+    // Two records stated, one decoded: a budget cut.
+    *total = 2;
+    assert_eq!(records.len(), 1);
+    document.truncated = true;
+    let counts = counts(&document);
+    assert_eq!(counts.records, 2);
+    assert_eq!(counts.records_decoded, 1);
+    let value = document_json(&document, &Catalog::new(), 0);
+    assert_eq!(value["counts"]["records"], 2u64);
+    assert_eq!(value["counts"]["recordsDecoded"], 1u64);
+    assert_eq!(value["blocks"][1]["records"], 2u64);
+    assert_eq!(value["blocks"][1]["decoded"], 1u64);
+}
+
+#[test]
+fn a_partial_value_is_counted_apart_from_an_opaque_one() {
+    let mut document = document();
+    let Content::Instances { records, .. } = &mut document.blocks[1].content else {
+        panic!("the second block holds records");
+    };
+    records[0].fields[3].value = Value::Partial {
+        width: 0,
+        bytes: Vec::new(),
+    };
+    document.truncated = true;
+    let counts = counts(&document);
+    assert_eq!(counts.partial_values, 1);
+    // The opaque value is the one the fixture already holds.
+    assert_eq!(counts.opaque_values, 1);
+    let value = document_json(&document, &Catalog::new(), 0);
+    assert_eq!(value["counts"]["partialValues"], 1u64);
+}
+
+#[test]
+fn an_unread_block_is_counted_and_stays_opaque() {
+    let mut document = document();
+    document.blocks.push(BlockContent {
+        block: Block {
+            index: 3,
+            id: 7,
+            offset: 0x48,
+            len: 4,
+        },
+        content: Content::Opaque { reason: None },
+    });
+    let counts = counts(&document);
+    assert_eq!(counts.unread_blocks, 1);
+    let value = document_json(&document, &Catalog::new(), usize::MAX);
+    assert_eq!(value["counts"]["unreadBlocks"], 1u64);
+    assert_eq!(value["blocks"][2]["content"], "opaque");
+}
+
+#[test]
+fn the_xml_view_escapes_a_text_once() {
+    let mut document = document();
+    let Content::Names(entries) = &mut document.blocks[0].content else {
+        panic!("the first block is the name table");
+    };
+    entries[0].text = Ok("A&B<C".to_string());
+    let Content::Instances { records, .. } = &mut document.blocks[1].content else {
+        panic!("the second block holds records");
+    };
+    records[0].fields[2].value = Value::Text("x&y".to_string());
+    let text = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
+    assert!(text.contains("text=\"A&amp;B&lt;C\""), "{text}");
+    assert!(text.contains("value=\"x&amp;y\""), "{text}");
+    // One escaping pass, never two.
+    assert!(!text.contains("&amp;amp;"), "{text}");
+}
+
+#[test]
+fn the_xml_view_states_the_limitations_and_the_name_count() {
+    let text = document_xml(&document(), &Catalog::new(), 0, &[]);
+    assert!(text.contains("<names indexed=\"0\""));
+    assert!(text.contains("<limitations>"));
+    assert_eq!(
+        text.matches("<limitation>").count(),
+        document_json(&document(), &Catalog::new(), 0)["limitations"]
+            .as_array()
+            .expect("a limitation list")
+            .len()
+    );
+}
+
+#[test]
+fn the_name_table_is_written_whenever_a_sample_is_requested() {
+    // The name block comes after the instance block, so a name table gated on
+    // the instance counter would vanish at a sample of one.
+    let mut document = document();
+    document.blocks.swap(0, 1);
+    let sampled = document_json(&document, &Catalog::new(), 1);
+    assert_eq!(sampled["blocks"][0]["content"], "instances");
+    assert!(sampled["blocks"][0].get("recordsWritten").is_some());
+    assert!(sampled["blocks"][1].get("strings").is_some());
+    let text = document_xml(&document, &Catalog::new(), 1, &[]);
+    assert!(text.contains("<string "), "{text}");
+}

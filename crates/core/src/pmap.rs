@@ -26,6 +26,16 @@ use crate::pso::{attribute, escape, hash32, name_attributes, named};
 /// value model — so it states its own identifier.
 pub const SCHEMA: &str = "leonida-forge.pmap-document/1";
 
+/// What neither view can state as decoded. Both views write every one, so a
+/// reader of either cannot think a limitation applies to only one document
+/// form.
+const LIMITATIONS: [&str; 4] = [
+    "a type id and a field name stay the 32-bit hashes the document stores; no candidate replaces one",
+    "a field whose representation the population did not establish keeps its kind and its exact bytes",
+    "name references resolve only into the document's own name table (block 1)",
+    "a record whose block length is not a whole number of records is reported, not decoded",
+];
+
 /// The counts a status line and the JSON body report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counts {
@@ -36,14 +46,21 @@ pub struct Counts {
     pub enum_members: usize,
     pub blocks: usize,
     pub instance_blocks: usize,
+    /// Records the instance blocks state, whether or not each was decoded.
     pub records: usize,
+    /// Records the decoder read.
+    pub records_decoded: usize,
     pub interpreted_values: usize,
     pub opaque_values: usize,
+    /// Fields whose schema places them outside their record.
+    pub partial_values: usize,
     pub name_references_resolved: usize,
     pub name_references_unresolved: usize,
     pub name_entries: usize,
     pub identifier_tables: usize,
     pub identifier_entries: usize,
+    /// Blocks whose id has no decoded grammar here.
+    pub unread_blocks: usize,
 }
 
 /// Computes the counts of `document`.
@@ -69,6 +86,14 @@ pub fn counts(document: &Document) -> Counts {
         .flat_map(|identifiers| identifiers.tables.iter())
         .map(|table| table.entries.len())
         .sum();
+    let records = document
+        .blocks
+        .iter()
+        .map(|block| match &block.content {
+            Content::Instances { total, .. } => *total as usize,
+            _ => 0,
+        })
+        .sum();
     Counts {
         types: document.types.len(),
         structures: document.structure_count(),
@@ -77,20 +102,24 @@ pub fn counts(document: &Document) -> Counts {
         enum_members: document.enum_member_count(),
         blocks: document.blocks.len(),
         instance_blocks: document.instance_blocks(),
-        records: document.record_count(),
+        records,
+        records_decoded: document.record_count(),
         interpreted_values: interpreted,
         opaque_values: opaque,
+        partial_values: document.partial_value_count(),
         name_references_resolved: resolved,
         name_references_unresolved: unresolved,
         name_entries,
         identifier_tables,
         identifier_entries,
+        unread_blocks: document.unread_blocks(),
     }
 }
 
 /// The document as JSON. `sample` is the number of instance blocks whose
 /// records are written in full; every other block states its record count and
-/// the number it decoded.
+/// the number it decoded. The name table is written whenever `sample` is
+/// non-zero, because no part of it is an instance record.
 pub fn document_json(document: &Document, names: &Catalog, sample: usize) -> Json {
     let counts = counts(document);
     let types: Vec<Json> = document
@@ -109,7 +138,7 @@ pub fn document_json(document: &Document, names: &Catalog, sample: usize) -> Jso
                     instance_seen += 1;
                     write
                 }
-                Content::Names(_) => instance_seen < sample,
+                Content::Names(_) => sample > 0,
                 Content::Opaque { .. } => false,
             };
             block_json(block, names, full)
@@ -147,12 +176,7 @@ pub fn document_json(document: &Document, names: &Catalog, sample: usize) -> Jso
             "indexed": names.len(),
             "note": "candidates come from the caller's name table; the stored hash stays the identity",
         },
-        "limitations": [
-            "a type id and a field name stay the 32-bit hashes the document stores; no candidate replaces one",
-            "a field whose representation the population did not establish keeps its kind and its exact bytes",
-            "name references resolve only into the document's own name table (block 1)",
-            "a record whose block length is not a whole number of records is reported, not decoded",
-        ],
+        "limitations": LIMITATIONS,
     })
 }
 
@@ -166,13 +190,16 @@ fn counts_json(counts: &Counts) -> Json {
         "blocks": counts.blocks,
         "instanceBlocks": counts.instance_blocks,
         "records": counts.records,
+        "recordsDecoded": counts.records_decoded,
         "interpretedValues": counts.interpreted_values,
         "opaqueValues": counts.opaque_values,
+        "partialValues": counts.partial_values,
         "nameReferencesResolved": counts.name_references_resolved,
         "nameReferencesUnresolved": counts.name_references_unresolved,
         "nameEntries": counts.name_entries,
         "identifierTables": counts.identifier_tables,
         "identifierEntries": counts.identifier_entries,
+        "unreadBlocks": counts.unread_blocks,
         "format": "pmap",
     })
 }
@@ -365,9 +392,10 @@ fn fault_category(fault: lforge_rage9::psin::pmap::NameFault) -> &'static str {
 }
 
 fn bytes_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
-        out.push_str(&format!("{byte:02X}"));
+        let _ = write!(out, "{byte:02X}");
     }
     out
 }
@@ -408,8 +436,10 @@ pub fn document_xml(
         ("blocks", counts.blocks),
         ("instanceBlocks", counts.instance_blocks),
         ("records", counts.records),
+        ("recordsDecoded", counts.records_decoded),
         ("interpretedValues", counts.interpreted_values),
         ("opaqueValues", counts.opaque_values),
+        ("partialValues", counts.partial_values),
         ("nameReferencesResolved", counts.name_references_resolved),
         (
             "nameReferencesUnresolved",
@@ -418,9 +448,19 @@ pub fn document_xml(
         ("nameEntries", counts.name_entries),
         ("identifierTables", counts.identifier_tables),
         ("identifierEntries", counts.identifier_entries),
+        ("unreadBlocks", counts.unread_blocks),
     ] {
         attribute(&mut out, label, value);
     }
+    out.push_str("/>\n");
+
+    out.push_str("  <names");
+    attribute(&mut out, "indexed", names.len());
+    attribute(
+        &mut out,
+        "note",
+        "candidates come from the caller's name table; the stored hash stays the identity",
+    );
     out.push_str("/>\n");
 
     out.push_str("  <types>\n");
@@ -479,7 +519,7 @@ pub fn document_xml(
                 instance_seen += 1;
                 write
             }
-            Content::Names(_) => instance_seen < sample,
+            Content::Names(_) => sample > 0,
             Content::Opaque { .. } => false,
         };
         out.push_str("    <block");
@@ -533,7 +573,7 @@ pub fn document_xml(
                         out.push_str("      <string");
                         attribute(&mut out, "offset", entry.offset);
                         match &entry.text {
-                            Ok(text) => attribute(&mut out, "text", escape(text)),
+                            Ok(text) => attribute(&mut out, "text", text),
                             Err(reason) => attribute(&mut out, "textError", reason),
                         }
                         out.push_str("/>\n");
@@ -587,6 +627,14 @@ pub fn document_xml(
         out.push_str("</issue>\n");
     }
     out.push_str("  </issues>\n");
+
+    out.push_str("  <limitations>\n");
+    for limitation in LIMITATIONS {
+        out.push_str("    <limitation>");
+        out.push_str(&escape(limitation));
+        out.push_str("</limitation>\n");
+    }
+    out.push_str("  </limitations>\n");
     out.push_str("</document>\n");
     out
 }
@@ -599,7 +647,7 @@ fn value_attributes(out: &mut String, value: &Value, names: &Catalog) {
             attribute(out, "value", hash32(*hash));
             name_attributes(out, names, *hash);
         }
-        Value::Text(text) => attribute(out, "value", escape(text)),
+        Value::Text(text) => attribute(out, "value", text),
         Value::Name {
             word,
             block,
@@ -610,7 +658,7 @@ fn value_attributes(out: &mut String, value: &Value, names: &Catalog) {
             attribute(out, "block", block);
             attribute(out, "nameOffset", offset);
             match text {
-                Ok(text) => attribute(out, "value", escape(text)),
+                Ok(text) => attribute(out, "value", text),
                 Err(fault) => {
                     attribute(out, "fault", fault.text());
                     attribute(out, "category", fault_category(*fault));

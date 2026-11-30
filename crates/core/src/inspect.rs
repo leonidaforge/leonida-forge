@@ -146,6 +146,15 @@ impl Default for Options {
     }
 }
 
+/// The counts a `PMAP` structure inspection states without a full document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SummaryPmap {
+    types: usize,
+    instance_blocks: usize,
+    records: usize,
+    records_decoded: usize,
+}
+
 /// Why structure or decoding failed, and at which stage.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -189,6 +198,18 @@ pub enum Summary {
         /// counts, with their per-category failure table, are much larger than
         /// any other summary variant.
         decoded: Option<Box<crate::pso::Counts>>,
+    },
+    /// A decoded `PMAP` document. Its counts are its own shape, so they are not
+    /// forced into [`Summary::Psin`].
+    Pmap {
+        family: &'static str,
+        sections: usize,
+        checksum: &'static str,
+        types: usize,
+        instance_blocks: usize,
+        /// Records the instance blocks state.
+        records: usize,
+        records_decoded: usize,
     },
     Edup {
         count: u32,
@@ -1083,17 +1104,25 @@ fn psin_structure<R: Read + Seek>(
             let empty = Catalog::new();
             let names = names.unwrap_or(&empty);
             let shown = if options.blocks { usize::MAX } else { sample };
+            let mut pmap = None;
             let (metadata, decoded) = if psin::pmap::is_pmap(&bytes) {
                 match psin::pmap::decode(&bytes) {
-                    Ok(document) => (
-                        json!({
-                            "status": "decoded",
-                            "document": crate::pmap::document_json(&document, names, shown),
-                        }),
-                        // The summary counts are the `LSCH` document's; the
-                        // `PMAP` document states its own.
-                        None,
-                    ),
+                    Ok(document) => {
+                        let counts = crate::pmap::counts(&document);
+                        pmap = Some(SummaryPmap {
+                            types: counts.types,
+                            instance_blocks: counts.instance_blocks,
+                            records: counts.records,
+                            records_decoded: counts.records_decoded,
+                        });
+                        (
+                            json!({
+                                "status": document.status(),
+                                "document": crate::pmap::document_json(&document, names, shown),
+                            }),
+                            None,
+                        )
+                    }
                     Err(err) => (
                         json!({ "status": "failed", "error": err.to_string() }),
                         None,
@@ -1225,11 +1254,22 @@ fn psin_structure<R: Read + Seek>(
                     "the trailing NUL of the id-1 block is an observation, not a requirement",
                 ],
             });
-            let summary = Summary::Psin {
-                family: report.family.name(),
-                sections: report.sections.len(),
-                checksum: report.checksum.name(),
-                decoded,
+            let summary = match pmap {
+                Some(counts) => Summary::Pmap {
+                    family: report.family.name(),
+                    sections: report.sections.len(),
+                    checksum: report.checksum.name(),
+                    types: counts.types,
+                    instance_blocks: counts.instance_blocks,
+                    records: counts.records,
+                    records_decoded: counts.records_decoded,
+                },
+                None => Summary::Psin {
+                    family: report.family.name(),
+                    sections: report.sections.len(),
+                    checksum: report.checksum.name(),
+                    decoded,
+                },
             };
             (structure, Some(summary), None)
         }
@@ -1877,5 +1917,104 @@ mod tests {
         assert_eq!(structure["tags"]["top_level"], 2);
         assert_eq!(structure["tags"]["items"][0]["code"], 1);
         assert_eq!(structure["tags"]["items"][1]["code"], 0);
+    }
+    /// A minimal `PMAP` container: one structure type with one flag field, and
+    /// one block holding `record` bytes.
+    fn pmap_container(size: u32, record: &[u8]) -> Vec<u8> {
+        fn section(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = tag.to_vec();
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        const STRUCTURE: u32 = 0x0010_0000;
+        let mut presection = vec![0x70u8; 8];
+        presection.extend_from_slice(record);
+        let first = 8 + presection.len();
+
+        let mut directory = Vec::new();
+        directory.extend_from_slice(&3u32.to_be_bytes());
+        directory.extend_from_slice(&0u32.to_be_bytes());
+        directory.extend_from_slice(&1u16.to_be_bytes());
+        directory.extend_from_slice(&[0x70; 6]);
+        directory.extend_from_slice(&STRUCTURE.to_be_bytes());
+        directory.extend_from_slice(&0x10u32.to_be_bytes());
+        directory.extend_from_slice(&0u32.to_be_bytes());
+        directory.extend_from_slice(&(record.len() as u32).to_be_bytes());
+
+        let mut value = Vec::new();
+        value.extend_from_slice(&0x0000_0001u32.to_be_bytes());
+        value.extend_from_slice(&size.to_be_bytes());
+        value.extend_from_slice(&0u32.to_be_bytes());
+        value.extend_from_slice(&0xAAAA_0001u32.to_be_bytes());
+        value.push(0x00);
+        value.push(0);
+        value.extend_from_slice(&0u16.to_be_bytes());
+        value.extend_from_slice(&0u32.to_be_bytes());
+
+        let mut psch = Vec::new();
+        psch.extend_from_slice(&1u32.to_be_bytes());
+        psch.extend_from_slice(&STRUCTURE.to_be_bytes());
+        psch.extend_from_slice(&20u32.to_be_bytes());
+        psch.extend_from_slice(&value);
+
+        let mut psig = Vec::new();
+        psig.extend_from_slice(&0x55AA_55AAu32.to_be_bytes());
+
+        let mut payload = b"PSIN".to_vec();
+        payload.extend_from_slice(&(first as u32).to_be_bytes());
+        payload.extend_from_slice(&presection);
+        payload.extend_from_slice(&section(b"PMAP", &directory));
+        payload.extend_from_slice(&section(b"PSCH", &psch));
+        payload.extend_from_slice(&section(b"PSIG", &psig));
+        payload
+    }
+
+    fn inspect_bytes(bytes: Vec<u8>) -> Report {
+        let total = bytes.len() as u64;
+        inspect(
+            &mut std::io::Cursor::new(bytes),
+            total,
+            &Options::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pmap_container_reports_its_decoded_document_and_its_own_counts() {
+        let report = inspect_bytes(pmap_container(1, &[1]));
+        assert_eq!(report.format.unwrap().id, "psin");
+        assert_eq!(report.structure["family"], "PMAP");
+        assert_eq!(report.structure["metadata"]["status"], "decoded");
+        assert_eq!(
+            report.structure["metadata"]["document"]["counts"]["records"],
+            1u64
+        );
+        assert!(matches!(
+            report.summary,
+            Some(Summary::Pmap {
+                types: 1,
+                instance_blocks: 1,
+                records: 1,
+                records_decoded: 1,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_pmap_container_whose_block_is_not_whole_records_reports_partial() {
+        let report = inspect_bytes(pmap_container(2, &[1, 0, 1]));
+        assert_eq!(report.structure["family"], "PMAP");
+        assert_eq!(report.structure["metadata"]["status"], "partial");
+        assert!(matches!(
+            report.summary,
+            Some(Summary::Pmap {
+                records: 0,
+                records_decoded: 0,
+                ..
+            })
+        ));
     }
 }
