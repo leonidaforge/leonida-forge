@@ -352,14 +352,35 @@ Regression tests were added in `7e1dcd2`, `b9a6313` and `7d9c41a`:
 | `the_one_pass_filter_matches_the_scan_it_replaced` | the one-pass filter on every form |
 | `profile_large_document_filter` (ignored, `LF_TEST_METADATA_BLOB`) | row build and filter cost, and the same equivalence on a real 200,000-row document |
 
+## Post-review spot-check
+
+After the review corrections and the rebase onto `main` (a no-op: `main` was
+still `65d9d62`), the release build was opened again in the interactive session
+and the corrected behaviour was exercised on the named resources.
+
+| Resource | Form | Check | Result |
+| -------- | ---- | ----- | ------ |
+| `data.rpf!data/ai/vehiclelayoutsets.zmt` | LSCH | filter `structure 0x00000100`, Down, Ctrl+C, **Copy Row**, clear, Home + Page Down | two matching rows; the copied row carried the structure hash, size, field count and signature; clearing restored the whole tree; Page Down moved one viewport; both copy paths agreed |
+| `data.rpf!data/ui/loose/map/data/gps.zmt` | RBF0 | filter `text`, Down to a text row, Ctrl+C | `shoorting_rodgers`, the stored text |
+| `data.rpf!0xAFD1D892.zmt` | 0DRP | filter `opaque`, copy | `0x4363C5D0 = type 0x024F opaque, 8 B (population)  ·  D9 8C 99 4F E7 7A 0E 79` |
+| `data.rpf!0xA1388A4C.zmt` | PMAP | filter `value not established`, copy | `0x19229F1B = 4 B  ·  01 00 00 00  ·  value not established` |
+| `data.rpf!0xE46DFF45.zmt` | partial LSCH | open, filter `array[`, copy | status `partial · 75,763 rows · 4 issues`; rows and links rendered; the copy carried the record |
+| `packs.rpf!0xC4E67A06.zmt` | partial PMAP | filter `value not established`, copy | the 16-byte value copied whole: `00 00 00 02 00 00 00 01 00 00 00 02 00 00 00 00`; the detail still reads `… (4 more)` |
+
+No RBF0 text node longer than 160 bytes was found in the examined documents
+(the longest is 73 bytes in the 68,398-element document), so the unshortened
+copy of a long node is covered by the unit test; the clipboard path itself was
+exercised in the window. The spot-check screenshots were kept outside the
+repository.
+
 ## Regression validation
 
 | Check | Result |
 | ----- | ------ |
-| `cargo test --workspace` | 1,804 passed, 0 failed, 48 ignored, 42 suites |
+| `cargo test --workspace` | 1,808 passed, 0 failed, 48 ignored, 42 suites |
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean |
 | `cargo fmt --all --check` | clean |
-| `cargo build --workspace --release` | finished in 3 m 24 s |
+| `cargo build --workspace --release` | 3 m 24 s for the first full build; 49.6 s after the review fixes |
 | CLI exports, `leonida-forge.psin-document/3` | 5 documents, all `OK` |
 | CLI exports, `leonida-forge.odrp-document/3` | 1 document, `OK` |
 | CLI exports, `leonida-forge.rbf0-document/1` | 2 documents, `OK` |
@@ -391,4 +412,4 @@ revision: every resource in the matrix was opened in a real window, its content
 was read from rendered frames, and the interactions listed above were performed
 with real input. Seven defects were corrected with regression tests.
 
-The branch is not merged into `main`, and nothing was pushed.
+The branch is integrated into `main` by fast-forward. Nothing is pushed.
