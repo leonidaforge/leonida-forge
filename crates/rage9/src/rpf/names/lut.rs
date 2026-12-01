@@ -502,7 +502,7 @@ impl Lut {
         let version = version.ok_or_else(|| invalid(0, "the format version is missing"))?;
         if !matches!(
             version,
-            VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE
+            VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE | VERSION_STEMS
         ) {
             return Err(invalid(0, "unsupported format version"));
         }

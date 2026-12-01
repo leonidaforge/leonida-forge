@@ -92,12 +92,11 @@ fn a_verified_text_that_is_not_a_filename_is_kept_as_a_string() {
 }
 
 #[test]
-fn a_path_like_text_that_is_not_a_safe_path_falls_back_to_a_string() {
+fn a_drive_letter_text_is_written_as_its_stem() {
     let mut store = Store::in_memory().unwrap();
     let entry = entry(&mut store, "a.rpf", 0);
-    // A drive-like `:` is path-like evidence but not a safe archive path, so
-    // the match is kept as a string instead of being dropped. A 64-bit key is
-    // the stem, as the engine hashes it.
+    // A drive-like `:` keeps the text out of the filename policy, and a 64-bit
+    // key is the stem, so the record is the text before the last dot.
     let key = hash64("levels/a:b");
     store
         .add_batch_now(entry, &[text("levels/a:b.rpf", "value")], &[stored(key)])
@@ -108,10 +107,12 @@ fn a_path_like_text_that_is_not_a_safe_path_falls_back_to_a_string() {
         .iter()
         .find(|file| file.namespace == "hash64")
         .unwrap();
-    assert_eq!(file.invalid_filenames, 1);
-    assert_eq!(file.name_records, 0);
-    assert_eq!(file.string_records, 1);
+    assert_eq!(file.keys, 1);
     assert_eq!(file.named_keys, 1);
+    assert_eq!(file.string_records, 1);
+    let parsed = Lut::parse(std::fs::read(&file.path).unwrap().as_slice()).unwrap();
+    assert_eq!(parsed.strings()[0].text, "levels/a:b");
+    assert!(parsed.strings()[0].verified);
 }
 
 #[test]
@@ -283,51 +284,6 @@ fn a_candidate_column_is_matched_without_claiming_a_class() {
     assert_eq!(stats.named_keys, 1);
     assert_eq!(stats.candidate_keys, 1);
     assert_eq!(stats.unique_hashes, 1);
-}
-
-#[test]
-fn export_states_the_evidence_of_each_key() {
-    let mut store = Store::in_memory().unwrap();
-    let entry = entry(&mut store, "a.rpf", 0);
-    let established = hash64("levels/props/a");
-    let candidate = hash64("levels/props/b");
-    store
-        .add_batch_now(
-            entry,
-            &[text("levels/props/a.rpf", "value")],
-            &[stored(established)],
-        )
-        .unwrap();
-    store
-        .add_batch_now(
-            entry,
-            &[text("levels/props/b.rpf", "value")],
-            &[NewHash::candidate(candidate, "rpf_row_hash64", Some(111))],
-        )
-        .unwrap();
-    store
-        .add_baseline(&[Key::Hash64(0x1111_2222_3333_4444)])
-        .unwrap();
-    let temp = tempfile::tempdir().unwrap();
-    let files = store.export(temp.path(), false, None).unwrap();
-    let file = files
-        .iter()
-        .find(|file| file.namespace == "hash64")
-        .unwrap();
-    let text = std::fs::read_to_string(&file.path).unwrap();
-    assert!(text.starts_with("# leonida-forge-lut: 4\n"), "{text}");
-    assert!(text.contains("\tname\tstored\n"), "{text}");
-    assert!(text.contains("\tname\tcandidate\n"), "{text}");
-    assert!(text.contains("\t*\tunnamed\tbaseline\n"), "{text}");
-    let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
-    assert_eq!(
-        parsed.evidence(&established),
-        lforge_rage9::rpf::names::Evidence::STORED
-    );
-    assert_eq!(
-        parsed.evidence(&candidate),
-        lforge_rage9::rpf::names::Evidence::CANDIDATE
-    );
 }
 
 #[test]

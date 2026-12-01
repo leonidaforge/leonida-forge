@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 use lforge_rage9::rpf::names::{
-    Class, HashCandidate, Key, candidate_variants, hash_variant, path_like, relative_path,
+    Class, HashCandidate, Key, candidate_variants, hash_variant, path_like,
 };
 use lforge_rage9::schema::hash::identifier_hash;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -2327,32 +2327,13 @@ impl Store {
         let mut files = Vec::new();
         for class in [Class::Hash64, Class::Key32] {
             let namespace = class.namespace();
-            let mut keys: Vec<Key> = Vec::new();
-            let mut statement = self
-                .conn
-                .prepare(
-                    "SELECT DISTINCT value FROM hash WHERE run = ?1 AND namespace = ?2
-                     ORDER BY value",
-                )
-                .map_err(|err| format!("cannot prepare the key query: {err}"))?;
-            let rows = statement
-                .query_map(params![self.run.id, namespace], |row| {
-                    row.get::<_, String>(0)
-                })
-                .map_err(|err| format!("cannot read the keys: {err}"))?;
-            for row in rows {
-                let value = row.map_err(|err| format!("cannot read a key: {err}"))?;
-                if let Some(key) = parse_key(&value, class) {
-                    keys.push(key);
-                }
-            }
-            drop(statement);
-            let mut names: Vec<(Key, String)> = Vec::new();
-            let mut strings: Vec<(Key, String)> = Vec::new();
-            let mut string_groups: BTreeMap<(Key, String), (Option<String>, Option<String>)> =
-                BTreeMap::new();
-            let mut invalid_filenames = 0u64;
-            let mut unsafe_texts = 0u64;
+            // A version 5 record is a stem: the text as written must reproduce
+            // the key. The 64-bit namespace hashes the stem by definition, so
+            // its `stem` match yields the text to write; the 32-bit namespace
+            // hashes the name as written, so only an `exact` match qualifies.
+            let mut records: Vec<(Key, String)> = Vec::new();
+            let invalid_filenames = 0u64;
+            let unsafe_texts = 0u64;
             let mut statement = self
                 .conn
                 .prepare(
@@ -2374,21 +2355,23 @@ impl Store {
                 })
                 .map_err(|err| format!("cannot read the matches: {err}"))?;
             for row in rows {
-                let (value, variant, text, candidate, path_like) =
+                let (value, variant, _text, candidate, _path_like) =
                     row.map_err(|err| format!("cannot read a match: {err}"))?;
                 let Some(key) = parse_key(&value, class) else {
                     continue;
                 };
-                if path_like && relative_path(&candidate).is_some() {
-                    names.push((key, candidate));
-                } else {
-                    let group = string_groups.entry((key, candidate)).or_default();
-                    if variant == "exact" {
-                        group.0 = Some(text);
-                    } else {
-                        group.1 = Some(text);
-                    }
+                let written = match (class, variant.as_str()) {
+                    (Class::Hash64, "stem") => match candidate.rfind('.') {
+                        Some(dot) if dot > 0 => candidate[..dot].to_string(),
+                        _ => continue,
+                    },
+                    (_, "exact") => candidate,
+                    _ => continue,
+                };
+                if !safe_text(&written) {
+                    continue;
                 }
+                records.push((key, written));
             }
             let unused_variants = self
                 .conn
@@ -2401,18 +2384,6 @@ impl Store {
                 .map(|value| value as u64)
                 .map_err(|err| format!("cannot count the other variants: {err}"))?;
             drop(statement);
-            for ((key, candidate), (exact, stem)) in string_groups {
-                let chosen = exact.or(stem);
-                match chosen {
-                    Some(text) if safe_text(&text) => {
-                        if path_like(&candidate) {
-                            invalid_filenames += 1;
-                        }
-                        strings.push((key, text));
-                    }
-                    _ => unsafe_texts += 1,
-                }
-            }
             if let Some(merge) = merge {
                 let path = merge.join(format!("rpf9-{namespace}.lut"));
                 if path.is_file() {
@@ -2426,27 +2397,18 @@ impl Store {
                         ));
                     }
                     for entry in previous.entries() {
-                        names.push((entry.hash, entry.name.clone()));
+                        records.push((entry.hash, stem_of(class, &entry.name)));
                     }
                     for string in previous.strings() {
-                        strings.push((string.hash, string.text.clone()));
+                        records.push((string.hash, stem_of(class, &string.text)));
                     }
-                    keys.extend(previous.entries().iter().map(|entry| entry.hash));
-                    keys.extend(previous.strings().iter().map(|string| string.hash));
-                    keys.extend(previous.unnamed().iter().copied());
                 }
             }
-            let table = lforge_rage9::rpf::names::Lut::with_evidence(
-                class,
-                names,
-                strings,
-                keys,
-                evidence_of(&self.conn, self.run.id, class)?,
-            )
-            .map_err(|err| err.to_string())?;
+            let table = lforge_rage9::rpf::names::Lut::stems(class, records)
+                .map_err(|err| err.to_string())?;
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
-            let unnamed = table.unnamed().len() as u64;
+            let unnamed = 0;
             if keys != named_keys + unnamed {
                 return Err(format!(
                     "{namespace}: {keys} keys, {named_keys} with text, {unnamed} unnamed"
@@ -2523,47 +2485,20 @@ fn safe_text(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_control() || c == '\u{7f}')
 }
 
-/// The evidence recorded for each key of `class` in this run.
+/// The text a version 5 record holds for `name`.
 ///
-/// A key found both in an established field and as a candidate carries both
-/// tokens, so a reader can tell what the strongest source was without losing
-/// the weaker one.
-fn evidence_of(
-    conn: &Connection,
-    run: i64,
-    class: Class,
-) -> Result<BTreeMap<Key, lforge_rage9::rpf::names::Evidence>, String> {
-    use lforge_rage9::rpf::names::Evidence;
-    let mut statement = conn
-        .prepare(
-            "SELECT value, kind FROM hash WHERE run = ?1 AND namespace = ?2
-             ORDER BY value",
-        )
-        .map_err(|err| format!("cannot prepare the evidence query: {err}"))?;
-    let rows = statement
-        .query_map(params![run, class.namespace()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|err| format!("cannot read the evidence: {err}"))?;
-    let mut evidence: BTreeMap<Key, Evidence> = BTreeMap::new();
-    for row in rows {
-        let (value, kind) = row.map_err(|err| format!("cannot read an evidence row: {err}"))?;
-        let Some(key) = parse_key(&value, class) else {
-            continue;
-        };
-        let flag = match kind.as_str() {
-            "stored" => Evidence::STORED,
-            "candidate" => Evidence::CANDIDATE,
-            "literal" => Evidence::LITERAL,
-            "baseline" => Evidence::BASELINE,
-            _ => continue,
-        };
-        evidence
-            .entry(key)
-            .and_modify(|previous| *previous = previous.union(flag))
-            .or_insert(flag);
+/// A 64-bit key is the hash of the stem, so a name an earlier format wrote in
+/// full keeps only the part before its last dot. A 32-bit key hashes the name
+/// as written, so it is taken whole and [`Lut::stems`] decides whether it
+/// reproduces the key.
+fn stem_of(class: Class, name: &str) -> String {
+    match class {
+        Class::Hash64 => match name.rfind('.') {
+            Some(dot) if dot > 0 => name[..dot].to_string(),
+            _ => name.to_string(),
+        },
+        Class::Key32 => name.to_string(),
     }
-    Ok(evidence)
 }
 
 fn parse_key(value: &str, class: Class) -> Option<Key> {

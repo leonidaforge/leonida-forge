@@ -83,10 +83,10 @@ fn a_string_and_its_hash_in_different_archives_match() {
     );
 
     let text = std::fs::read_to_string(lut.join("rpf9-hash64.lut")).unwrap();
-    assert!(text.contains("levels/props/a.rpf"), "{text}");
+    assert!(text.contains("\tlevels/props/a\n"), "{text}");
     let parsed = Lut::parse(text.as_bytes()).unwrap();
-    assert_eq!(parsed.entries().len(), 1);
-    assert!(parsed.entries()[0].verified);
+    assert_eq!(parsed.strings().len(), 1);
+    assert!(parsed.strings()[0].verified);
 }
 
 #[test]

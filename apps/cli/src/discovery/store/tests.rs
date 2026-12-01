@@ -189,7 +189,7 @@ fn an_unmatched_string_stays_out_of_the_lut() {
 }
 
 #[test]
-fn export_writes_every_key_and_only_verified_names() {
+fn export_writes_only_texts_that_reproduce_their_key() {
     let mut store = store();
     let entry = new_entry(&mut store, "a.rpf", 0);
     let matched = hash64_of("levels/props/a");
@@ -197,7 +197,7 @@ fn export_writes_every_key_and_only_verified_names() {
     store
         .add_batch_now(
             entry,
-            &[text("levels/props/a", "value")],
+            &[text("levels/props/a.rpf", "value")],
             &[
                 NewHash::stored(matched, "rpf_row", Some(0)),
                 NewHash::stored(unmatched, "rpf_row", Some(0)),
@@ -210,18 +210,19 @@ fn export_writes_every_key_and_only_verified_names() {
         .iter()
         .find(|file| file.namespace == "hash64")
         .unwrap();
-    assert_eq!(file.keys, 2);
+    // A key with no text is not written at all: version 5 is a name table.
+    assert_eq!(file.keys, 1);
     assert_eq!(file.named_keys, 1);
-    assert_eq!(file.name_records, 1);
-    assert_eq!(file.string_records, 0);
-    assert_eq!(file.unnamed, 1);
+    assert_eq!(file.name_records, 0);
+    assert_eq!(file.string_records, 1);
+    assert_eq!(file.unnamed, 0);
     let text = std::fs::read_to_string(&file.path).unwrap();
-    assert!(text.contains("levels/props/a"), "{text}");
-    assert!(text.starts_with("# leonida-forge-lut: 2\n"), "{text}");
+    assert!(text.starts_with("# leonida-forge-lut: 5\n"), "{text}");
+    assert!(text.contains("\tlevels/props/a\n"), "{text}");
     let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
-    assert_eq!(parsed.entries().len(), 1);
-    assert_eq!(parsed.unnamed().len(), 1);
-    assert!(parsed.entries()[0].verified);
+    assert_eq!(parsed.strings().len(), 1);
+    assert!(parsed.strings()[0].verified);
+    assert!(parsed.unnamed().is_empty());
 }
 
 #[test]
@@ -463,11 +464,13 @@ fn export_merges_a_previous_lut_instead_of_dropping_it() {
         .iter()
         .find(|file| file.namespace == "hash64")
         .unwrap();
-    assert_eq!(file.keys, 3);
+    assert_eq!(file.keys, 2);
     let text = std::fs::read_to_string(&file.path).unwrap();
-    assert!(text.contains("levels/props/a.rpf"), "{text}");
-    assert!(text.contains("levels/previous/b.rpf"), "{text}");
-    assert!(text.contains(&previous_unnamed.canonical()), "{text}");
+    assert!(text.contains("\tlevels/props/a\n"), "{text}");
+    assert!(text.contains("\tlevels/previous/b\n"), "{text}");
+    // A key an earlier format wrote without text is not carried over: version 5
+    // is a name table, not a key set.
+    assert!(!text.contains(&previous_unnamed.canonical()), "{text}");
 }
 
 #[test]
