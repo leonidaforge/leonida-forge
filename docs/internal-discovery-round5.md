@@ -135,6 +135,86 @@ run counters, which are evidence.
 Installation inventory: 109 files, 208.6 GiB, of which 22 RPF9 archives, 18 PE
 images and 69 other files. This matches the historical inventory.
 
+## The complete installation run
+
+One pass over `D:\GTA VI` finished in 8 h 18 min and exited `3`
+(`complete_with_failures`). It decoded 318 GiB and read 4425 archives, 4316 of
+them nested, covering 1 109 548 entries. Seventy-six entries could not be read:
+72 are past the 512 MiB payload limit and 4 fail in the payload transform at
+row 0.
+
+| Result | Count |
+| ------ | ----- |
+| Unique keys | 1 118 004 (911 451 `hash64`, 206 553 `key32`) |
+| Keys with a name after the export | 350 267 (31.3%) |
+| Distinct strings seen | 41 744 632 |
+| Match records | 557 652 |
+| Metadata identifiers | 87 025, of which 4 322 matched |
+
+Where the 29 875 s went: extraction 3 973 s, wide passes 8 129 s, writes
+15 504 s, and the closing sweep about 3 h. The write is the largest single cost
+at 52% of the run, and the sweep is the second: both are state work rather than
+reading.
+
+## Importing names that this installation did not produce
+
+`debug discovery import` takes one JSON object per line — `text`, `namespace`
+(`hash64`, `key32` or `metadata32`) and `hash` — and adds **only the text** as a
+candidate. The value a record asserts is never inserted as a key. A LUT is
+supposed to describe what is in this installation, so a key it never stored
+must not appear in it; the matching may confirm that an imported name addresses
+a key the run already holds, and nothing more. A record is attributed to a
+namespace only when `hash64`, `joaat` or the metadata identifier reproduces its
+value from the name, and the counts report the three cases apart: `consistent`,
+`observed_keys` and `unheld_keys`.
+
+511 078 records from two outside tables were imported, covering 310 005 distinct
+names. Every one of them carries a 32-bit key record, and 201 073 also carry a
+metadata identifier for the same name. The import added 306 863 candidates,
+found that 7 245 records address a value this run stored and that 503 833 do
+not, and wrote 8 022 match records.
+
+The yield is small and the reason is structural. Both tables are 32-bit joaat
+values, so they can only ever address the 206 553 `key32` keys; the 911 451
+`hash64` keys were out of reach before the first record was read, and no source
+had 64-bit hashes. The names are also from an earlier title, so most simply do
+not occur here.
+
+| LUT | Keys | With text | Name records | String records | Unnamed |
+| --- | ---- | --------- | ------------ | -------------- | ------- |
+| `hash64` before | 911 451 | 259 517 | 171 144 | 135 037 | 651 934 |
+| `hash64` after | 911 451 | 259 553 | 171 144 | 135 544 | 651 898 |
+| `key32` before | 206 553 | 90 750 | 8 033 | 87 435 | 115 803 |
+| `key32` after | 206 553 | 90 788 | 8 033 | 87 691 | 115 765 |
+
+No key was added and no key was lost. Seventy-four keys gained text, all as
+string records, and no new filename record was produced. The largest gain is in
+the namespace that reaches no LUT at all: matched metadata identifiers went from
+4 322 to 10 844.
+
+## What opening the state costs
+
+Matching needs every key the run holds in memory, and reading it was the most
+expensive thing these commands did.
+
+- `KeyIndex::load` reads the whole occurrence table, 63 000 831 rows. `row_type`
+is in no index, so SQLite fetches one table row per index entry: 243 GB read and
+59 million read operations on a 17.6 GB file, measured for the import, which
+then spent 4 234 s in total.
+- Commands that never match paid the same cost. Export, status and failures
+opened the state, built the index and then queried the tables directly. A killed
+export had spent 185.7 s and written nothing. The index is now read only when
+the store is opened for writing, and matching refuses to run if it was not read,
+so the mistake fails instead of reporting that nothing resolves. Export went
+from 411 s to 44.2 s on the same state.
+- `stats()` runs about 25 aggregates over that same 63 million rows, several of
+them `SELECT DISTINCT ... FROM hash` or `NOT IN (SELECT ...)` with a
+`HAVING COUNT(DISTINCT ...)`. Over one import invocation the whole process read
+1.15 TB and 280 million read operations.
+
+Reading the index sequentially instead of by index order, and replacing the
+per-text lookup that the import uses with a single join, are both still open.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
@@ -160,9 +240,12 @@ warnings` and `cargo test --workspace` pass. New coverage:
   dictionary parsers are not yet run during a scan, so their name hashes are
   still absent from a run.
 - Type 14 and type 111: no new evidence this round.
-- The complete installation run was started and is still going. Final
-  reconciliation, merged LUT export, audit and the coverage reports depend on it
-  finishing.
+- Within one key, records are ordered by form and then by text, so a short
+  colliding string sorts ahead of the longer real name. On `key32` that leaves
+  1844 keys carrying several texts where a first-record consumer would take the
+  wrong one; the LUT keeps every text as its own record, so no evidence is lost.
+- Reading the key index and `stats()` are still the two largest costs of a write
+  command, and neither has been attacked yet.
 
 ## Two-phase pipeline
 
