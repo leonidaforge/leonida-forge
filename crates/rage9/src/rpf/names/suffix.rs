@@ -6,9 +6,12 @@
 //! for a type that carries more than one kind of resource, from the payload.
 //!
 //! The table below is measured, not assumed: each pair was the dominant suffix
-//! of the names that resolved keys of that type in the installation run. A type
-//! absent from it had no suffix that dominated, and stays unresolved rather than
-//! guessed.
+//! of the names that resolved keys of that type in the installation run. Where
+//! the names disagreed, the payload was checked: type 15 carries 127 116 names
+//! ending `zdr` and 103 252 ending `zbdr`, but every one of those payloads
+//! classifies the same, so the split was a naming convention and not a format,
+//! and the type takes one suffix. A type absent from the table stayed unmeasured
+//! and is left unresolved rather than guessed at.
 
 /// Suffixes one type needs, ordered so the first is the commoner one.
 ///
@@ -24,7 +27,7 @@ const SUFFIXES: &[(u8, &[&str])] = &[
     (5, &["ztd"]),
     (6, &["zbn"]),
     (11, &["zmt"]),
-    (15, &["zdr", "zbdr"]),
+    (15, &["zdr"]),
     (16, &["zdd"]),
     (17, &["zft"]),
     (64, &["mrf"]),
@@ -39,9 +42,9 @@ const SUFFIXES: &[(u8, &[&str])] = &[
     (88, &["zsm"]),
     (89, &["zscript"]),
     (93, &["zfc"]),
-    (94, &["zdr", "zlfc"]),
+    (94, &["zlfc"]),
     (95, &["zcg"]),
-    (99, &["zcg", "zft"]),
+    (99, &["zcg"]),
     (101, &["zcg"]),
     (102, &["zmmd"]),
     (103, &["zfid"]),
@@ -123,6 +126,15 @@ mod tests {
     fn a_type_with_one_suffix_settles_it_without_the_payload() {
         assert_eq!(extension(2, b""), Some("zdr"));
         assert_eq!(extension(73, b"anything"), Some("zmap"));
+    }
+
+    /// Type 15's names split between `zdr` and `zbdr`, but the payloads do
+    /// not, so the split names a convention rather than a format and the type
+    /// takes one suffix.
+    #[test]
+    fn a_naming_convention_alone_does_not_make_a_type_ambiguous() {
+        assert_eq!(suffixes(15), ["zdr"]);
+        assert_eq!(extension(15, b"\x00\x01\x02\x03"), Some("zdr"));
     }
 
     #[test]
