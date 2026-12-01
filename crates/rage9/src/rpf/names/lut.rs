@@ -180,7 +180,7 @@ impl From<io::Error> for LutError {
 /// A version 5 record must satisfy this. The extension is not part of the
 /// text, so a reader supplies it from the entry type; a text that needs its
 /// stem hashed would leave the reader unable to tell the two apart.
-fn reproduces(text: &str, key: Key) -> bool {
+pub fn reproduces(text: &str, key: Key) -> bool {
     match key {
         Key::Hash64(hash) => hash64(text.as_bytes()) == hash,
         Key::Key32(value) => joaat(text.as_bytes()) == value,
@@ -766,6 +766,12 @@ impl Lut {
     /// Keys discovered without text, in ascending order.
     pub fn unnamed(&self) -> &[Key] {
         &self.unnamed
+    }
+
+    /// Whether this is a version 5 table, whose records are stems the text
+    /// itself reproduces and which carries no key set and no evidence.
+    pub fn is_stems(&self) -> bool {
+        self.stems
     }
 
     pub fn duplicates(&self) -> usize {

@@ -1657,7 +1657,14 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
     }
     audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
     for string in lut.strings() {
-        if string.verified {
+        // A version 5 record must reproduce its key as written: the format has
+        // no field that could say which of two rules a line obeys.
+        let reproduced = if lut.is_stems() {
+            lforge_rage9::rpf::names::lut::reproduces(&string.text, string.hash)
+        } else {
+            string.verified
+        };
+        if reproduced {
             audit.verified_strings += 1;
         } else if audit.unverified_strings.len() < 20 {
             audit
