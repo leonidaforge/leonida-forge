@@ -1670,6 +1670,10 @@ impl Store {
     /// own functions reproduces from the name is counted as consistent, and a
     /// value the run does not hold is counted apart, because the two counts
     /// are what tell a missing name from a missing key.
+    ///
+    /// The texts are written a chunk at a time, and each chunk fetches its
+    /// candidate ids in one join rather than one lookup per text: a table of
+    /// millions of names made the per-text lookup the whole cost.
     pub fn import_records(&mut self, records: &[ExternalRecord]) -> Result<ImportCounts, String> {
         self.require_keys()?;
         let mut counts = ImportCounts {
@@ -1690,40 +1694,117 @@ impl Store {
         let mut texts: Vec<&str> = records.iter().map(|record| record.text.as_str()).collect();
         texts.sort_unstable();
         texts.dedup();
+        let candidate_before: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(id), 0) FROM candidate WHERE run = ?1",
+                params![self.run.id],
+                |row| row.get(0),
+            )
+            .map_err(|err| format!("cannot read the candidate watermark: {err}"))?;
         for chunk in texts.chunks(SWEEP_BATCH) {
-            let tx = self
-                .conn
-                .transaction()
-                .map_err(|err| format!("cannot start a transaction: {err}"))?;
-            {
-                let mut insert = tx
-                    .prepare("INSERT OR IGNORE INTO candidate (run, text, path_like) VALUES (?1, ?2, ?3)")
-                    .map_err(|err| format!("cannot prepare a text insert: {err}"))?;
-                for text in chunk {
-                    counts.new_texts += insert
-                        .execute(params![self.run.id, text, i64::from(path_like(text))])
-                        .map(|value| value as u64)
-                        .map_err(|err| format!("cannot import a text: {err}"))?;
-                }
-            }
-            tx.commit()
-                .map_err(|err| format!("cannot commit the import: {err}"))?;
+            let (new_texts, matches) = self.import_chunk(chunk, candidate_before)?;
+            counts.new_texts += new_texts;
+            counts.matches += matches;
         }
-        let mut found = Vec::new();
-        for text in &texts {
-            let id: i64 = self
-                .conn
-                .query_row(
-                    "SELECT id FROM candidate WHERE run = ?1 AND text = ?2",
-                    params![self.run.id, *text],
-                    |row| row.get(0),
-                )
-                .map_err(|err| format!("cannot read an imported text: {err}"))?;
-            find_matches(&self.keys, id, text, &mut found);
-        }
-        counts.matches = self.write_matches(&found)?;
         self.checkpoint()?;
         Ok(counts)
+    }
+
+    /// Writes one chunk of imported names and records the keys they address.
+    fn import_chunk(
+        &mut self,
+        chunk: &[&str],
+        candidate_before: i64,
+    ) -> Result<(u64, u64), String> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|err| format!("cannot start a transaction: {err}"))?;
+        let mut matches = 0u64;
+        let new_texts;
+        {
+            tx.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS batch_text (text TEXT PRIMARY KEY, path_like INTEGER NOT NULL);
+                 CREATE TEMP TABLE IF NOT EXISTS batch_id (text TEXT PRIMARY KEY, id INTEGER NOT NULL, fresh INTEGER NOT NULL);
+                 DELETE FROM batch_text; DELETE FROM batch_id;",
+            )
+            .map_err(|err| format!("cannot prepare the batch tables: {err}"))?;
+            {
+                let mut insert = tx
+                    .prepare("INSERT INTO batch_text (text, path_like) VALUES (?1, ?2)")
+                    .map_err(|err| format!("cannot prepare a text insert: {err}"))?;
+                for text in chunk {
+                    insert
+                        .execute(params![text, i64::from(path_like(text))])
+                        .map_err(|err| format!("cannot buffer an imported text: {err}"))?;
+                }
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO candidate (run, text, path_like)
+                 SELECT ?1, text, path_like FROM batch_text ORDER BY text",
+                params![self.run.id],
+            )
+            .map_err(|err| format!("cannot insert the imported texts: {err}"))?;
+            // The chunk drives the join, so the unique candidate index answers
+            // one probe per text instead of the table being scanned per text.
+            tx.execute(
+                "INSERT OR REPLACE INTO batch_id (text, id, fresh)
+                 SELECT b.text, c.id, c.id > ?2
+                 FROM batch_text b CROSS JOIN candidate c
+                 WHERE c.run = ?1 AND c.text = b.text",
+                params![self.run.id, candidate_before],
+            )
+            .map_err(|err| format!("cannot read the imported candidate ids: {err}"))?;
+            new_texts = tx
+                .query_row("SELECT COUNT(*) FROM batch_id WHERE fresh = 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map(|count| count as u64)
+                .map_err(|err| format!("cannot count the imported texts: {err}"))?;
+            let mut found = Vec::new();
+            {
+                let mut statement = tx
+                    .prepare("SELECT id, text FROM batch_id")
+                    .map_err(|err| format!("cannot prepare the imported text query: {err}"))?;
+                let rows = statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|err| format!("cannot read the imported texts: {err}"))?;
+                for row in rows {
+                    let (id, text) = row.map_err(|err| format!("cannot read a text: {err}"))?;
+                    find_matches(&self.keys, id, &text, &mut found);
+                }
+            }
+            {
+                let mut insert = tx
+                    .prepare(
+                        "INSERT OR IGNORE INTO match
+                           (run, namespace, value, candidate, variant, text, hash_method, row_type)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    )
+                    .map_err(|err| format!("cannot prepare a match insert: {err}"))?;
+                for found in &found {
+                    matches += insert
+                        .execute(params![
+                            self.run.id,
+                            namespace_name(found.namespace),
+                            canonical_key(found.namespace, found.value),
+                            found.candidate,
+                            found.variant,
+                            found.text,
+                            self.keys.method_name(found.evidence.method),
+                            found.evidence.row_type.map(i64::from)
+                        ])
+                        .map(|count| count as u64)
+                        .map_err(|err| format!("cannot record a match: {err}"))?;
+                }
+            }
+        }
+        tx.commit()
+            .map_err(|err| format!("cannot commit the import: {err}"))?;
+        Ok((new_texts, matches))
     }
 
     /// Matches this batch's findings, and optionally every candidate the run
