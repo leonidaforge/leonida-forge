@@ -144,3 +144,49 @@ fn a_document_that_fails_its_parser_is_still_scanned() {
     assert_eq!(outcome.stage, Some("fallback"));
     assert!(outcome.strings > 0);
 }
+
+#[test]
+fn a_widened_string_in_a_binary_payload_is_read() {
+    use lforge_rage9::rpf::names::{Key, hash64};
+
+    let (mut store, entry) = setup();
+    // Bytes no parser claims, holding one UTF-16LE name: the narrow pass reads
+    // them as UTF-8 and sees single characters, so only the wide pass can find
+    // the name.
+    let mut payload = vec![0u8; 64];
+    for unit in "levels/props/wide.rpf".encode_utf16() {
+        payload.extend_from_slice(&unit.to_le_bytes());
+    }
+    payload.extend_from_slice(&[0, 0]);
+    let key = NewHash::stored(
+        Key::Hash64(hash64(b"levels/props/wide")),
+        "rpf_row",
+        Some(0),
+    );
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&payload).unwrap();
+    file.flush().unwrap();
+    let mut handle = std::fs::File::open(file.path()).unwrap();
+    let mut input = Input::File {
+        file: &mut handle,
+        remaining: payload.len() as u64,
+    };
+    let cancel = AtomicBool::new(false);
+    let prefix = read_prefix(&mut input, &cancel).unwrap();
+    let outcome = scan_input(
+        &mut StoreSink::new(&mut store, entry),
+        &mut input,
+        prefix,
+        Some(payload.len() as u64),
+        None,
+        ScanLimits::default(),
+        &[key],
+        None,
+        &cancel,
+    )
+    .unwrap();
+    store.reconcile(true).unwrap();
+    let stats = store.stats().unwrap();
+    assert!(outcome.strings > 0, "the wide pass found nothing");
+    assert_eq!(stats.matched_strings, 1, "the wide string did not match");
+}

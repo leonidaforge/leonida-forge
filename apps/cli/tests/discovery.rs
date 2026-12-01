@@ -19,7 +19,20 @@ fn summary(output: &std::process::Output) -> Value {
 }
 
 fn scan(root: &Path, state: &Path, temp: &Path, lut: &Path) -> std::process::Output {
-    lforge(&[
+    scan_jobs(root, state, temp, lut, None)
+}
+
+/// The same scan with a worker count. `None` leaves the default, so a test that
+/// does not care about parallelism reads as it did before `--jobs` existed.
+fn scan_jobs(
+    root: &Path,
+    state: &Path,
+    temp: &Path,
+    lut: &Path,
+    jobs: Option<usize>,
+) -> std::process::Output {
+    let count = jobs.map(|jobs| jobs.to_string());
+    let mut args = vec![
         "debug",
         "discovery",
         "scan",
@@ -32,7 +45,12 @@ fn scan(root: &Path, state: &Path, temp: &Path, lut: &Path) -> std::process::Out
         lut.to_str().unwrap(),
         "--overwrite",
         "--json",
-    ])
+    ];
+    if let Some(count) = count.as_deref() {
+        args.push("--jobs");
+        args.push(count);
+    }
+    lforge(&args)
 }
 
 fn xml_with_path(path: &str) -> Vec<u8> {
@@ -188,6 +206,80 @@ fn status_reports_the_run_without_rescanning() {
     let document: Value = serde_json::from_str(stdout(&output)).unwrap();
     assert_eq!(document["stats"]["archives"]["completed"], 1);
     assert_eq!(document["run"]["status"], "complete");
+}
+
+/// One worker and many must record the same findings. Workers read rows of one
+/// archive at a time, so a row read twice, a row skipped, or a finding dropped
+/// on the way back to the writer shows up as a difference here and nowhere
+/// else. The archive holds every shape the parallel path has to handle: a
+/// document, a stored key, a wide string in a binary payload, and a nested
+/// archive, which comes back to the writer instead of being scanned.
+#[test]
+fn one_worker_and_eight_record_the_same_findings() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let mut document_key = spec(b"payload");
+    document_key.hash = Some(hash64(b"levels/props/a"));
+    let mut wide_key = spec(b"payload");
+    // A 64-bit path key is the stem, so the name's extension is not in it.
+    wide_key.hash = Some(hash64(b"levels/props/wide"));
+    let mut nested_key = spec(b"payload");
+    nested_key.hash = Some(hash64(b"levels/props/nested"));
+
+    // A payload no parser claims, holding a UTF-16LE name: only the wide pass
+    // can find it. The filler is zero so the payload reads as binary rather
+    // than as text in either encoding.
+    let mut wide = vec![0u8; 64];
+    for unit in "levels/props/wide.rpf".encode_utf16() {
+        wide.extend_from_slice(&unit.to_le_bytes());
+    }
+    wide.extend_from_slice(&[0, 0]);
+
+    let inner = assemble(&[nested_key], &[]);
+    let zip = zip_entries(&[("nested.rpf", &inner)]);
+    let outer = assemble(
+        &[
+            spec(&xml_with_path("levels/props/a.rpf")),
+            document_key,
+            spec(&wide),
+            wide_key,
+            spec(&zip),
+        ],
+        &[],
+    );
+    write_archive(&root, "levels.rpf", &outer);
+
+    let mut reports = Vec::new();
+    for jobs in [1usize, 8] {
+        let state = temp.path().join(format!("state-{jobs}.sqlite"));
+        let work = temp.path().join(format!("work-{jobs}"));
+        let lut = temp.path().join(format!("lut-{jobs}"));
+        let output = scan_jobs(&root, &state, &work, &lut, Some(jobs));
+        let document = summary(&output);
+        assert_eq!(document["run"]["status"], "complete", "{document}");
+        let luts = [
+            std::fs::read_to_string(lut.join("rpf9-hash64.lut")).unwrap_or_default(),
+            std::fs::read_to_string(lut.join("rpf9-key32.lut")).unwrap_or_default(),
+        ];
+        reports.push((jobs, document["stats"].clone(), luts));
+    }
+
+    let (_, one_stats, one_luts) = &reports[0];
+    let (_, eight_stats, eight_luts) = &reports[1];
+    assert_eq!(one_stats, eight_stats, "the counters differ");
+    assert_eq!(one_luts, eight_luts, "the exported LUTs differ");
+    // The fixture has to exercise the paths the comparison is meant to cover.
+    assert_eq!(one_stats["archives"]["nested"], 2, "{one_stats}");
+    assert!(
+        one_stats["hashes"]["unique"].as_u64().unwrap() >= 3,
+        "{one_stats}"
+    );
+    assert!(
+        one_stats["strings"]["matched"].as_u64().unwrap() >= 2,
+        "{one_stats}"
+    );
 }
 
 #[test]
