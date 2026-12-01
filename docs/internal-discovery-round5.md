@@ -391,6 +391,34 @@ as `unknown` — still resolves names, and it can never displace a name the newe
 table knows is a file name. A stored value stays in the table for the context
 that wants it, and never competes for a row's name.
 
+| file | keys | records | `filename` | `identifier` | `text` | `unknown` | unresolved |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `murmur3-x64-128.lut` | 911 451 | 882 520 | 744 726 | 0 | 860 830 | 0 | 28 931 |
+| `joaat.lut` | 206 553 | 200 104 | 36 369 | 0 | 163 615 | 120 | 8 264 |
+| `joaat-case-sensitive.lut` | 87 025 | 41 164 | 0 | 41 164 | 0 | 0 | 46 299 |
+| total | 1 205 029 | 1 123 788 | 781 095 | 41 164 | 1 024 445 | 120 | 83 494 |
+
+The counts of the last four columns are per record and can exceed the record
+count, because one text may serve several purposes. 723 036 records state both
+`filename` and `text`, and all of them are in the `hash64` table: the same key is
+addressed both by the bare text `s01_w16_055_hd` and by the typed path
+`s01_w16_055_hd.#dr`, whose stem is that text. One row states both uses rather
+than two rows arguing over the same key.
+
+Every key of the previous collection survives, and no text was added. Eight
+records went: the imported records that concatenated two spellings with ` | `.
+Neither alternative of any of them reproduces the key it was filed under, so
+none was ever a name; six of the keys are still named by another text, and two
+now carry no text at all.
+
+The `joaat.lut` figure of 120 `unknown` records is the collision set the version
+5 audit called unsafe paths: `pack:/nail_2_9_nail_02.clip` and 119 like it. A
+32-bit `joaat` collides, and a string that happens to reproduce a key states a
+fact about that key while being no name for it. The audit now separates the two:
+`path_unsafe` counts records that claim to be a file name and are not one, and
+fails the table; `unusable_names` counts records that claim nothing and cannot be
+a name, and reports them.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
