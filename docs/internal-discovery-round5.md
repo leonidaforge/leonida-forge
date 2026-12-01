@@ -215,6 +215,44 @@ them `SELECT DISTINCT ... FROM hash` or `NOT IN (SELECT ...)` with a
 Reading the index sequentially instead of by index order, and replacing the
 per-text lookup that the import uses with a single join, are both still open.
 
+## The LUT holds names, not keys
+
+Version 5 is `hash<TAB>text` and nothing else. It exists because version 4 mixed
+a proof with an inference and gave a reader no way to tell them apart. A `key32`
+record whose text was `occ_regions_5_2.#mt` sat at `0x000C6F4E`, which is
+`joaat("occ_regions_5_2")` and not `joaat` of the text. The record was sound by
+the engine's stem rule and false to anyone who hashed the text, and nothing in
+the file said which rule applied. On that LUT the split was 203 377 records
+proved by the text and 143 817 proved only by its stem.
+
+So the format now holds one kind of record: the text reproduces the key as
+written. The writer refuses anything else, and `debug names audit` checks the
+same single rule instead of the text-or-stem pair it accepted before, so the two
+cannot disagree. Placeholders, the record kind and the evidence field went with
+it; the key inventory stays in the state, where `debug discovery status` reports
+it.
+
+The extension is not lost, because the engine never hashed it. A reader recovers
+it from the entry type: a type whose names agreed on one suffix settles it alone
+(`2` is `#dr`, `3` is `#ft`, `67` is `#cd`, `73` is `#map`), and a type that
+carries several needs the payload magic (`15` is `#dr` or `#bdr`, `255` is `awc`,
+`bk2`, `meta`, `xml` or `txt`). `names::suffix` holds the measured table and
+resolves the magics this crate recognises. A type that was not measured, or a
+header that is not one of ours, yields no suffix rather than a guess.
+
+| | version 4 | version 5 |
+| --- | --- | --- |
+| `hash64` records | 1 640 545 | 882 520 |
+| `key32` records | 347 194 | 200 110 |
+| `hash64` size | 107 MB | 42.2 MiB |
+| `key32` size | 25.6 MB | 11.4 MiB |
+| export | 1 252 s | 44.5 s |
+
+Export also stopped collecting the key set first, which was a pass over
+63 000 831 occurrence rows to list keys the file no longer carries. Of the
+1 082 630 records written, an independent implementation of both hashes
+confirmed that every one reproduces its key.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
