@@ -310,6 +310,70 @@ fn export_writes_a_lut_that_the_existing_audit_reads() {
     assert_eq!(document["luts"][0]["problem"], Value::Null);
 }
 
+/// The audit reads version 5 records, so its checks run over them and not over
+/// the version 4 entries that such a table does not have.
+#[test]
+fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
+    let temp = tempfile::tempdir().unwrap();
+    let lut = temp.path().join("lut");
+    std::fs::create_dir_all(&lut).unwrap();
+    let header = |namespace: &str| format!("# leonida-forge-lut: 5\n# namespace: {namespace}\n\n");
+    let good = hash64(b"levels/props/a");
+    let escaped = hash64(b"levels/../secret");
+    let wrong = hash64(b"levels/props/b");
+    std::fs::write(
+        lut.join("rpf9-hash64.lut"),
+        format!(
+            "{}0x{good:016X}\tlevels/props/a\n\
+             0x{escaped:016X}\tlevels/../secret\n\
+             0x{wrong:016X}\tlevels/props/elsewhere\n",
+            header("hash64")
+        ),
+    )
+    .unwrap();
+    let key = joaat(b"levels/props/a.zdr");
+    std::fs::write(
+        lut.join("rpf9-key32.lut"),
+        format!("{}0x{key:08X}\tlevels/props/a.zdr\n", header("key32")),
+    )
+    .unwrap();
+
+    let audit = lforge(&[
+        "debug",
+        "names",
+        "audit",
+        "--lut",
+        lut.to_str().unwrap(),
+        "--json",
+    ]);
+    // The findings make the command fail, and it still writes the document.
+    assert!(!audit.status.success(), "{}", stdout(&audit));
+    let document: Value = serde_json::from_str(stdout(&audit)).unwrap();
+    assert_eq!(document["schema"], "leonida-forge.lut-audit/2");
+
+    // One record does not reproduce its key and one text is not a safe path,
+    // and neither is hidden by the table being version 5.
+    let hash64_lut = &document["luts"][0];
+    assert_eq!(hash64_lut["entries"], 0, "{hash64_lut}");
+    assert_eq!(hash64_lut["strings"], 3, "{hash64_lut}");
+    assert_eq!(hash64_lut["verified"], 2, "{hash64_lut}");
+    assert_eq!(hash64_lut["unverified"], 1, "{hash64_lut}");
+    assert_eq!(
+        hash64_lut["unverified_examples"].as_array().unwrap().len(),
+        1,
+        "{hash64_lut}"
+    );
+    assert_eq!(hash64_lut["path_unsafe"], 1, "{hash64_lut}");
+    assert_eq!(hash64_lut["named_keys"], 2, "{hash64_lut}");
+    assert_eq!(hash64_lut["ok"], false, "{hash64_lut}");
+    assert_eq!(document["ok"], false, "{document}");
+
+    let key32_lut = &document["luts"][1];
+    assert_eq!(key32_lut["named_keys"], 1, "{key32_lut}");
+    assert_eq!(key32_lut["path_unsafe"], 0, "{key32_lut}");
+    assert_eq!(key32_lut["ok"], true, "{key32_lut}");
+}
+
 /// A name a scan could not see, imported from a table, names the key it
 /// addresses without inventing a key of its own.
 #[test]

@@ -1552,20 +1552,37 @@ fn print_harvest_text(summary: &Value) -> Result<(), String> {
     Ok(())
 }
 
-const AUDIT_SCHEMA: &str = "leonida-forge.lut-audit/1";
+const AUDIT_SCHEMA: &str = "leonida-forge.lut-audit/2";
 
+/// How many failing records an audit spells out before it only counts them.
+const AUDIT_EXAMPLES: usize = 20;
+
+/// What an audit found in one table.
+///
+/// A record is a key and the text that addresses it, in either shape the format
+/// has: a filename-safe entry, or general text. Every check below runs over both
+/// shapes, because a version 5 table holds only the second and a check that
+/// walked the first alone would pass by inspecting nothing.
 #[derive(Debug, Default)]
 struct LutAudit {
     file: String,
     namespace: Option<String>,
+    /// Filename-safe records.
     entries: usize,
-    verified: usize,
-    unverified: Vec<String>,
+    /// General matched text.
     strings: usize,
+    /// Records whose text reproduces their key, of both shapes.
+    verified: usize,
+    /// Records whose text does not.
+    unverified: usize,
+    unverified_examples: Vec<String>,
+    /// The same two counts over the text records alone.
     verified_strings: usize,
-    unverified_strings: Vec<String>,
+    unverified_strings: usize,
+    unverified_string_examples: Vec<String>,
     duplicate_records: usize,
     unnamed: usize,
+    /// Distinct keys addressed by a filename-safe text.
     named_keys: usize,
     keys_with_text: usize,
     keys: usize,
@@ -1579,10 +1596,12 @@ struct LutAudit {
 }
 
 impl LutAudit {
+    /// A table is sound when nothing failed to read, no record contradicts its
+    /// own key, and the key count agrees with the records and the unnamed list.
     fn ok(&self) -> bool {
         self.problem.is_none()
-            && self.verified == self.entries
-            && self.verified_strings == self.strings
+            && self.unverified == 0
+            && self.unverified_strings == 0
             && self.keys == self.keys_with_text + self.unnamed
     }
 
@@ -1592,11 +1611,12 @@ impl LutAudit {
             "namespace": self.namespace,
             "entries": self.entries,
             "verified": self.verified,
-            "unverified": self.unverified.len(),
-            "unverified_examples": self.unverified,
+            "unverified": self.unverified,
+            "unverified_examples": self.unverified_examples,
             "strings": self.strings,
             "verified_strings": self.verified_strings,
             "unverified_strings": self.unverified_strings,
+            "unverified_string_examples": self.unverified_string_examples,
             "duplicate_records": self.duplicate_records,
             "unnamed": self.unnamed,
             "named_keys": self.named_keys,
@@ -1624,64 +1644,90 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         unnamed: lut.unnamed().len(),
         ..LutAudit::default()
     };
+    // A version 5 record must reproduce its key as written: the format has no
+    // field that could say which of two rules a line obeys.
+    let text_verified = |string: &lforge_rage9::rpf::names::lut::LutString| {
+        if lut.is_stems() {
+            lforge_rage9::rpf::names::lut::reproduces(&string.text, string.hash)
+        } else {
+            string.verified
+        }
+    };
+    // Both shapes are the same thing here: a key, the text that addresses it,
+    // and whether that text was confirmed.
+    let records = lut
+        .entries()
+        .iter()
+        .map(|entry| (entry.hash, entry.name.as_str(), entry.verified))
+        .chain(
+            lut.strings()
+                .iter()
+                .map(|string| (string.hash, string.text.as_str(), text_verified(string))),
+        );
     let mut by_key: BTreeMap<(Class, u64), BTreeSet<Vec<u8>>> = BTreeMap::new();
     let mut spellings: BTreeMap<(Class, u64, Vec<u8>), usize> = BTreeMap::new();
-    for entry in lut.entries() {
-        if entry.verified {
+    let mut named: BTreeSet<Key> = BTreeSet::new();
+    for (key, text, verified) in records {
+        if verified {
             audit.verified += 1;
-        } else if audit.unverified.len() < 20 {
-            audit
-                .unverified
-                .push(format!("{} {}", entry.hash.canonical(), entry.name));
+        } else {
+            audit.unverified += 1;
+            if audit.unverified_examples.len() < AUDIT_EXAMPLES {
+                audit
+                    .unverified_examples
+                    .push(format!("{} {text}", key.canonical()));
+            }
         }
-        let normalized = lforge_rage9::rpf::names::table::normalized(&entry.name);
+        let normalized = lforge_rage9::rpf::names::table::normalized(text);
         by_key
-            .entry((entry.hash.class(), entry.hash.value()))
+            .entry((key.class(), key.value()))
             .or_default()
             .insert(normalized.clone());
         *spellings
-            .entry((entry.hash.class(), entry.hash.value(), normalized))
+            .entry((key.class(), key.value(), normalized))
             .or_default() += 1;
-        if lforge_rage9::rpf::names::relative_path(&entry.name).is_none() {
-            audit.path_unsafe += 1;
-            if audit.path_unsafe_examples.len() < 20 {
-                audit.path_unsafe_examples.push(entry.name.clone());
+        match lforge_rage9::rpf::names::relative_path(text) {
+            Some(_) => {
+                named.insert(key);
+            }
+            None => {
+                audit.path_unsafe += 1;
+                if audit.path_unsafe_examples.len() < AUDIT_EXAMPLES {
+                    audit.path_unsafe_examples.push(text.to_string());
+                }
             }
         }
-        if let Some(extension) = extension_of(&entry.name) {
+        if let Some(extension) = extension_of(text) {
             *audit
                 .extensions
                 .entry(extension.to_ascii_lowercase())
                 .or_default() += 1;
         }
     }
-    audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
     for string in lut.strings() {
-        // A version 5 record must reproduce its key as written: the format has
-        // no field that could say which of two rules a line obeys.
-        let reproduced = if lut.is_stems() {
-            lforge_rage9::rpf::names::lut::reproduces(&string.text, string.hash)
-        } else {
-            string.verified
-        };
-        if reproduced {
+        if text_verified(string) {
             audit.verified_strings += 1;
-        } else if audit.unverified_strings.len() < 20 {
-            audit
-                .unverified_strings
-                .push(format!("{} {}", string.hash.canonical(), string.text));
+        } else {
+            audit.unverified_strings += 1;
+            if audit.unverified_string_examples.len() < AUDIT_EXAMPLES {
+                audit.unverified_string_examples.push(format!(
+                    "{} {}",
+                    string.hash.canonical(),
+                    string.text
+                ));
+            }
         }
-        let normalized = lforge_rage9::rpf::names::table::normalized(&string.text);
-        by_key
-            .entry((string.hash.class(), string.hash.value()))
-            .or_default()
-            .insert(normalized);
     }
-    audit.named_keys = lut.named_keys();
+    audit.normalized_duplicates = spellings.values().map(|count| count - 1).sum();
+    audit.named_keys = named.len();
     audit.keys_with_text = lut.keys_with_text();
     audit.keys = lut.keys();
     audit.ambiguous_keys = by_key.values().filter(|names| names.len() > 1).count();
-    for ((class, value), names) in by_key.iter().filter(|(_, names)| names.len() > 1).take(20) {
+    for ((class, value), names) in by_key
+        .iter()
+        .filter(|(_, names)| names.len() > 1)
+        .take(AUDIT_EXAMPLES)
+    {
         let key = match class {
             Class::Hash64 => Key::Hash64(*value).canonical(),
             Class::Key32 => Key::Key32(*value as u32).canonical(),
@@ -1781,27 +1827,27 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                 Some(problem) => println!("{}: not read: {problem}", audit.file),
                 None => {
                     println!(
-                        "{}: {} entries ({} verified), {} strings ({} verified), {} unnamed keys, \
-                         {} keys ({} with text, {} named), {} ambiguous keys, {} normalized \
-                         duplicates, {} path-unsafe names, {} duplicate records",
+                        "{}: {} entries and {} text records, {} verified, {} unverified, {} keys \
+                         ({} with text, {} named), {} unnamed keys, {} ambiguous keys, {} \
+                         normalized duplicates, {} path-unsafe texts, {} duplicate records",
                         audit.file,
                         audit.entries,
-                        audit.verified,
                         audit.strings,
-                        audit.verified_strings,
-                        audit.unnamed,
+                        audit.verified,
+                        audit.unverified,
                         audit.keys,
                         audit.keys_with_text,
                         audit.named_keys,
+                        audit.unnamed,
                         audit.ambiguous_keys,
                         audit.normalized_duplicates,
                         audit.path_unsafe,
                         audit.duplicate_records
                     );
-                    for example in &audit.unverified {
+                    for example in &audit.unverified_examples {
                         println!("  unverified: {example}");
                     }
-                    for example in &audit.unverified_strings {
+                    for example in &audit.unverified_string_examples {
                         println!("  unverified string: {example}");
                     }
                     for example in &audit.ambiguous_examples {

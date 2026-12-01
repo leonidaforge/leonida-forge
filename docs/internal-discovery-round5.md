@@ -232,6 +232,24 @@ cannot disagree. Placeholders, the record kind and the evidence field went with
 it; the key inventory stays in the state, where `debug discovery status` reports
 it.
 
+The audit had to be taught the new shape rather than only the new rule. Version 4
+kept filename-safe names and general text in separate lists, and the audit walked
+the first, so on a version 5 table it was walking an empty list: `path_unsafe`,
+`extensions`, `named_keys` and the verified counts all read zero because nothing
+had been looked at, and `ok` passed on `0 == 0`. It now runs one set of checks
+over both record shapes, reports its counts rather than the length of a truncated
+example list, and passes only when no record contradicts its key. The difference
+is not academic: on the exported `key32` table the honest audit finds 126 texts
+that are not safe paths and 17 normalized duplicates, where the previous one
+reported zero of each.
+
+Those 126 are collision artefacts, not errors. A 32-bit `joaat` has collisions,
+and a garbage string that happens to hash to a real key reproduces it as truly as
+a name does; the `key32` table writes 200 110 texts over 198 289 keys for that
+reason. They are harmless as data and misleading as names, and a consumer that
+applies them as names must check the path — the Explorer does, through
+`relative_path`, and the command line does not.
+
 The extension is not lost, because the engine never hashed it. A reader recovers
 it from the entry type, and the engine answers that question itself: its loader
 keeps a table of extension strings indexed by type id, in three rows of
