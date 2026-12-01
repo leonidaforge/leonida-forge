@@ -40,7 +40,7 @@ use std::path::Path;
 
 use super::resolve::verifies;
 use super::table::{MAX_ENTRIES, MAX_LINE, checked_name};
-use super::{Class, Key};
+use super::{Class, Key, hash64, joaat};
 
 /// The format version written when every record is a filename name.
 pub const VERSION: u32 = 1;
@@ -51,9 +51,14 @@ pub const VERSION_STRINGS: u32 = 3;
 /// The format version written when at least one record states how its key was
 /// established.
 pub const VERSION_EVIDENCE: u32 = 4;
+/// The format version that holds only `hash<TAB>text` records, where the text
+/// itself reproduces the key. It carries no extension, no placeholder and no
+/// evidence: a reader appends the extension its entry type establishes.
+pub const VERSION_STEMS: u32 = 5;
 /// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
-/// the complete key set.
-pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// the complete key set, and 64 MiB before a run resolved most of it: the
+/// `hash64` file alone reaches 107 MB when 97% of its keys carry a name.
+pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Unnamed keys one LUT may hold.
 pub const MAX_UNNAMED: usize = 4 << 20;
 /// General string records one LUT may hold.
@@ -170,6 +175,18 @@ impl From<io::Error> for LutError {
     }
 }
 
+/// Whether the text itself, without stripping anything, reproduces the key.
+///
+/// A version 5 record must satisfy this. The extension is not part of the
+/// text, so a reader supplies it from the entry type; a text that needs its
+/// stem hashed would leave the reader unable to tell the two apart.
+fn reproduces(text: &str, key: Key) -> bool {
+    match key {
+        Key::Hash64(hash) => hash64(text.as_bytes()) == hash,
+        Key::Key32(value) => joaat(text.as_bytes()) == value,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LutEntry {
     pub hash: Key,
@@ -199,6 +216,9 @@ pub struct Lut {
     unnamed: Vec<Key>,
     /// Evidence for the keys whose origin is not a stored field.
     evidence: BTreeMap<Key, Evidence>,
+    /// Whether this is a version 5 file: every record is a stem the text itself
+    /// reproduces, and the key set and extensions are not part of it.
+    stems: bool,
     duplicates: usize,
 }
 
@@ -231,6 +251,7 @@ impl Lut {
         let mut unnamed_seen = HashSet::new();
         let mut evidence_of: BTreeMap<Key, Evidence> = BTreeMap::new();
         let mut duplicates = 0;
+        let mut stems = false;
         for (number, raw) in bytes.split(|&byte| byte == b'\n').enumerate() {
             let line_number = number + 1;
             let line = raw.strip_suffix(b"\r").unwrap_or(raw);
@@ -246,17 +267,19 @@ impl Lut {
                     .map_err(|_| invalid(line_number, "the format version is not a number"))?;
                 if !matches!(
                     declared,
-                    VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE
+                    VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE | VERSION_STEMS
                 ) {
                     return Err(invalid(
                         line_number,
                         &format!(
                             "unsupported format version {declared}; expected {VERSION}, \
-                             {VERSION_UNNAMED}, {VERSION_STRINGS} or {VERSION_EVIDENCE}"
+                             {VERSION_UNNAMED}, {VERSION_STRINGS}, {VERSION_EVIDENCE} or \
+                             {VERSION_STEMS}"
                         ),
                     ));
                 }
                 version = Some(declared);
+                stems = declared == VERSION_STEMS;
                 continue;
             }
             if let Some(rest) = trimmed.strip_prefix(NAMESPACE_MARKER) {
@@ -294,6 +317,12 @@ impl Lut {
                     "a version 4 record needs a hash, a value, a kind and evidence",
                 ));
             }
+            if declared_version == VERSION_STEMS && fields.len() != 2 {
+                return Err(invalid(
+                    line_number,
+                    "a version 5 record needs a hash and a text",
+                ));
+            }
             match fields.as_slice() {
                 [hash] => {
                     if declared_version < VERSION_UNNAMED {
@@ -320,6 +349,25 @@ impl Lut {
                     let name = checked_name(name).ok_or_else(|| {
                         invalid(line_number, "the name is empty or contains controls")
                     })?;
+                    if declared_version == VERSION_STEMS {
+                        let string = LutString {
+                            verified: reproduces(&name, hash),
+                            hash,
+                            text: name,
+                        };
+                        if !string_seen.insert(string.clone()) {
+                            duplicates += 1;
+                            continue;
+                        }
+                        if strings.len() >= MAX_STRINGS {
+                            return Err(invalid(
+                                line_number,
+                                &format!("more than {MAX_STRINGS} string records"),
+                            ));
+                        }
+                        strings.push(string);
+                        continue;
+                    }
                     let entry = LutEntry {
                         verified: verifies(&name, hash),
                         hash,
@@ -465,6 +513,7 @@ impl Lut {
             strings,
             unnamed,
             evidence: evidence_of,
+            stems,
             duplicates,
         };
         table.sort();
@@ -616,10 +665,77 @@ impl Lut {
             strings: string_records,
             unnamed: keys,
             evidence,
+            stems: false,
             duplicates,
         };
         table.sort();
         Ok(table)
+    }
+
+    /// A version 5 table: `hash<TAB>text` only, where the text reproduces the
+    /// key as written.
+    ///
+    /// A text that its own namespace's function does not reproduce is refused
+    /// rather than written, so no reader has to guess which rule a line obeys.
+    /// Texts that differ only by case fold to one key, and only the first
+    /// spelling of each is kept, because they name the same thing.
+    pub fn stems(
+        namespace: Class,
+        mappings: impl IntoIterator<Item = (Key, String)>,
+    ) -> Result<Self, LutError> {
+        let mut records: Vec<LutString> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut folded = HashSet::new();
+        let mut duplicates = 0;
+        for (hash, text) in mappings {
+            if hash.class() != namespace {
+                return Err(invalid(
+                    0,
+                    &format!(
+                        "{} is not a {} key",
+                        hash.canonical(),
+                        namespace.namespace()
+                    ),
+                ));
+            }
+            let text = checked_name(&text)
+                .ok_or_else(|| invalid(0, "a text is empty or contains controls"))?;
+            if !reproduces(&text, hash) {
+                continue;
+            }
+            let record = LutString {
+                verified: true,
+                hash,
+                text,
+            };
+            if !seen.insert(record.clone()) {
+                duplicates += 1;
+                continue;
+            }
+            if !folded.insert((hash, record.text.to_ascii_lowercase())) {
+                duplicates += 1;
+                continue;
+            }
+            if records.len() >= MAX_STRINGS {
+                return Err(invalid(0, &format!("more than {MAX_STRINGS} records")));
+            }
+            records.push(record);
+        }
+        records.sort_by(|a, b| {
+            a.hash
+                .value()
+                .cmp(&b.hash.value())
+                .then_with(|| a.text.cmp(&b.text))
+        });
+        Ok(Self {
+            namespace,
+            entries: Vec::new(),
+            strings: records,
+            unnamed: Vec::new(),
+            evidence: BTreeMap::new(),
+            stems: true,
+            duplicates,
+        })
     }
 
     pub fn namespace(&self) -> Class {
@@ -694,6 +810,19 @@ impl Lut {
     /// a stored field, so a file whose keys are all stored stays byte-identical
     /// to what the earlier versions wrote.
     pub fn to_text(&self) -> String {
+        if self.stems {
+            let mut text = format!(
+                "{VERSION_MARKER} {VERSION_STEMS}\n{NAMESPACE_MARKER} {}\n\n",
+                self.namespace.namespace()
+            );
+            for record in &self.strings {
+                text.push_str(&record.hash.canonical());
+                text.push('\t');
+                text.push_str(&record.text);
+                text.push('\n');
+            }
+            return text;
+        }
         let states_evidence = self
             .evidence
             .values()
