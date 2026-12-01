@@ -46,10 +46,10 @@ pub enum Command {
         /// Executable that authenticates processed RPF9 metadata
         #[arg(long)]
         executable: Option<PathBuf>,
-        /// Write rpf9-hash64.lut and rpf9-key32.lut here when the scan ends
+        /// Write the name tables here when the scan ends
         #[arg(long)]
         lut: Option<PathBuf>,
-        /// Directory holding the previous rpf9-*.lut pair to compare against
+        /// Directory holding the tables to compare against
         #[arg(long)]
         baseline: Option<PathBuf>,
         /// Replace LUT files that already exist
@@ -142,7 +142,7 @@ pub enum Command {
         state: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        /// Add the rpf9-*.lut pair in this directory first
+        /// Add the tables in this directory first
         #[arg(long)]
         merge: Option<PathBuf>,
         #[arg(long)]
@@ -1169,6 +1169,7 @@ fn export(
             json!({
                 "path": file.path,
                 "namespace": file.namespace,
+                "algorithm": file.algorithm,
                 "keys": file.keys,
                 "named_keys": file.named_keys,
                 "name_records": file.name_records,
@@ -1301,6 +1302,7 @@ fn summary(
         "export": exported.iter().map(|file| json!({
             "path": file.path,
             "namespace": file.namespace,
+            "algorithm": file.algorithm,
             "keys": file.keys,
             "named_keys": file.named_keys,
             "name_records": file.name_records,
@@ -1336,12 +1338,12 @@ struct BaselineFile {
 fn read_baseline(directory: &Path) -> Result<Baseline, String> {
     if !directory.is_dir() {
         return Err(format!(
-            "{} is not a directory holding rpf9-*.lut files",
+            "{} is not a directory holding name tables",
             directory.display()
         ));
     }
     let mut baseline = Baseline::default();
-    for name in ["rpf9-hash64.lut", "rpf9-key32.lut"] {
+    for name in Class::ALL.map(Class::lut_file) {
         let path = directory.join(name);
         if !path.is_file() {
             continue;
@@ -1373,7 +1375,7 @@ fn read_baseline(directory: &Path) -> Result<Baseline, String> {
     }
     if baseline.keys.is_empty() && baseline.unnamed.is_empty() {
         return Err(format!(
-            "{} holds neither rpf9-hash64.lut nor rpf9-key32.lut",
+            "{} holds no table named after a hash algorithm",
             directory.display()
         ));
     }
@@ -1670,7 +1672,7 @@ mod tests {
         )
         .unwrap();
         let files = store.export(&temp.path().join("lut"), false, None).unwrap();
-        assert_eq!(files.len(), 2);
-        assert!(temp.path().join("lut/rpf9-hash64.lut").is_file());
+        assert_eq!(files.len(), 3);
+        assert!(temp.path().join("lut/murmur3-x64-128.lut").is_file());
     }
 }

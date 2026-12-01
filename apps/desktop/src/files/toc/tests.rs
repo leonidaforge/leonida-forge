@@ -619,7 +619,7 @@ fn names_come_from_a_lut_beside_the_executable() {
     let directory = temp.path().join("bin");
     fs::create_dir(&directory).unwrap();
     fs::write(
-        directory.join("rpf9-hash64.lut"),
+        directory.join("murmur3-x64-128.lut"),
         format!("# leonida-forge-lut: 1\n# namespace: hash64\n\n0x{item:016X}\tProps/Item.ydr\n"),
     )
     .unwrap();

@@ -210,19 +210,24 @@ fn export_writes_only_texts_that_reproduce_their_key() {
         .iter()
         .find(|file| file.namespace == "hash64")
         .unwrap();
-    // A key with no text is not written at all: version 5 is a name table.
-    assert_eq!(file.keys, 1);
+    // Both keys stay in the file: the named one as a text, the other with an
+    // empty text column, so a later name can still be matched to it.
+    assert_eq!(file.keys, 2);
     assert_eq!(file.named_keys, 1);
     assert_eq!(file.name_records, 0);
     assert_eq!(file.string_records, 1);
-    assert_eq!(file.unnamed, 0);
+    assert_eq!(file.unnamed, 1);
     let text = std::fs::read_to_string(&file.path).unwrap();
     assert!(text.starts_with("# leonida-forge-lut: 5\n"), "{text}");
     assert!(text.contains("\tlevels/props/a\n"), "{text}");
+    assert!(
+        text.contains(&format!("{}\t\n", unmatched.canonical())),
+        "{text}"
+    );
     let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.strings().len(), 1);
     assert!(parsed.strings()[0].verified);
-    assert!(parsed.unnamed().is_empty());
+    assert_eq!(parsed.unnamed(), [unmatched].as_slice());
 }
 
 /// A text can address a key and still not be a name, or not be writable at all.
@@ -493,7 +498,11 @@ fn export_merges_a_previous_lut_instead_of_dropping_it() {
     )
     .unwrap();
     let merge = tempfile::tempdir().unwrap();
-    std::fs::write(merge.path().join("rpf9-hash64.lut"), previous.to_text()).unwrap();
+    std::fs::write(
+        merge.path().join(Class::Hash64.lut_file()),
+        previous.to_text(),
+    )
+    .unwrap();
     let output = tempfile::tempdir().unwrap();
     let files = store
         .export(output.path(), false, Some(merge.path()))
@@ -502,13 +511,17 @@ fn export_merges_a_previous_lut_instead_of_dropping_it() {
         .iter()
         .find(|file| file.namespace == "hash64")
         .unwrap();
-    assert_eq!(file.keys, 2);
+    // The scan's own key, the merged name and the merged unresolved key.
+    assert_eq!(file.keys, 3);
     let text = std::fs::read_to_string(&file.path).unwrap();
     assert!(text.contains("\tlevels/props/a\n"), "{text}");
     assert!(text.contains("\tlevels/previous/b\n"), "{text}");
-    // A key an earlier format wrote without text is not carried over: version 5
-    // is a name table, not a key set.
-    assert!(!text.contains(&previous_unnamed.canonical()), "{text}");
+    // A key an earlier table wrote without a text is carried over, so a name
+    // imported later can still reach it.
+    assert!(
+        text.contains(&format!("{}\t\n", previous_unnamed.canonical())),
+        "{text}"
+    );
 }
 
 #[test]

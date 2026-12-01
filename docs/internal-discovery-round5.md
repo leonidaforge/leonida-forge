@@ -293,6 +293,53 @@ Export also stopped collecting the key set first, which was a pass over
 1 082 630 records written, an independent implementation of both hashes
 confirmed that every one reproduces its key.
 
+## The collection the application ships
+
+The tables above were published in the research repository, next to a small
+declared seed in `crates/rage9/data` that the application actually loaded. That
+put the names where nothing read them and left the seed where everything read it.
+A table of names is application data, so the collection moved into the
+application and replaced the seed.
+
+Three things had to change for the collection to be complete.
+
+**A key with no name keeps its row.** Version 5 records were written only where a
+text reproduced the key, so 28 931 `hash64` keys, 8 264 `key32` keys and 46 297
+`metadata32` keys — keys the installation stores and no discovered text explains
+— existed only in the state database. They are now written with an empty text
+column, and the tab stays. The reader treats such a line as an unnamed key,
+which is the record version 2 already had, so no new version was needed. Ordinary
+name resolution skips them; export, merge and import read them, which is the
+point: a name imported later lands on a key the installation already had,
+without another scan.
+
+**Files are named after the hash function.** `rpf9-hash64.lut` and
+`rpf9-key32.lut` named an archive format and left the third namespace out
+entirely. The three namespaces use three functions, and the function is what
+decides whether a text reproduces a key:
+
+| file | namespace | algorithm | width |
+| --- | --- | --- | --- |
+| `murmur3-x64-128.lut` | `hash64` | MurmurHash3 x64-128, first word | 64 |
+| `joaat.lut` | `key32` | Jenkins one-at-a-time over folded bytes | 32 |
+| `joaat-case-sensitive.lut` | `metadata32` | Jenkins one-at-a-time over the bytes as written | 32 |
+
+`key32` and `metadata32` are not consolidated, although both are Jenkins
+one-at-a-time. The path hash folds ASCII case and `\`; a document identifier does
+not. One file cannot be validated by one function if its records were produced by
+two, and the whole point of version 5 is that a reader can check every line
+without knowing where it came from.
+
+**The complete collection is what is embedded.** `Builtin` reads all three files
+from `crates/rage9/data`, and a file of the same name beside the executable is
+still merged after them. The name table holds every namespace at once, so its
+entry cap had to rise from 2^20 to 4 * 2^20.
+
+The cost of loading everything by default is real and is not paid down here:
+parsing the three tables takes about 3.1 s per process, and the release binary
+grew to 127 MB. Both are straightforward to address — an index next to the data,
+or a lazier merge — and both belong with the performance work this task defers.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D
@@ -403,7 +450,7 @@ Two launcher defects cost a run each, and both are worth remembering.
   quote pair on a token that contains a space and re-escapes it on one that
   does not, so `"C:\...\baseline-c24095f"` reached the binary with the quote
   characters in the value and the baseline was rejected as "not a directory
-  holding rpf9-*.lut files". Arguments are passed as plain values now, and
+  holding the name tables". Arguments are passed as plain values now, and
   PowerShell quotes the native command line itself.
 
 The script prints the command line before running it, so this class of defect

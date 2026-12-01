@@ -88,13 +88,7 @@ impl HashIndex {
         self.entries
             .iter()
             .filter(move |((kind, _), _)| *kind == class)
-            .map(|((kind, value), rows)| {
-                let key = match kind {
-                    Class::Hash64 => Key::Hash64(*value),
-                    Class::Key32 => Key::Key32(*value as u32),
-                };
-                (key, rows.as_slice())
-            })
+            .map(|((kind, value), rows)| (kind.key(*value), rows.as_slice()))
     }
 }
 

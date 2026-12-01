@@ -1,25 +1,38 @@
 //! The name mappings the application carries.
 //!
-//! One LUT per namespace is embedded in the binary. A file with the same name
-//! beside the executable is read as well and merged after the embedded
-//! records, so a newer table can be dropped in without rebuilding. Nothing is
-//! read from beside an archive: the file there is a `<archive>.names.txt` table
-//! of candidate paths.
+//! One LUT per hashing algorithm is embedded in the binary. A file with the
+//! same name beside the executable is read as well and merged after the
+//! embedded records, so a newer table can be dropped in without rebuilding.
+//! Nothing is read from beside an archive: the file there is a
+//! `<archive>.names.txt` table of candidate paths.
+//!
+//! The files are named for their algorithm, not for an archive format. Two
+//! namespaces share a file only when they share a hash function, because the
+//! function is what decides whether a text reproduces a key.
 
 use std::path::{Path, PathBuf};
 
+use super::Class;
 use super::lut::{Lut, LutError};
 use super::table::StringTable;
 
-const HASH64_FILE: &str = "rpf9-hash64.lut";
-const KEY32_FILE: &str = "rpf9-key32.lut";
+const HASH64_FILE: &str = Class::Hash64.lut_file();
+const KEY32_FILE: &str = Class::Key32.lut_file();
+const METADATA32_FILE: &str = Class::Metadata32.lut_file();
 
 /// The file names the application reads beside the executable.
-pub const FILES: [&str; 2] = [HASH64_FILE, KEY32_FILE];
+pub const FILES: [&str; 3] = [HASH64_FILE, KEY32_FILE, METADATA32_FILE];
 
-const EMBEDDED: [(&str, &[u8]); 2] = [
-    (HASH64_FILE, include_bytes!("../../../data/rpf9-hash64.lut")),
-    (KEY32_FILE, include_bytes!("../../../data/rpf9-key32.lut")),
+const EMBEDDED: [(&str, &[u8]); 3] = [
+    (
+        HASH64_FILE,
+        include_bytes!("../../../data/murmur3-x64-128.lut"),
+    ),
+    (KEY32_FILE, include_bytes!("../../../data/joaat.lut")),
+    (
+        METADATA32_FILE,
+        include_bytes!("../../../data/joaat-case-sensitive.lut"),
+    ),
 ];
 
 /// The LUTs embedded in the binary, with their file names and bytes. No file
@@ -102,7 +115,7 @@ impl Builtin {
             Ok(lut) => Source {
                 file,
                 path,
-                entries: lut.entries().len(),
+                entries: lut.records(),
                 verified: lut.verified(),
                 added: self.table.merge_lut(&lut),
                 problem: None,

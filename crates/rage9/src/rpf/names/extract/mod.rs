@@ -734,10 +734,7 @@ pub fn hash_literal(text: &str, field: Option<&str>) -> Option<HashCandidate> {
         }
     }
     let value = u64::from_str_radix(body, 16).ok()?;
-    let key = match class {
-        Class::Hash64 => Key::Hash64(value),
-        Class::Key32 => Key::Key32(value as u32),
-    };
+    let key = class.key(value);
     Some(HashCandidate {
         key,
         method: if prefixed { "hex_literal" } else { "hex_field" },

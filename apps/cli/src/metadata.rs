@@ -379,6 +379,7 @@ pub(crate) fn resolution_json(row: &RowNames) -> Value {
     let namespace = match row.namespace {
         Namespace::Hash64 => json!("hash64"),
         Namespace::Key32 => json!("key32"),
+        Namespace::Metadata32 => json!("metadata32"),
         Namespace::Mixed => json!("mixed"),
         Namespace::Unknown => Value::Null,
     };
@@ -397,6 +398,7 @@ pub(crate) fn resolution_json(row: &RowNames) -> Value {
                 "algorithm": match name.algorithm {
                     Class::Hash64 => "hash64",
                     Class::Key32 => "key32",
+                    Class::Metadata32 => "metadata32",
                 },
                 "verified": name.verified,
             }))

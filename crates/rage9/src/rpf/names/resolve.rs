@@ -24,6 +24,9 @@ use crate::rpf::metadata::Entry;
 pub enum Namespace {
     Hash64,
     Key32,
+    /// A document identifier. No archive row stores one, so this describes a
+    /// name's namespace and never a row's.
+    Metadata32,
     /// Candidates from both classes address the row.
     Mixed,
     /// The type's class is unknown and the row stores both keys or none.
@@ -35,6 +38,7 @@ impl Namespace {
         match self {
             Namespace::Hash64 => Some("hash64"),
             Namespace::Key32 => Some("key32"),
+            Namespace::Metadata32 => Some("metadata32"),
             Namespace::Mixed => Some("mixed"),
             Namespace::Unknown => None,
         }
@@ -46,6 +50,7 @@ impl From<Class> for Namespace {
         match class {
             Class::Hash64 => Namespace::Hash64,
             Class::Key32 => Namespace::Key32,
+            Class::Metadata32 => Namespace::Metadata32,
         }
     }
 }
@@ -304,6 +309,7 @@ impl<'a> Resolver<'a> {
         let (class, value) = match address.key {
             Key::Hash64(hash) => (Class::Hash64, hash),
             Key::Key32(key) => (Class::Key32, u64::from(key)),
+            Key::Metadata32(key) => (Class::Metadata32, u64::from(key)),
         };
         let rows: Vec<u32> = index
             .get(&(class, value))
@@ -332,6 +338,7 @@ impl<'a> Resolver<'a> {
         let (class, value) = match declared {
             Key::Hash64(hash) => (Class::Hash64, hash),
             Key::Key32(key) => (Class::Key32, u64::from(key)),
+            Key::Metadata32(key) => (Class::Metadata32, u64::from(key)),
         };
         let verified = verifies(name, declared);
         let rows: Vec<u32> = index
@@ -391,6 +398,10 @@ fn strength(name: &Name) -> u8 {
 /// named the entry.
 pub(crate) fn verifies(name: &str, declared: Key) -> bool {
     let bytes = name.as_bytes();
+    // A document identifier is hashed exactly as written, with no stem rule.
+    if let Key::Metadata32(key) = declared {
+        return crate::schema::identifier_hash(bytes) == key;
+    }
     let stem = match bytes.iter().rposition(|&byte| byte == b'.') {
         Some(dot) => &bytes[..dot],
         None => bytes,
@@ -398,6 +409,7 @@ pub(crate) fn verifies(name: &str, declared: Key) -> bool {
     [bytes, stem].into_iter().any(|candidate| match declared {
         Key::Hash64(hash) => hash64(candidate) == hash,
         Key::Key32(key) => joaat(candidate) == key,
+        Key::Metadata32(_) => false,
     })
 }
 
@@ -421,6 +433,7 @@ fn namespace(row: &RowKey, names: &[Name], types: &Types) -> Namespace {
         match name.algorithm {
             Class::Hash64 => hash64 = true,
             Class::Key32 => key32 = true,
+            Class::Metadata32 => {}
         }
     }
     match (hash64, key32) {

@@ -112,14 +112,13 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Revalidate LUT records and compare the bundled tables with a Research
-    /// checkout. Reads only; writes nothing
+    /// Revalidate a name table's records. Reads only; writes nothing
     Audit {
-        /// A directory holding `rpf9-hash64.lut` and `rpf9-key32.lut` to audit
-        /// instead of the bundled tables
+        /// A directory holding the name tables to audit instead of the
+        /// bundled ones
         #[arg(long)]
         lut: Option<PathBuf>,
-        /// A Research checkout's `names` directory to compare with
+        /// A directory of tables to read back and compare with the bundled ones
         #[arg(long)]
         research: Option<PathBuf>,
         #[arg(long)]
@@ -533,7 +532,7 @@ impl Discovery {
                     value["namespace"] = match type_id.and_then(|t| self.types.class(t)) {
                         Some(Class::Hash64) => json!("hash64"),
                         Some(Class::Key32) => json!("key32"),
-                        None => Value::Null,
+                        Some(Class::Metadata32) | None => Value::Null,
                     };
                     value
                 })
@@ -652,7 +651,7 @@ fn discover(
             match row_namespace(&discovery.types, type_id, hash, key) {
                 Some(Class::Hash64) => discovery.namespace_rows.hash64 += 1,
                 Some(Class::Key32) => discovery.namespace_rows.key32 += 1,
-                None => discovery.namespace_rows.unknown += 1,
+                Some(Class::Metadata32) | None => discovery.namespace_rows.unknown += 1,
             }
             discovery
                 .type_rows
@@ -1250,6 +1249,8 @@ fn occurrence_allows(types: &Types, type_id: Option<u8>, class: Class, variant: 
         // no public class table here, so a coincidental 32-bit match is not
         // promoted.
         Class::Key32 => types.class(type_id) == Some(Class::Key32),
+        // A row key is never a document identifier.
+        Class::Metadata32 => false,
     }
 }
 
@@ -1425,13 +1426,7 @@ fn export_lut(
         let built = Lut::new(
             class,
             by_hash.into_iter().flat_map(|(hash, names)| {
-                names.into_iter().map(move |name| {
-                    let key = match class {
-                        Class::Hash64 => Key::Hash64(hash),
-                        Class::Key32 => Key::Key32(hash as u32),
-                    };
-                    (key, name)
-                })
+                names.into_iter().map(move |name| (class.key(hash), name))
             }),
         )
         .map_err(|err| err.to_string())?;
@@ -1503,10 +1498,7 @@ fn parse_canonical(text: &str, class: Class) -> Option<Key> {
         return None;
     }
     let value = u64::from_str_radix(hex, 16).ok()?;
-    Some(match class {
-        Class::Hash64 => Key::Hash64(value),
-        Class::Key32 => Key::Key32(value as u32),
-    })
+    Some(class.key(value))
 }
 
 fn namespace_output(output: &Path, class: Class, multiple: bool) -> PathBuf {
@@ -1728,10 +1720,7 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         .filter(|(_, names)| names.len() > 1)
         .take(AUDIT_EXAMPLES)
     {
-        let key = match class {
-            Class::Hash64 => Key::Hash64(*value).canonical(),
-            Class::Key32 => Key::Key32(*value as u32).canonical(),
-        };
+        let key = class.key(*value).canonical();
         let names: Vec<String> = names
             .iter()
             .map(|name| String::from_utf8_lossy(name).into_owned())
@@ -1759,7 +1748,7 @@ fn bundled_lut(file: &str, lut_dir: Option<&Path>) -> Result<Lut, String> {
 
 fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<(), String> {
     let mut audits = Vec::new();
-    for file in ["rpf9-hash64.lut", "rpf9-key32.lut"] {
+    for file in Class::ALL.map(Class::lut_file) {
         let audit = match bundled_lut(file, lut_dir) {
             Ok(lut) => audit_one(file, &lut),
             Err(problem) => LutAudit {
@@ -1774,7 +1763,7 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
     let mut research_ok = true;
     if let Some(dir) = research {
         let mut files = Vec::new();
-        for file in ["rpf9-hash64.lut", "rpf9-key32.lut"] {
+        for file in Class::ALL.map(Class::lut_file) {
             let mut value = json!({ "file": file });
             let bundled = bundled_lut(file, lut_dir);
             let source = read_lut(&dir.join(file));

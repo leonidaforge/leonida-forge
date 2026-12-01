@@ -184,6 +184,7 @@ pub fn reproduces(text: &str, key: Key) -> bool {
     match key {
         Key::Hash64(hash) => hash64(text.as_bytes()) == hash,
         Key::Key32(value) => joaat(text.as_bytes()) == value,
+        Key::Metadata32(value) => crate::schema::identifier_hash(text.as_bytes()) == value,
     }
 }
 
@@ -317,12 +318,21 @@ impl Lut {
                     "a version 4 record needs a hash, a value, a kind and evidence",
                 ));
             }
-            if declared_version == VERSION_STEMS && fields.len() != 2 {
+            if declared_version == VERSION_STEMS && !(1..=2).contains(&fields.len()) {
                 return Err(invalid(
                     line_number,
                     "a version 5 record needs a hash and a text",
                 ));
             }
+            // A version 5 record may leave the text column empty. That is how a
+            // key the table cannot name is written, and it reads as an unnamed
+            // key, the same record version 2 writes without a tab.
+            let fields: Vec<&str> = match fields.as_slice() {
+                [hash, text] if declared_version == VERSION_STEMS && text.is_empty() => {
+                    vec![hash]
+                }
+                _ => fields,
+            };
             match fields.as_slice() {
                 [hash] => {
                     if declared_version < VERSION_UNNAMED {
@@ -679,11 +689,19 @@ impl Lut {
     /// rather than written, so no reader has to guess which rule a line obeys.
     /// Texts that differ only by case fold to one key, and only the first
     /// spelling of each is kept, because they name the same thing.
+    ///
+    /// An empty text is an unresolved key: the table states that this
+    /// installation stores the key and that no known text reproduces it. Such a
+    /// key keeps its place in the file so a later name can be matched against it
+    /// without another scan.
     pub fn stems(
         namespace: Class,
         mappings: impl IntoIterator<Item = (Key, String)>,
     ) -> Result<Self, LutError> {
         let mut records: Vec<LutString> = Vec::new();
+        let mut unnamed: Vec<Key> = Vec::new();
+        let mut unnamed_seen: HashSet<Key> = HashSet::new();
+        let mut named: HashSet<Key> = HashSet::new();
         let mut seen = HashSet::new();
         let mut folded = HashSet::new();
         let mut duplicates = 0;
@@ -697,6 +715,17 @@ impl Lut {
                         namespace.namespace()
                     ),
                 ));
+            }
+            if text.is_empty() {
+                if unnamed_seen.insert(hash) {
+                    if unnamed.len() >= MAX_UNNAMED {
+                        return Err(invalid(0, &format!("more than {MAX_UNNAMED} unnamed keys")));
+                    }
+                    unnamed.push(hash);
+                } else {
+                    duplicates += 1;
+                }
+                continue;
             }
             let text = checked_name(&text)
                 .ok_or_else(|| invalid(0, "a text is empty or contains controls"))?;
@@ -719,19 +748,26 @@ impl Lut {
             if records.len() >= MAX_STRINGS {
                 return Err(invalid(0, &format!("more than {MAX_STRINGS} records")));
             }
+            named.insert(hash);
             records.push(record);
         }
+        // A key that a text names is not also unresolved. A table that grew a
+        // name for a key drops the empty record rather than keeping both.
+        let before = unnamed.len();
+        unnamed.retain(|key| !named.contains(key));
+        duplicates += before - unnamed.len();
         records.sort_by(|a, b| {
             a.hash
                 .value()
                 .cmp(&b.hash.value())
                 .then_with(|| a.text.cmp(&b.text))
         });
+        unnamed.sort_by_key(|key| key.value());
         Ok(Self {
             namespace,
             entries: Vec::new(),
             strings: records,
-            unnamed: Vec::new(),
+            unnamed,
             evidence: BTreeMap::new(),
             stems: true,
             duplicates,
@@ -780,6 +816,12 @@ impl Lut {
 
     pub fn verified(&self) -> usize {
         self.entries.iter().filter(|entry| entry.verified).count()
+            + self.strings.iter().filter(|string| string.verified).count()
+    }
+
+    /// Every record, named or not.
+    pub fn records(&self) -> usize {
+        self.entries.len() + self.strings.len() + self.unnamed.len()
     }
 
     pub fn verified_strings(&self) -> usize {
@@ -821,10 +863,23 @@ impl Lut {
                 "{VERSION_MARKER} {VERSION_STEMS}\n{NAMESPACE_MARKER} {}\n\n",
                 self.namespace.namespace()
             );
-            for record in &self.strings {
-                text.push_str(&record.hash.canonical());
+            // One line per key, in key order: the texts of that key, then, if
+            // the key has none, the tab that holds an empty text column open.
+            let mut records: Vec<(Key, Option<&str>)> = self
+                .strings
+                .iter()
+                .map(|record| (record.hash, Some(record.text.as_str())))
+                .chain(self.unnamed.iter().map(|key| (*key, None)))
+                .collect();
+            records.sort_by(|a, b| {
+                a.0.value()
+                    .cmp(&b.0.value())
+                    .then_with(|| a.1.unwrap_or_default().cmp(b.1.unwrap_or_default()))
+            });
+            for (hash, value) in records {
+                text.push_str(&hash.canonical());
                 text.push('\t');
-                text.push_str(&record.text);
+                text.push_str(value.unwrap_or_default());
                 text.push('\n');
             }
             return text;
@@ -930,10 +985,7 @@ fn parse_hash(text: &str, namespace: Class, line: usize) -> Result<Key, LutError
         return Err(invalid(line, "the hash is not hexadecimal"));
     }
     let value = u64::from_str_radix(hex, 16).map_err(|_| invalid(line, "the hash is invalid"))?;
-    Ok(match namespace {
-        Class::Hash64 => Key::Hash64(value),
-        Class::Key32 => Key::Key32(value as u32),
-    })
+    Ok(namespace.key(value))
 }
 
 fn invalid(line: usize, message: &str) -> LutError {
@@ -945,3 +997,5 @@ fn invalid(line: usize, message: &str) -> LutError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod unresolved_tests;

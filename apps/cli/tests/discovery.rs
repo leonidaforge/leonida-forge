@@ -82,7 +82,7 @@ fn a_string_and_its_hash_in_different_archives_match() {
         "{document}"
     );
 
-    let text = std::fs::read_to_string(lut.join("rpf9-hash64.lut")).unwrap();
+    let text = std::fs::read_to_string(lut.join("murmur3-x64-128.lut")).unwrap();
     assert!(text.contains("\tlevels/props/a\n"), "{text}");
     let parsed = Lut::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.strings().len(), 1);
@@ -260,8 +260,8 @@ fn one_worker_and_eight_record_the_same_findings() {
         let document = summary(&output);
         assert_eq!(document["run"]["status"], "complete", "{document}");
         let luts = [
-            std::fs::read_to_string(lut.join("rpf9-hash64.lut")).unwrap_or_default(),
-            std::fs::read_to_string(lut.join("rpf9-key32.lut")).unwrap_or_default(),
+            std::fs::read_to_string(lut.join("murmur3-x64-128.lut")).unwrap_or_default(),
+            std::fs::read_to_string(lut.join("joaat.lut")).unwrap_or_default(),
         ];
         reports.push((jobs, document["stats"].clone(), luts));
     }
@@ -322,7 +322,7 @@ fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
     let escaped = hash64(b"levels/../secret");
     let wrong = hash64(b"levels/props/b");
     std::fs::write(
-        lut.join("rpf9-hash64.lut"),
+        lut.join("murmur3-x64-128.lut"),
         format!(
             "{}0x{good:016X}\tlevels/props/a\n\
              0x{escaped:016X}\tlevels/../secret\n\
@@ -333,7 +333,7 @@ fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
     .unwrap();
     let key = joaat(b"levels/props/a.zdr");
     std::fs::write(
-        lut.join("rpf9-key32.lut"),
+        lut.join("joaat.lut"),
         format!("{}0x{key:08X}\tlevels/props/a.zdr\n", header("key32")),
     )
     .unwrap();
@@ -390,6 +390,26 @@ fn an_imported_name_names_a_key_the_scan_could_not() {
     let lut = temp.path().join("lut");
     summary(&scan(&root, &state, &work, &lut));
 
+    // Before any import the key is in the table with an empty text column.
+    let before = temp.path().join("before");
+    let export = lforge(&[
+        "debug",
+        "discovery",
+        "export",
+        "--state",
+        state.to_str().unwrap(),
+        "--output",
+        before.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(export.status.success(), "{}", stderr(&export));
+    let key = joaat(b"levels/props/a.dds");
+    let text = std::fs::read_to_string(before.join("joaat.lut")).unwrap();
+    assert!(
+        text.contains(&format!("0x{key:08X}\t\n")),
+        "the key is held and unnamed: {text}"
+    );
+
     let records = temp.path().join("records.jsonl");
     std::fs::write(
         &records,
@@ -436,8 +456,13 @@ fn an_imported_name_names_a_key_the_scan_could_not() {
         "--json",
     ]);
     assert!(export.status.success(), "{}", stderr(&export));
-    let text = std::fs::read_to_string(out.join("rpf9-key32.lut")).unwrap();
+    let text = std::fs::read_to_string(out.join("joaat.lut")).unwrap();
     assert!(text.contains("levels/props/a.dds"), "{text}");
+    // The name takes the place of the empty record: a key is not written twice.
+    assert!(
+        !text.contains(&format!("0x{key:08X}\t\n")),
+        "the unresolved record is gone: {text}"
+    );
     // A key the installation never stored is not written, whatever the table says.
     assert_eq!(Lut::parse(text.as_bytes()).unwrap().keys(), 1, "{text}");
 }

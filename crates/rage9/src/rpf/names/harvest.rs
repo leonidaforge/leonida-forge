@@ -393,6 +393,9 @@ pub fn hash_variant(variant: &Variant, class: Class) -> Option<Key> {
             }
         }
         Class::Key32 => Some(Key::Key32(joaat(variant.text.as_bytes()))),
+        // A document identifier is not a path with a stem, so no path variant
+        // of a candidate string produces one.
+        Class::Metadata32 => None,
     }
 }
 

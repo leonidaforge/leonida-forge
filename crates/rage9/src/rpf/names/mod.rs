@@ -231,12 +231,19 @@ impl MountPrefix {
 }
 
 /// Which row field holds the key of a type.
+///
+/// A LUT is organised by this value, because it is the hash function that
+/// decides whether a text reproduces a key. Two namespaces that share a
+/// function share a table; two that do not cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Class {
     /// [`hash64`] of the stem, in the name hash column.
     Hash64,
     /// [`joaat`] of the stem, in the 32-bit key column.
     Key32,
+    /// [`crate::schema::identifier_hash`] of a document identifier exactly as
+    /// written, in a metadata document's identifier field.
+    Metadata32,
 }
 
 impl Class {
@@ -245,22 +252,53 @@ impl Class {
         match self {
             Class::Hash64 => "hash64",
             Class::Key32 => "key32",
+            Class::Metadata32 => "metadata32",
         }
     }
+
+    /// The algorithm the namespace's hash implements, as the research notes
+    /// name it.
+    pub fn algorithm(self) -> &'static str {
+        match self {
+            Class::Hash64 => "MurmurHash3 x64-128, first word",
+            Class::Key32 => "Jenkins one-at-a-time over folded bytes",
+            Class::Metadata32 => "Jenkins one-at-a-time over the bytes as written",
+        }
+    }
+
+    /// The file a table of this namespace is published as. The name states the
+    /// algorithm, not an archive format or a subsystem.
+    pub const fn lut_file(self) -> &'static str {
+        match self {
+            Class::Hash64 => "murmur3-x64-128.lut",
+            Class::Key32 => "joaat.lut",
+            Class::Metadata32 => "joaat-case-sensitive.lut",
+        }
+    }
+
+    /// Every namespace, in report order.
+    pub const ALL: [Class; 3] = [Class::Hash64, Class::Key32, Class::Metadata32];
 
     /// The number of hexadecimal digits of a canonical key.
     pub fn width(self) -> usize {
         match self {
             Class::Hash64 => 16,
-            Class::Key32 => 8,
+            Class::Key32 | Class::Metadata32 => 8,
         }
     }
 
     pub fn parse_namespace(text: &str) -> Option<Self> {
-        match text {
-            "hash64" => Some(Class::Hash64),
-            "key32" => Some(Class::Key32),
-            _ => None,
+        Class::ALL
+            .into_iter()
+            .find(|class| class.namespace() == text)
+    }
+
+    /// The key this namespace reads from `value`.
+    pub fn key(self, value: u64) -> Key {
+        match self {
+            Class::Hash64 => Key::Hash64(value),
+            Class::Key32 => Key::Key32(value as u32),
+            Class::Metadata32 => Key::Metadata32(value as u32),
         }
     }
 }
@@ -390,7 +428,7 @@ impl Types {
         let key = match self.class(type_id) {
             Some(Class::Hash64) => Key::Hash64(hash64(stem)),
             Some(Class::Key32) => Key::Key32(joaat(stem)),
-            None => return Err(Unresolved::UnknownClass(type_id)),
+            Some(Class::Metadata32) | None => return Err(Unresolved::UnknownClass(type_id)),
         };
         Ok(Address {
             key,
@@ -414,6 +452,9 @@ pub enum Candidate<'a> {
 pub enum Key {
     Hash64(u64),
     Key32(u32),
+    /// A metadata schema identifier. Same width as [`Key::Key32`], different
+    /// function: this one does not fold case.
+    Metadata32(u32),
 }
 
 impl Key {
@@ -421,14 +462,16 @@ impl Key {
         match self {
             Key::Hash64(_) => Class::Hash64,
             Key::Key32(_) => Class::Key32,
+            Key::Metadata32(_) => Class::Metadata32,
         }
     }
 
-    /// The value as a `u64`, which is exact for both widths.
+    /// The value as a `u64`, which is exact for every width.
     pub fn value(self) -> u64 {
         match self {
             Key::Hash64(hash) => hash,
             Key::Key32(key) => u64::from(key),
+            Key::Metadata32(key) => u64::from(key),
         }
     }
 
@@ -437,6 +480,7 @@ impl Key {
         match self {
             Key::Hash64(hash) => format!("0x{hash:016X}"),
             Key::Key32(key) => format!("0x{key:08X}"),
+            Key::Metadata32(key) => format!("0x{key:08X}"),
         }
     }
 }

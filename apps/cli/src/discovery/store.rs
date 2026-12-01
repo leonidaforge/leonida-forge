@@ -2325,12 +2325,14 @@ impl Store {
         fs::create_dir_all(directory)
             .map_err(|err| format!("cannot create {}: {err}", directory.display()))?;
         let mut files = Vec::new();
-        for class in [Class::Hash64, Class::Key32] {
+        for class in Class::ALL {
             let namespace = class.namespace();
-            // A version 5 record is a stem: the text as written must reproduce
-            // the key. The 64-bit namespace hashes the stem by definition, so
-            // its `stem` match yields the text to write; the 32-bit namespace
-            // hashes the name as written, so only an `exact` match qualifies.
+            // A version 5 record carries the text the hash was taken over, so
+            // the match variant decides whether the candidate is written as it
+            // stands. The 64-bit namespace hashes the stem by definition, so
+            // its `stem` match yields that stem; the other two hash the text as
+            // written, so only an exact match qualifies, and a document
+            // identifier only its `identity` match.
             let mut records: Vec<(Key, String)> = Vec::new();
             // A match whose text cannot be written on one line is dropped, and
             // counted: a silent drop would make the export look complete.
@@ -2338,10 +2340,11 @@ impl Store {
             let mut statement = self
                 .conn
                 .prepare(
-                    "SELECT m.value, m.variant, m.text, c.text, c.path_like
+                    "SELECT m.value, m.variant, c.text
                      FROM match m JOIN candidate c ON c.id = m.candidate
-                     WHERE m.run = ?1 AND m.namespace = ?2 AND m.variant IN ('exact', 'stem')
-                     ORDER BY m.value, m.text",
+                     WHERE m.run = ?1 AND m.namespace = ?2
+                       AND m.variant IN ('exact', 'stem', 'identity')
+                     ORDER BY m.value, c.text",
                 )
                 .map_err(|err| format!("cannot prepare the match query: {err}"))?;
             let rows = statement
@@ -2350,13 +2353,11 @@ impl Store {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)? != 0,
                     ))
                 })
                 .map_err(|err| format!("cannot read the matches: {err}"))?;
             for row in rows {
-                let (value, variant, _text, candidate, _path_like) =
+                let (value, variant, candidate) =
                     row.map_err(|err| format!("cannot read a match: {err}"))?;
                 let Some(key) = parse_key(&value, class) else {
                     continue;
@@ -2366,7 +2367,7 @@ impl Store {
                         Some(dot) if dot > 0 => candidate[..dot].to_string(),
                         _ => continue,
                     },
-                    (_, "exact") => candidate,
+                    (_, "exact" | "identity") => candidate,
                     _ => continue,
                 };
                 if !safe_text(&written) {
@@ -2375,19 +2376,38 @@ impl Store {
                 }
                 records.push((key, written));
             }
+            drop(statement);
+            // Every key this installation stores stays in the file, so an
+            // import can name it later without another scan. A key with no text
+            // is written with an empty text column.
+            let mut unresolved = self
+                .conn
+                .prepare("SELECT DISTINCT value FROM hash WHERE run = ?1 AND namespace = ?2")
+                .map_err(|err| format!("cannot prepare the key query: {err}"))?;
+            let keys = unresolved
+                .query_map(params![self.run.id, namespace], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|err| format!("cannot read the keys: {err}"))?;
+            for value in keys {
+                let value = value.map_err(|err| format!("cannot read a key: {err}"))?;
+                if let Some(key) = parse_key(&value, class) {
+                    records.push((key, String::new()));
+                }
+            }
+            drop(unresolved);
             let unused_variants = self
                 .conn
                 .query_row(
                     "SELECT COUNT(*) FROM match WHERE run = ?1 AND namespace = ?2
-                     AND variant NOT IN ('exact', 'stem')",
+                     AND variant NOT IN ('exact', 'stem', 'identity')",
                     params![self.run.id, namespace],
                     |row| row.get::<_, i64>(0),
                 )
                 .map(|value| value as u64)
                 .map_err(|err| format!("cannot count the other variants: {err}"))?;
-            drop(statement);
             if let Some(merge) = merge {
-                let path = merge.join(format!("rpf9-{namespace}.lut"));
+                let path = merge.join(class.lut_file());
                 if path.is_file() {
                     let previous = lforge_rage9::rpf::names::Lut::read(&path)
                         .map_err(|err| format!("{}: {err}", path.display()))?;
@@ -2404,6 +2424,9 @@ impl Store {
                     for string in previous.strings() {
                         records.push((string.hash, stem_of(class, &string.text)));
                     }
+                    for key in previous.unnamed() {
+                        records.push((*key, String::new()));
+                    }
                 }
             }
             let table = lforge_rage9::rpf::names::Lut::stems(class, records)
@@ -2418,13 +2441,13 @@ impl Store {
                 .count() as u64;
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
-            let unnamed = 0;
+            let unnamed = table.unnamed().len() as u64;
             if keys != named_keys + unnamed {
                 return Err(format!(
                     "{namespace}: {keys} keys, {named_keys} with text, {unnamed} unnamed"
                 ));
             }
-            let path = directory.join(format!("rpf9-{namespace}.lut"));
+            let path = directory.join(class.lut_file());
             let text = table.to_text();
             crate::output::write_file(&path, overwrite, |writer| {
                 writer
@@ -2432,18 +2455,7 @@ impl Store {
                     .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
                 Ok(text.len() as u64)
             })?;
-            let mut ambiguous: BTreeMap<String, std::collections::BTreeSet<&str>> = BTreeMap::new();
             let mut texts: BTreeMap<String, std::collections::BTreeSet<&str>> = BTreeMap::new();
-            for entry in table.entries() {
-                ambiguous
-                    .entry(entry.hash.canonical())
-                    .or_default()
-                    .insert(entry.name.as_str());
-                texts
-                    .entry(entry.hash.canonical())
-                    .or_default()
-                    .insert(entry.name.as_str());
-            }
             for string in table.strings() {
                 texts
                     .entry(string.hash.canonical())
@@ -2453,12 +2465,13 @@ impl Store {
             files.push(ExportFile {
                 path: path.display().to_string(),
                 namespace: namespace.to_string(),
+                algorithm: class.algorithm().to_string(),
                 keys,
                 named_keys,
                 name_records: table.entries().len() as u64,
                 string_records: table.strings().len() as u64,
                 unnamed,
-                ambiguous_keys: ambiguous.values().filter(|names| names.len() > 1).count() as u64,
+                ambiguous_keys: texts.values().filter(|texts| texts.len() > 1).count() as u64,
                 collision_keys: texts.values().filter(|texts| texts.len() > 1).count() as u64,
                 invalid_filenames,
                 unused_variants,
@@ -2474,6 +2487,8 @@ impl Store {
 pub struct ExportFile {
     pub path: String,
     pub namespace: String,
+    /// The hash function the file's records are validated against.
+    pub algorithm: String,
     pub keys: u64,
     pub named_keys: u64,
     pub name_records: u64,
@@ -2508,7 +2523,7 @@ fn stem_of(class: Class, name: &str) -> String {
             Some(dot) if dot > 0 => name[..dot].to_string(),
             _ => name.to_string(),
         },
-        Class::Key32 => name.to_string(),
+        Class::Key32 | Class::Metadata32 => name.to_string(),
     }
 }
 
@@ -2518,10 +2533,7 @@ fn parse_key(value: &str, class: Class) -> Option<Key> {
         return None;
     }
     let value = u64::from_str_radix(hex, 16).ok()?;
-    Some(match class {
-        Class::Hash64 => Key::Hash64(value),
-        Class::Key32 => Key::Key32(value as u32),
-    })
+    Some(class.key(value))
 }
 
 fn now() -> String {

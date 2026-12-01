@@ -29,7 +29,11 @@ pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Longer lines are skipped.
 pub const MAX_LINE: usize = 4096;
 /// At most this many entries are kept.
-pub const MAX_ENTRIES: usize = 1 << 20;
+///
+/// The embedded tables hold one record per name per hash algorithm, and the
+/// archive paths alone are close to a million, so the cap has to hold every
+/// namespace at once rather than one table's worth.
+pub const MAX_ENTRIES: usize = 4 << 20;
 
 /// Where a name came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -150,6 +154,9 @@ impl StringTable {
     }
 
     /// Adds every record of a LUT as a declared user mapping.
+    ///
+    /// A record with no text states a key and no name, so it adds nothing to a
+    /// name index and is skipped.
     pub fn merge_lut(&mut self, lut: &Lut) -> usize {
         let mut added = 0;
         for entry in lut.entries() {
@@ -157,6 +164,15 @@ impl StringTable {
                 name: entry.name.clone(),
                 provenance: Provenance::UserMapping,
                 declared: Some(entry.hash),
+            }) {
+                added += 1;
+            }
+        }
+        for string in lut.strings() {
+            if self.add(TableEntry {
+                name: string.text.clone(),
+                provenance: Provenance::UserMapping,
+                declared: Some(string.hash),
             }) {
                 added += 1;
             }

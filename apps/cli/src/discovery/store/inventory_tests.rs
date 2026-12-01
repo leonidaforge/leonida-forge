@@ -25,16 +25,17 @@ fn a_metadata_identifier_matches_its_own_text_and_stays_out_of_the_lut() {
     let stats = store.stats().unwrap();
     assert_eq!(stats.metadata_hashes, 1);
     assert_eq!(stats.metadata_matched, 1);
-    // A metadata identifier is not a path key: it is neither counted as one
-    // nor written to a LUT file.
+    // A metadata identifier is not a path key, so it is not counted as one. It
+    // is written to its own table, which is keyed by its own algorithm.
     assert_eq!(stats.unique_hashes, 0);
     assert_eq!(stats.named_keys, 0);
     let temp = tempfile::tempdir().unwrap();
     let files = store.export(temp.path(), false, None).unwrap();
     for file in &files {
+        let expected = u64::from(file.namespace == "metadata32");
         assert_eq!(
-            file.keys, 0,
-            "{} holds a metadata identifier",
+            file.keys, expected,
+            "{} holds the wrong keys",
             file.namespace
         );
     }

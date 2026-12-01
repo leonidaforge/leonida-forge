@@ -32,8 +32,8 @@ pushed.
 - Read a processed table of contents after authenticating it against a local
   game executable selected in the explorer. Native rows keep their row number
   and name hash, and are never merged with recovered entries.
-- Show a native row's name from the embedded LUTs, from a `rpf9-hash64.lut` or
-  `rpf9-key32.lut` beside the executable, or from a `<archive>.names.txt` table
+- Show a native row's name from the embedded tables, from a table beside the
+  executable, or from a `<archive>.names.txt` table
   next to the archive. A name is marked verified only when hashing reproduces
   the stored key. Unresolved and ambiguous rows use the stored key in canonical
   hexadecimal form as the visible label. Names are display data; the row number
@@ -415,8 +415,8 @@ C++ Redistributable installed.
    native rows. Place a `<archive>.names.txt` with a known candidate path next
    to the archive, reopen it, and confirm the row moves under the folders its
    path describes while its stored hash and path stay. Remove the file and
-   confirm the names return to unknown. Then copy `rpf9-hash64.lut` beside the
-   executable, reopen the archive, and confirm the resolved names become
+   confirm the names return to unknown. Then copy `murmur3-x64-128.lut` beside
+   the executable, reopen the archive, and confirm the resolved names become
    folders and labels, with `Unnamed Entries` last and `Row NNNNN` still each
    path.
 8. Browse `Recovered Entries`, `Resource Pages` and `Unrecovered Regions`.

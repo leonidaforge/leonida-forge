@@ -19,10 +19,12 @@ performance fix, and the execution. Written 2026-11-27.
 
 ## Evidence integrity
 
-- Canonical baseline: `research/names/rpf9-hash64.lut` and
-  `rpf9-key32.lut` at research commit `c24095f`, 2250 and 233 records,
+- Canonical baseline: the published name tables in `research/names` at research
+  commit `c24095f`, 2250 and 233 records,
   SHA-256 `B7092C20...` and `59AD8DE1...`. A snapshot with those digests is at
-  `F:\research\archive-string-hash-discovery\baseline-c24095f`.
+  `F:\research\archive-string-hash-discovery\baseline-c24095f`. Those files are
+  no longer stored in the research repository; the collection lives with the
+  application, under `crates/rage9/data`.
 - The second run used `analysis/lut-merged` as its baseline. That file came from
   the first pipeline, which recorded both row columns as keys for every type; it
   holds 4999 `hash64` and 2865 `key32` keys, most of which were never published.

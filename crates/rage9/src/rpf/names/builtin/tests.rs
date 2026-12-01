@@ -6,7 +6,7 @@ fn key32_lut(name: &str, declared: u32) -> String {
 }
 
 #[test]
-fn the_embedded_tables_parse_and_cover_both_namespaces() {
+fn the_embedded_tables_parse_and_cover_every_namespace() {
     let builtin = Builtin::load(None);
     assert_eq!(builtin.sources().len(), EMBEDDED.len());
     assert!(
@@ -25,22 +25,27 @@ fn the_embedded_tables_parse_and_cover_both_namespaces() {
         .iter()
         .filter_map(|entry| entry.declared.as_ref())
         .collect();
-    assert!(keys.iter().any(|key| matches!(key, Key::Hash64(_))));
-    assert!(keys.iter().any(|key| matches!(key, Key::Key32(_))));
+    for class in Class::ALL {
+        assert!(
+            keys.iter().any(|key| key.class() == class),
+            "no {class:?} record"
+        );
+    }
 }
 
 #[test]
 fn a_lut_beside_the_executable_is_merged_after_the_embedded_ones() {
     let directory = tempfile::tempdir().unwrap();
-    let readme = joaat(b"readme");
+    let readme = joaat(b"synthetic/readme-7f3a.txt");
     std::fs::write(
         directory.path().join(KEY32_FILE),
-        key32_lut("Readme.txt", readme),
+        key32_lut("synthetic/readme-7f3a.txt", readme),
     )
     .unwrap();
     let builtin = Builtin::load(Some(directory.path()));
     assert_eq!(builtin.sources().len(), EMBEDDED.len() + 1);
     let added = builtin.sources().last().unwrap();
+    assert!(added.problem.is_none(), "{added:?}");
     assert_eq!(added.file, KEY32_FILE);
     assert_eq!(
         added.path.as_deref(),
@@ -48,13 +53,12 @@ fn a_lut_beside_the_executable_is_merged_after_the_embedded_ones() {
     );
     assert_eq!(added.entries, 1);
     assert_eq!(added.added, 1);
-    assert!(added.problem.is_none());
     assert!(
         builtin
             .table()
             .entries()
             .iter()
-            .any(|entry| entry.name == "Readme.txt")
+            .any(|entry| entry.name == "synthetic/readme-7f3a.txt")
     );
 }
 
