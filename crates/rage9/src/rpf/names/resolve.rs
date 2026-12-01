@@ -16,6 +16,7 @@
 use std::collections::HashMap;
 
 use super::table::{Provenance, StringTable, normalized};
+use super::uses::Use;
 use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved, hash64, joaat};
 use crate::rpf::metadata::Entry;
 
@@ -256,12 +257,22 @@ impl<'a> Resolver<'a> {
         }
 
         let mut found: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
-        let candidate_results = self
-            .table
-            .entries()
-            .iter()
-            .enumerate()
-            .map(|(number, entry)| {
+        let table_entries = self.table.entries();
+        let mut candidate_results = Vec::with_capacity(table_entries.len());
+        // A name that states the use this lookup needs wins. A name that states
+        // no use is tried only for a row nothing else named, so a table written
+        // before records carried a use still resolves, and it never displaces a
+        // name that is known to be a file name.
+        for fallback in [false, true] {
+            for (number, entry) in table_entries.iter().enumerate() {
+                let eligible = if fallback {
+                    entry.uses.is_unknown()
+                } else {
+                    entry.uses.includes(Use::FILENAME)
+                };
+                if !eligible {
+                    continue;
+                }
                 let (outcome, name, verified) = match entry.declared {
                     None => self.path_candidate(entry.name.as_bytes(), &keys, &index),
                     Some(key) => self.user_mapping(&entry.name, key, &keys, &index),
@@ -271,19 +282,22 @@ impl<'a> Resolver<'a> {
                 {
                     for row in rows {
                         if let Some(&position) = position_by_row.get(row) {
+                            if fallback && !found[position].is_empty() {
+                                continue;
+                            }
                             add_name(&mut found[position], name.clone());
                         }
                     }
                 }
-                CandidateResult {
+                candidate_results.push(CandidateResult {
                     index: number,
                     name: entry.name.clone(),
                     provenance: entry.provenance,
                     verified,
                     outcome,
-                }
-            })
-            .collect();
+                });
+            }
+        }
 
         for (position, names) in found.into_iter().enumerate() {
             rows[position].namespace = namespace(&keys[position], &names, self.types);

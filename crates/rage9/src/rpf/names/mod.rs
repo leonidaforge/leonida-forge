@@ -25,6 +25,7 @@ pub mod reference;
 pub mod resolve;
 pub mod suffix;
 pub mod table;
+pub mod uses;
 
 pub use builtin::Builtin;
 pub use extract::{
@@ -41,6 +42,7 @@ pub use resolve::{
     RowNames,
 };
 pub use table::{Provenance, StringTable, TableEntry};
+pub use uses::Use;
 
 /// The type ID of nested archives, extension `rpf`.
 pub const RPF_TYPE: u8 = 0;

@@ -385,6 +385,7 @@ fn a_resolved_name_is_an_attribute_beside_the_hash() {
     let mut table = StringTable::default();
     table.add(lforge_rage9::rpf::names::TableEntry {
         name: "fRainbow".into(),
+        uses: lforge_rage9::rpf::names::Use::IDENTIFIER,
         provenance: lforge_rage9::rpf::names::Provenance::UserMapping,
         declared: None,
     });

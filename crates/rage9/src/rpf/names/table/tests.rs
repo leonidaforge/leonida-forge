@@ -23,16 +23,19 @@ fn parses_candidate_paths_and_mappings() {
         [
             TableEntry {
                 name: "packs/inner.rpf".to_string(),
+                uses: Use::FILENAME,
                 provenance: Provenance::CandidatePath,
                 declared: None,
             },
             TableEntry {
                 name: "Sub/Dir/Item.Name".to_string(),
+                uses: Use::FILENAME,
                 provenance: Provenance::UserMapping,
                 declared: Some(Key::Hash64(0x3FC6_02FC_F22D_7472)),
             },
             TableEntry {
                 name: "readme.txt".to_string(),
+                uses: Use::FILENAME,
                 provenance: Provenance::UserMapping,
                 declared: Some(Key::Key32(0xB707_6B62)),
             },

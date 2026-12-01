@@ -340,6 +340,57 @@ parsing the three tables takes about 3.1 s per process, and the release binary
 grew to 127 MB. Both are straightforward to address — an index next to the data,
 or a lazier merge — and both belong with the performance work this task defers.
 
+## A record states what its text is for
+
+Version 6 is `hash<TAB>text<TAB>use`. The third column is not confidence and not
+evidence: it says what the text does, and a reader asks for the use its context
+needs. The supported uses are `filename`, `identifier` and `text`; a record whose
+function is not established states `unknown`, and nothing is added beside it.
+
+| use | the text is |
+| --- | --- |
+| `filename` | a file name or resource path, relative and safe to open |
+| `identifier` | the name of a structure, element, attribute, property, field, enum or member |
+| `text` | a string stored as a value inside a structure |
+| `unknown` | none of these is established |
+
+A text may serve more than one purpose. The uses are then comma-separated in the
+fixed order `filename`, `identifier`, `text`, so two writers that agree on the set
+agree on the bytes. A key nothing names leaves both trailing columns empty, since
+a key with no text has no use either.
+
+The column exists because the same table served two jobs and the reader could not
+tell them apart. A row's name resolution wants a file name; a metadata field
+wants an identifier; a text viewer wants the strings. Before version 6 every
+record looked alike, so a consumer that applied the table as names applied
+everything in it: the `key32` table's 126 unsafe texts were only the visible
+part, and a dialogue line that happens to reproduce a row's key would have been
+offered as that row's file name.
+
+Classification is functional, not provenance. The state records what a text was
+extracted from and whether the run looked like a path, not who contributed it, so
+the export decides from three facts it has: the namespace, whether the run was
+path-shaped, and whether the text is a relative path this reader can open.
+
+- A document identifier is one by construction: the hash was taken from a position
+  the document declares as a name. Every `metadata32` record states `identifier`.
+- A path-shaped text that is a relative path states `filename`.
+- A path-shaped text that is not a relative path states `unknown`. Something
+  addresses the key, but it is not a name.
+- Everything else states `text`.
+
+A bare word stays `text` even though it could be spelled as a file name, because
+shape alone does not establish that a row is named by it. The cost is that a
+root-level extension-less name is not offered as one; the alternative is offering
+a value as a path.
+
+Lookup takes the filename context. `Resolver` considers a record only when it
+includes `filename`; a record that states `unknown` is tried in a second pass,
+for rows nothing else named. So a version 5 table — every record of which reads
+as `unknown` — still resolves names, and it can never displace a name the newer
+table knows is a file name. A stored value stays in the table for the context
+that wants it, and never competes for a row's name.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D

@@ -1180,6 +1180,8 @@ fn export(
                 "invalid_filenames": file.invalid_filenames,
                 "unused_variants": file.unused_variants,
                 "unsafe_texts": file.unsafe_texts,
+                "uses": file.by_use,
+                "concatenated": file.concatenated,
                 "duplicates": file.duplicates,
             })
         })
@@ -1211,6 +1213,11 @@ fn export(
                     file.invalid_filenames, file.unsafe_texts, file.unused_variants
                 );
             }
+            let uses: Vec<String> = ["filename", "identifier", "text", "unknown"]
+                .into_iter()
+                .filter_map(|word| file.by_use.get(word).map(|count| format!("{word} {count}")))
+                .collect();
+            println!("  uses: {}", uses.join(", "));
         }
     }
     Ok(())
@@ -1313,6 +1320,7 @@ fn summary(
             "invalid_filenames": file.invalid_filenames,
             "unused_variants": file.unused_variants,
             "unsafe_texts": file.unsafe_texts,
+            "concatenated": file.concatenated,
             "duplicates": file.duplicates,
         })).collect::<Vec<_>>(),
     }))

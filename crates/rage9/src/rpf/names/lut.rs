@@ -4,33 +4,34 @@
 //! The first records are declarations:
 //!
 //! ```text
-//! # leonida-forge-lut: 3
+//! # leonida-forge-lut: 6
 //! # namespace: hash64
 //! ```
 //!
-//! Three record forms exist:
+//! A version 6 record has three fields and one meaning:
 //!
 //! ```text
-//! 0x…<TAB>relative/path/file.ext        a filename-safe name
-//! 0x…<TAB>identifier<TAB>string         any other matched text
-//! 0x…                                   a key with no discovered text
+//! 0x…<TAB>levels/props/a<TAB>filename
+//! 0x…<TAB>Position<TAB>identifier
+//! 0x…<TAB>unused text<TAB>text
+//! 0x…<TAB><TAB>                        a key no known text reproduces
 //! ```
 //!
-//! A filename name is what the existing consumers resolve archive entries
-//! with: relative, path-like text that hashes to the key. A `string` record is
-//! a verified match that is not a suitable filename. It is display data only
-//! and MUST NOT be used to build a filesystem path or an archive path.
+//! The use states what the text is for, and one text may serve more than one
+//! purpose; the uses are then comma-separated in the fixed order `filename`,
+//! `identifier`, `text`. A key nothing names keeps both trailing columns empty.
+//! A reader asks for the use its context needs, so a dialogue line is never
+//! taken for a file name.
 //!
-//! Version 1 writes only filename records. Version 2 adds unnamed keys.
-//! Version 3 adds `string` records. A file is written with the lowest version
-//! its contents need, so a file with no strings and no unnamed keys is still
-//! version 1 and byte-identical to one written before this format existed.
+//! Versions 1 to 5 are still read. A version 1 to 4 name record is a file name;
+//! a version 5 record states no use and reads as `unknown`, which a lookup
+//! accepts only as a fallback.
 //!
 //! Hashes use a `0x` prefix, exactly 16 digits for `hash64` and exactly 8 for
-//! `key32`, in uppercase. Names are UTF-8 display strings without control
+//! `key32`, in uppercase. Texts are UTF-8 display strings without control
 //! characters and keep their internal spaces. Records are sorted by hash, then
-//! form, then text. Exact duplicates are dropped; different text for one hash
-//! is kept as separate candidates.
+//! text. Exact duplicates are dropped; different text for one hash is kept as
+//! separate candidates.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -40,6 +41,7 @@ use std::path::Path;
 
 use super::resolve::verifies;
 use super::table::{MAX_ENTRIES, MAX_LINE, checked_name};
+use super::uses::Use;
 use super::{Class, Key, hash64, joaat};
 
 /// The format version written when every record is a filename name.
@@ -55,6 +57,14 @@ pub const VERSION_EVIDENCE: u32 = 4;
 /// itself reproduces the key. It carries no extension, no placeholder and no
 /// evidence: a reader appends the extension its entry type establishes.
 pub const VERSION_STEMS: u32 = 5;
+/// The format version that adds the use column: `hash<TAB>text<TAB>use`.
+///
+/// The use states what the text is for — a file name, an identifier or a stored
+/// value — so a reader can ask for the kind of string its context needs. It is
+/// not a confidence or evidence field: a record either names something or does
+/// not. A key with no text leaves both trailing columns empty, because a key
+/// nothing names has no use either.
+pub const VERSION_USES: u32 = 6;
 /// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
 /// the complete key set. A version 5 file holds one record per named key, so
 /// the largest this installation has produced is 42 MB.
@@ -192,6 +202,8 @@ pub fn reproduces(text: &str, key: Key) -> bool {
 pub struct LutEntry {
     pub hash: Key,
     pub name: String,
+    /// What the name is used for.
+    pub uses: Use,
     /// Whether hashing the name or its stem reproduces `hash`.
     pub verified: bool,
 }
@@ -201,6 +213,8 @@ pub struct LutEntry {
 pub struct LutString {
     pub hash: Key,
     pub text: String,
+    /// What the text is used for. A version 5 record reads as [`Use::UNKNOWN`].
+    pub uses: Use,
     /// Whether hashing the text reproduces `hash`.
     pub verified: bool,
 }
@@ -217,8 +231,8 @@ pub struct Lut {
     unnamed: Vec<Key>,
     /// Evidence for the keys whose origin is not a stored field.
     evidence: BTreeMap<Key, Evidence>,
-    /// Whether this is a version 5 file: every record is a stem the text itself
-    /// reproduces, and the key set and extensions are not part of it.
+    /// Whether this is a version 5 or 6 file: every record is a stem the text
+    /// itself reproduces, and the key set and extensions are not part of it.
     stems: bool,
     duplicates: usize,
 }
@@ -245,10 +259,11 @@ impl Lut {
         let mut version = None;
         let mut namespace = None;
         let mut entries = Vec::new();
-        let mut strings = Vec::new();
+        let mut strings: Vec<LutString> = Vec::new();
         let mut unnamed = Vec::new();
         let mut named_seen = HashSet::new();
-        let mut string_seen = HashSet::new();
+        let mut string_seen: HashSet<(Key, String)> = HashSet::new();
+        let mut string_at: BTreeMap<(Key, String), usize> = BTreeMap::new();
         let mut unnamed_seen = HashSet::new();
         let mut evidence_of: BTreeMap<Key, Evidence> = BTreeMap::new();
         let mut duplicates = 0;
@@ -268,19 +283,24 @@ impl Lut {
                     .map_err(|_| invalid(line_number, "the format version is not a number"))?;
                 if !matches!(
                     declared,
-                    VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE | VERSION_STEMS
+                    VERSION
+                        | VERSION_UNNAMED
+                        | VERSION_STRINGS
+                        | VERSION_EVIDENCE
+                        | VERSION_STEMS
+                        | VERSION_USES
                 ) {
                     return Err(invalid(
                         line_number,
                         &format!(
                             "unsupported format version {declared}; expected {VERSION}, \
-                             {VERSION_UNNAMED}, {VERSION_STRINGS}, {VERSION_EVIDENCE} or \
-                             {VERSION_STEMS}"
+                             {VERSION_UNNAMED}, {VERSION_STRINGS}, {VERSION_EVIDENCE}, \
+                             {VERSION_STEMS} or {VERSION_USES}"
                         ),
                     ));
                 }
                 version = Some(declared);
-                stems = declared == VERSION_STEMS;
+                stems = declared >= VERSION_STEMS;
                 continue;
             }
             if let Some(rest) = trimmed.strip_prefix(NAMESPACE_MARKER) {
@@ -324,6 +344,12 @@ impl Lut {
                     "a version 5 record needs a hash and a text",
                 ));
             }
+            if declared_version == VERSION_USES && fields.len() != 3 {
+                return Err(invalid(
+                    line_number,
+                    "a version 6 record needs a hash, a text and a use",
+                ));
+            }
             // A version 5 record may leave the text column empty. That is how a
             // key the table cannot name is written, and it reads as an unnamed
             // key, the same record version 2 writes without a tab.
@@ -334,6 +360,62 @@ impl Lut {
                 _ => fields,
             };
             match fields.as_slice() {
+                [hash, text_value, use_field] if declared_version == VERSION_USES => {
+                    let hash = parse_hash(hash.trim(), namespace, line_number)?;
+                    // Both trailing columns are empty for a key the table cannot
+                    // name; neither is empty for a record that carries a text.
+                    if text_value.is_empty() {
+                        if !use_field.is_empty() {
+                            return Err(invalid(
+                                line_number,
+                                "a record without a text cannot state a use",
+                            ));
+                        }
+                        if unnamed.len() >= MAX_UNNAMED {
+                            return Err(invalid(
+                                line_number,
+                                &format!("more than {MAX_UNNAMED} unnamed keys"),
+                            ));
+                        }
+                        if !unnamed_seen.insert(hash) {
+                            duplicates += 1;
+                            continue;
+                        }
+                        unnamed.push(hash);
+                        continue;
+                    }
+                    let text = checked_name(text_value).ok_or_else(|| {
+                        invalid(
+                            line_number,
+                            "the text is empty, contains controls or is too long",
+                        )
+                    })?;
+                    let uses = Use::parse(use_field).ok_or_else(|| {
+                        invalid(
+                            line_number,
+                            "the use is not filename, identifier, text, unknown or a list of them",
+                        )
+                    })?;
+                    if let Some(&index) = string_at.get(&(hash, text.clone())) {
+                        // The same pair with another use states both.
+                        duplicates += 1;
+                        strings[index].uses = strings[index].uses.union(uses);
+                        continue;
+                    }
+                    if strings.len() >= MAX_STRINGS {
+                        return Err(invalid(
+                            line_number,
+                            &format!("more than {MAX_STRINGS} string records"),
+                        ));
+                    }
+                    string_at.insert((hash, text.clone()), strings.len());
+                    strings.push(LutString {
+                        verified: reproduces(&text, hash),
+                        hash,
+                        text,
+                        uses,
+                    });
+                }
                 [hash] => {
                     if declared_version < VERSION_UNNAMED {
                         return Err(invalid(
@@ -359,13 +441,16 @@ impl Lut {
                     let name = checked_name(name).ok_or_else(|| {
                         invalid(line_number, "the name is empty or contains controls")
                     })?;
-                    if declared_version == VERSION_STEMS {
+                    if declared_version >= VERSION_STEMS {
                         let string = LutString {
                             verified: reproduces(&name, hash),
                             hash,
                             text: name,
+                            // A version 5 record states no use, so nothing about
+                            // it is established beyond its text.
+                            uses: Use::UNKNOWN,
                         };
-                        if !string_seen.insert(string.clone()) {
+                        if !string_seen.insert((string.hash, string.text.clone())) {
                             duplicates += 1;
                             continue;
                         }
@@ -382,6 +467,8 @@ impl Lut {
                         verified: verifies(&name, hash),
                         hash,
                         name,
+                        // Every version 1 to 4 name record is a filename name.
+                        uses: Use::FILENAME,
                     };
                     if !named_seen.insert(entry.clone()) {
                         duplicates += 1;
@@ -416,8 +503,10 @@ impl Lut {
                         verified: verifies(&text_value, hash),
                         hash,
                         text: text_value,
+                        // A version 3 string states no use.
+                        uses: Use::UNKNOWN,
                     };
-                    if !string_seen.insert(string.clone()) {
+                    if !string_seen.insert((string.hash, string.text.clone())) {
                         duplicates += 1;
                         continue;
                     }
@@ -445,6 +534,7 @@ impl Lut {
                                 verified: verifies(&name, hash),
                                 hash,
                                 name,
+                                uses: Use::FILENAME,
                             };
                             if !named_seen.insert(entry.clone()) {
                                 duplicates += 1;
@@ -466,8 +556,9 @@ impl Lut {
                                 verified: verifies(&text_value, hash),
                                 hash,
                                 text: text_value,
+                                uses: Use::UNKNOWN,
                             };
-                            if !string_seen.insert(string.clone()) {
+                            if !string_seen.insert((string.hash, string.text.clone())) {
                                 duplicates += 1;
                                 continue;
                             }
@@ -512,7 +603,12 @@ impl Lut {
         let version = version.ok_or_else(|| invalid(0, "the format version is missing"))?;
         if !matches!(
             version,
-            VERSION | VERSION_UNNAMED | VERSION_STRINGS | VERSION_EVIDENCE | VERSION_STEMS
+            VERSION
+                | VERSION_UNNAMED
+                | VERSION_STRINGS
+                | VERSION_EVIDENCE
+                | VERSION_STEMS
+                | VERSION_USES
         ) {
             return Err(invalid(0, "unsupported format version"));
         }
@@ -604,6 +700,7 @@ impl Lut {
                 verified: verifies(&name, hash),
                 hash,
                 name,
+                uses: Use::FILENAME,
             };
             if !named_seen.insert(entry.clone()) {
                 duplicates += 1;
@@ -634,11 +731,12 @@ impl Lut {
                 verified: verifies(&text, hash),
                 hash,
                 text,
+                uses: Use::UNKNOWN,
             };
             if entries
                 .iter()
                 .any(|entry| entry.hash == hash && entry.name == record.text)
-                || !string_seen.insert(record.clone())
+                || !string_seen.insert((record.hash, record.text.clone()))
             {
                 duplicates += 1;
                 continue;
@@ -682,30 +780,29 @@ impl Lut {
         Ok(table)
     }
 
-    /// A version 5 table: `hash<TAB>text` only, where the text reproduces the
-    /// key as written.
+    /// A version 6 table: `hash<TAB>text<TAB>use`, where the text reproduces
+    /// the key as written.
     ///
     /// A text that its own namespace's function does not reproduce is refused
     /// rather than written, so no reader has to guess which rule a line obeys.
     /// Texts that differ only by case fold to one key, and only the first
-    /// spelling of each is kept, because they name the same thing.
+    /// spelling of each is kept, because they name the same thing; the uses of
+    /// both are kept.
     ///
     /// An empty text is an unresolved key: the table states that this
-    /// installation stores the key and that no known text reproduces it. Such a
-    /// key keeps its place in the file so a later name can be matched against it
-    /// without another scan.
+    /// installation stores the key and that no known text reproduces it. Both
+    /// trailing columns are then empty, because a key with no text has no use.
     pub fn stems(
         namespace: Class,
-        mappings: impl IntoIterator<Item = (Key, String)>,
+        mappings: impl IntoIterator<Item = (Key, String, Use)>,
     ) -> Result<Self, LutError> {
         let mut records: Vec<LutString> = Vec::new();
         let mut unnamed: Vec<Key> = Vec::new();
         let mut unnamed_seen: HashSet<Key> = HashSet::new();
         let mut named: HashSet<Key> = HashSet::new();
-        let mut seen = HashSet::new();
-        let mut folded = HashSet::new();
+        let mut folded: BTreeMap<(Key, String), usize> = BTreeMap::new();
         let mut duplicates = 0;
-        for (hash, text) in mappings {
+        for (hash, text, uses) in mappings {
             if hash.class() != namespace {
                 return Err(invalid(
                     0,
@@ -732,24 +829,24 @@ impl Lut {
             if !reproduces(&text, hash) {
                 continue;
             }
-            let record = LutString {
-                verified: true,
-                hash,
-                text,
-            };
-            if !seen.insert(record.clone()) {
+            // One pair, one row. A second use for the same text adds to it
+            // rather than becoming another row.
+            if let Some(&index) = folded.get(&(hash, text.to_ascii_lowercase())) {
                 duplicates += 1;
-                continue;
-            }
-            if !folded.insert((hash, record.text.to_ascii_lowercase())) {
-                duplicates += 1;
+                records[index].uses = records[index].uses.union(uses);
                 continue;
             }
             if records.len() >= MAX_STRINGS {
                 return Err(invalid(0, &format!("more than {MAX_STRINGS} records")));
             }
+            folded.insert((hash, text.to_ascii_lowercase()), records.len());
             named.insert(hash);
-            records.push(record);
+            records.push(LutString {
+                verified: true,
+                hash,
+                text,
+                uses,
+            });
         }
         // A key that a text names is not also unresolved. A table that grew a
         // name for a key drops the empty record rather than keeping both.
@@ -860,26 +957,34 @@ impl Lut {
     pub fn to_text(&self) -> String {
         if self.stems {
             let mut text = format!(
-                "{VERSION_MARKER} {VERSION_STEMS}\n{NAMESPACE_MARKER} {}\n\n",
+                "{VERSION_MARKER} {VERSION_USES}\n{NAMESPACE_MARKER} {}\n\n",
                 self.namespace.namespace()
             );
             // One line per key, in key order: the texts of that key, then, if
-            // the key has none, the tab that holds an empty text column open.
-            let mut records: Vec<(Key, Option<&str>)> = self
+            // the key has none, the two tabs that hold the trailing columns
+            // open.
+            let mut records: Vec<(Key, Option<(&str, Use)>)> = self
                 .strings
                 .iter()
-                .map(|record| (record.hash, Some(record.text.as_str())))
+                .map(|record| (record.hash, Some((record.text.as_str(), record.uses))))
                 .chain(self.unnamed.iter().map(|key| (*key, None)))
                 .collect();
             records.sort_by(|a, b| {
                 a.0.value()
                     .cmp(&b.0.value())
-                    .then_with(|| a.1.unwrap_or_default().cmp(b.1.unwrap_or_default()))
+                    .then_with(|| a.1.map(|(text, _)| text).cmp(&b.1.map(|(text, _)| text)))
             });
             for (hash, value) in records {
                 text.push_str(&hash.canonical());
                 text.push('\t');
-                text.push_str(value.unwrap_or_default());
+                match value {
+                    Some((record, uses)) => {
+                        text.push_str(record);
+                        text.push('\t');
+                        text.push_str(&uses.to_field());
+                    }
+                    None => text.push('\t'),
+                }
                 text.push('\n');
             }
             return text;
@@ -999,3 +1104,5 @@ fn invalid(line: usize, message: &str) -> LutError {
 mod tests;
 #[cfg(test)]
 mod unresolved_tests;
+#[cfg(test)]
+mod v6_tests;

@@ -83,7 +83,7 @@ fn a_string_and_its_hash_in_different_archives_match() {
     );
 
     let text = std::fs::read_to_string(lut.join("murmur3-x64-128.lut")).unwrap();
-    assert!(text.contains("\tlevels/props/a\n"), "{text}");
+    assert!(text.contains("\tlevels/props/a\tfilename\n"), "{text}");
     let parsed = Lut::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.strings().len(), 1);
     assert!(parsed.strings()[0].verified);
@@ -349,10 +349,12 @@ fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
     // The findings make the command fail, and it still writes the document.
     assert!(!audit.status.success(), "{}", stdout(&audit));
     let document: Value = serde_json::from_str(stdout(&audit)).unwrap();
-    assert_eq!(document["schema"], "leonida-forge.lut-audit/2");
+    assert_eq!(document["schema"], "leonida-forge.lut-audit/3");
 
-    // One record does not reproduce its key and one text is not a safe path,
-    // and neither is hidden by the table being version 5.
+    // One record does not reproduce its key, and one text is not a safe path,
+    // and neither is hidden by the table being version 5. A version 5 record
+    // states no use, so the text is counted as an unusable name rather than as
+    // a claim that failed.
     let hash64_lut = &document["luts"][0];
     assert_eq!(hash64_lut["entries"], 0, "{hash64_lut}");
     assert_eq!(hash64_lut["strings"], 3, "{hash64_lut}");
@@ -363,7 +365,8 @@ fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
         1,
         "{hash64_lut}"
     );
-    assert_eq!(hash64_lut["path_unsafe"], 1, "{hash64_lut}");
+    assert_eq!(hash64_lut["path_unsafe"], 0, "{hash64_lut}");
+    assert_eq!(hash64_lut["unusable_names"], 1, "{hash64_lut}");
     assert_eq!(hash64_lut["named_keys"], 2, "{hash64_lut}");
     assert_eq!(hash64_lut["ok"], false, "{hash64_lut}");
     assert_eq!(document["ok"], false, "{document}");
@@ -371,6 +374,7 @@ fn the_audit_counts_version_5_records_instead_of_passing_over_nothing() {
     let key32_lut = &document["luts"][1];
     assert_eq!(key32_lut["named_keys"], 1, "{key32_lut}");
     assert_eq!(key32_lut["path_unsafe"], 0, "{key32_lut}");
+    assert_eq!(key32_lut["unusable_names"], 0, "{key32_lut}");
     assert_eq!(key32_lut["ok"], true, "{key32_lut}");
 }
 
@@ -406,7 +410,7 @@ fn an_imported_name_names_a_key_the_scan_could_not() {
     let key = joaat(b"levels/props/a.dds");
     let text = std::fs::read_to_string(before.join("joaat.lut")).unwrap();
     assert!(
-        text.contains(&format!("0x{key:08X}\t\n")),
+        text.contains(&format!("0x{key:08X}\t\t\n")),
         "the key is held and unnamed: {text}"
     );
 
@@ -460,7 +464,7 @@ fn an_imported_name_names_a_key_the_scan_could_not() {
     assert!(text.contains("levels/props/a.dds"), "{text}");
     // The name takes the place of the empty record: a key is not written twice.
     assert!(
-        !text.contains(&format!("0x{key:08X}\t\n")),
+        !text.contains(&format!("0x{key:08X}\t\t\n")),
         "the unresolved record is gone: {text}"
     );
     // A key the installation never stored is not written, whatever the table says.

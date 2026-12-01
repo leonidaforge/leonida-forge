@@ -218,15 +218,17 @@ fn export_writes_only_texts_that_reproduce_their_key() {
     assert_eq!(file.string_records, 1);
     assert_eq!(file.unnamed, 1);
     let text = std::fs::read_to_string(&file.path).unwrap();
-    assert!(text.starts_with("# leonida-forge-lut: 5\n"), "{text}");
-    assert!(text.contains("\tlevels/props/a\n"), "{text}");
+    assert!(text.starts_with("# leonida-forge-lut: 6\n"), "{text}");
+    assert!(text.contains("\tlevels/props/a\tfilename\n"), "{text}");
     assert!(
-        text.contains(&format!("{}\t\n", unmatched.canonical())),
+        text.contains(&format!("{}\t\t\n", unmatched.canonical())),
         "{text}"
     );
+    assert_eq!(file.by_use.get("filename"), Some(&1), "{file:?}");
     let parsed = lforge_rage9::rpf::names::Lut::parse(text.as_bytes()).unwrap();
     assert_eq!(parsed.strings().len(), 1);
     assert!(parsed.strings()[0].verified);
+    assert_eq!(parsed.strings()[0].uses, Use::FILENAME);
     assert_eq!(parsed.unnamed(), [unmatched].as_slice());
 }
 
@@ -263,8 +265,11 @@ fn export_counts_the_texts_it_cannot_write_and_those_that_are_not_names() {
     // The control character cannot go on a record line and is dropped.
     assert_eq!(file.string_records, 2, "{file:?}");
     assert_eq!(file.invalid_filenames, 1, "{file:?}");
-    // A colon is not a character a name may hold, so the text is written but is
-    // no name.
+    // A colon is not a character a name may hold, so the text is written,
+    // states no use, and is still counted: a filename lookup would apply it as
+    // a fallback.
+    assert_eq!(file.by_use.get("unknown"), Some(&1), "{file:?}");
+    assert_eq!(file.by_use.get("filename"), Some(&1), "{file:?}");
     assert_eq!(file.unsafe_texts, 1, "{file:?}");
 }
 
@@ -514,12 +519,12 @@ fn export_merges_a_previous_lut_instead_of_dropping_it() {
     // The scan's own key, the merged name and the merged unresolved key.
     assert_eq!(file.keys, 3);
     let text = std::fs::read_to_string(&file.path).unwrap();
-    assert!(text.contains("\tlevels/props/a\n"), "{text}");
-    assert!(text.contains("\tlevels/previous/b\n"), "{text}");
+    assert!(text.contains("\tlevels/props/a\tfilename\n"), "{text}");
+    assert!(text.contains("\tlevels/previous/b\tfilename\n"), "{text}");
     // A key an earlier table wrote without a text is carried over, so a name
     // imported later can still reach it.
     assert!(
-        text.contains(&format!("{}\t\n", previous_unnamed.canonical())),
+        text.contains(&format!("{}\t\t\n", previous_unnamed.canonical())),
         "{text}"
     );
 }

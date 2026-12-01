@@ -16,7 +16,7 @@ use std::fs;
 use std::path::Path;
 
 use lforge_rage9::rpf::names::{
-    Class, HashCandidate, Key, candidate_variants, hash_variant, path_like,
+    Class, HashCandidate, Key, Use, candidate_variants, hash_variant, path_like,
 };
 use lforge_rage9::schema::hash::identifier_hash;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -2333,14 +2333,18 @@ impl Store {
             // its `stem` match yields that stem; the other two hash the text as
             // written, so only an exact match qualifies, and a document
             // identifier only its `identity` match.
-            let mut records: Vec<(Key, String)> = Vec::new();
+            let mut records: Vec<(Key, String, Use)> = Vec::new();
             // A match whose text cannot be written on one line is dropped, and
             // counted: a silent drop would make the export look complete.
             let mut invalid_filenames = 0u64;
+            // An imported record that concatenated alternatives (`a | b`) is
+            // replaced by the alternatives that reproduce the key, so the hash
+            // keeps a real association or none.
+            let mut concatenated = 0u64;
             let mut statement = self
                 .conn
                 .prepare(
-                    "SELECT m.value, m.variant, c.text
+                    "SELECT m.value, m.variant, c.text, c.path_like
                      FROM match m JOIN candidate c ON c.id = m.candidate
                      WHERE m.run = ?1 AND m.namespace = ?2
                        AND m.variant IN ('exact', 'stem', 'identity')
@@ -2353,11 +2357,12 @@ impl Store {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)? != 0,
                     ))
                 })
                 .map_err(|err| format!("cannot read the matches: {err}"))?;
             for row in rows {
-                let (value, variant, candidate) =
+                let (value, variant, candidate, path_like) =
                     row.map_err(|err| format!("cannot read a match: {err}"))?;
                 let Some(key) = parse_key(&value, class) else {
                     continue;
@@ -2374,7 +2379,19 @@ impl Store {
                     invalid_filenames += 1;
                     continue;
                 }
-                records.push((key, written));
+                if written.contains(" | ") {
+                    concatenated += 1;
+                    for alternative in written.split(" | ").map(str::trim) {
+                        if alternative.is_empty() || !reproduces(alternative, key) {
+                            continue;
+                        }
+                        let uses = use_of(class, alternative, path_like);
+                        records.push((key, alternative.to_string(), uses));
+                    }
+                    continue;
+                }
+                let uses = use_of(class, &written, path_like);
+                records.push((key, written, uses));
             }
             drop(statement);
             // Every key this installation stores stays in the file, so an
@@ -2392,7 +2409,7 @@ impl Store {
             for value in keys {
                 let value = value.map_err(|err| format!("cannot read a key: {err}"))?;
                 if let Some(key) = parse_key(&value, class) {
-                    records.push((key, String::new()));
+                    records.push((key, String::new(), Use::UNKNOWN));
                 }
             }
             drop(unresolved);
@@ -2419,25 +2436,41 @@ impl Store {
                         ));
                     }
                     for entry in previous.entries() {
-                        records.push((entry.hash, stem_of(class, &entry.name)));
+                        records.push((entry.hash, stem_of(class, &entry.name), entry.uses));
                     }
                     for string in previous.strings() {
-                        records.push((string.hash, stem_of(class, &string.text)));
+                        records.push((string.hash, stem_of(class, &string.text), string.uses));
                     }
                     for key in previous.unnamed() {
-                        records.push((*key, String::new()));
+                        records.push((*key, String::new(), Use::UNKNOWN));
                     }
                 }
             }
             let table = lforge_rage9::rpf::names::Lut::stems(class, records)
                 .map_err(|err| err.to_string())?;
-            // What landed in the file but cannot be a name. A key's text may
-            // address it and still not be a path, and a reader that shows names
-            // needs to know how many such records it will meet.
+            // Records per use. A record may serve more than one, so the counts
+            // can exceed the record count; `unknown` counts the records that
+            // serve none.
+            let mut by_use: BTreeMap<String, u64> = BTreeMap::new();
+            for record in table.strings() {
+                for word in record.uses.words() {
+                    *by_use.entry(word.to_string()).or_default() += 1;
+                }
+                if record.uses.is_unknown() {
+                    *by_use.entry("unknown".to_string()).or_default() += 1;
+                }
+            }
+            // A record a lookup could apply as a name has to be one: the ones
+            // that claim it, and the ones that state no use, which a lookup
+            // takes as a fallback. Nothing else is measured, because a stored
+            // value is not a path.
             let unsafe_texts = table
                 .strings()
                 .iter()
-                .filter(|record| lforge_rage9::rpf::names::relative_path(&record.text).is_none())
+                .filter(|record| {
+                    (record.uses.includes(Use::FILENAME) || record.uses.is_unknown())
+                        && lforge_rage9::rpf::names::relative_path(&record.text).is_none()
+                })
                 .count() as u64;
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
@@ -2476,6 +2509,8 @@ impl Store {
                 invalid_filenames,
                 unused_variants,
                 unsafe_texts,
+                by_use,
+                concatenated,
                 duplicates: table.duplicates() as u64,
             });
         }
@@ -2501,8 +2536,14 @@ pub struct ExportFile {
     pub invalid_filenames: u64,
     /// Matches whose variant policy never produces a record.
     pub unused_variants: u64,
-    /// Records written whose text is not a safe relative path.
+    /// Records a lookup could apply as a name whose text is not a safe relative
+    /// path.
     pub unsafe_texts: u64,
+    /// Records per use, with `unknown` counting the records that serve none.
+    pub by_use: BTreeMap<String, u64>,
+    /// Imported records that concatenated alternatives, replaced by the ones
+    /// that reproduce the key.
+    pub concatenated: u64,
     pub duplicates: u64,
 }
 
@@ -2534,6 +2575,35 @@ fn parse_key(value: &str, class: Class) -> Option<Key> {
     }
     let value = u64::from_str_radix(hex, 16).ok()?;
     Some(class.key(value))
+}
+
+/// The use a record states for its text.
+///
+/// A document identifier is one by construction: the hash was taken from a
+/// position the document declares as a name. A path key is a row's name, so a
+/// text that came from a path-shaped run and is a relative path states
+/// `filename`. A text that came from such a run and cannot be a path states no
+/// use: its function is not established. Everything else is a string stored as
+/// a value, which is `text`. A bare word is a value even though it could be
+/// spelled as a file name, because shape alone does not establish that a row is
+/// named by it.
+fn use_of(class: Class, text: &str, path_like: bool) -> Use {
+    if class == Class::Metadata32 {
+        return Use::IDENTIFIER;
+    }
+    if !path_like {
+        return Use::TEXT;
+    }
+    if lforge_rage9::rpf::names::relative_path(text).is_some() {
+        Use::FILENAME
+    } else {
+        Use::UNKNOWN
+    }
+}
+
+/// Whether `text` reproduces `key` under its own namespace's function.
+fn reproduces(text: &str, key: Key) -> bool {
+    lforge_rage9::rpf::names::lut::reproduces(text, key)
 }
 
 fn now() -> String {

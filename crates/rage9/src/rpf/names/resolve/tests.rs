@@ -1,6 +1,8 @@
 use super::*;
 use crate::rpf::metadata::{Location, RecordLayout};
-use crate::rpf::names::{MountPrefix, StringTable, Unresolved, hash64, joaat};
+use crate::rpf::names::{
+    Lut, MountPrefix, StringTable, TableEntry, Unresolved, Use, hash64, joaat,
+};
 
 fn entry(row: u32, type_id: Option<u8>, hash: Option<u64>, key: Option<u32>) -> Entry {
     Entry {
@@ -220,4 +222,69 @@ fn keeps_the_stored_keys_untouched() {
     assert_eq!(entries[0].name_hash, Ok(Some(hash)));
     assert_eq!(entries[0].name_key, Ok(Some(key)));
     assert_eq!(resolved.rows[0].namespace, Namespace::Hash64);
+}
+
+/// One key may carry a path and a stored value. A lookup that names archive
+/// entries takes the path, and the stored value stays available for the context
+/// that wants it instead of competing for the same row.
+#[test]
+fn a_stored_value_is_not_taken_for_a_file_name() {
+    let hash = hash64(b"a/b");
+    let entries = [entry(0, Some(0), Some(hash), None)];
+    // One key, two records: only one of them can be a preimage of the key, and
+    // both are stored because both were found for it.
+    let text = format!(
+        "# leonida-forge-lut: 6\n# namespace: hash64\n\n\
+         {0}\tHe was a good man.\ttext\n{0}\ta/b\tfilename\n",
+        Key::Hash64(hash).canonical()
+    );
+    let lut = Lut::parse(text.as_bytes()).unwrap();
+    assert_eq!(lut.keys(), 1, "both texts belong to one key");
+    let mut table = StringTable::default();
+    table.merge_lut(&lut);
+    assert_eq!(table.entries().len(), 2, "the table keeps both texts");
+    let resolved = resolve(&table, &entries);
+    assert_eq!(
+        resolved.rows[0].resolution,
+        Resolution::Resolved(vec![Name {
+            text: "a/b".to_string(),
+            provenance: Provenance::UserMapping,
+            algorithm: Class::Hash64,
+            verified: true,
+        }])
+    );
+    assert_eq!(
+        resolved.candidates.len(),
+        1,
+        "the stored value is not a candidate for a row's name"
+    );
+}
+
+/// A table written before records carried a use still names rows, but never
+/// displaces a name that is known to be a file name.
+#[test]
+fn an_unclassified_record_names_only_what_nothing_else_names() {
+    let hash = hash64(b"a/b");
+    let entries = [
+        entry(0, Some(0), Some(hash), None),
+        entry(1, Some(0), Some(hash64(b"other")), None),
+    ];
+    let mut table = StringTable::default();
+    table.add(TableEntry {
+        name: "a/b".to_string(),
+        uses: Use::FILENAME,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    table.add(TableEntry {
+        name: "unclassified".to_string(),
+        uses: Use::UNKNOWN,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash64(b"other"))),
+    });
+    let resolved = resolve(&table, &entries);
+    assert_eq!(resolved.rows[0].resolution.names().len(), 1);
+    assert_eq!(resolved.rows[0].resolution.names()[0].text, "a/b");
+    assert_eq!(resolved.rows[1].resolution.names().len(), 1);
+    assert_eq!(resolved.rows[1].resolution.names()[0].text, "unclassified");
 }

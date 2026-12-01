@@ -16,12 +16,13 @@
 //! working unchanged. A line that contains a tab is always a mapping, so a
 //! path with a tab cannot be written.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
 use super::lut::Lut;
+use super::uses::Use;
 use super::{Key, fold};
 
 /// Larger tables are not read.
@@ -57,17 +58,30 @@ impl Provenance {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableEntry {
     pub name: String,
+    /// What the name is used for. A table line that states nothing is a name.
+    pub uses: Use,
     pub provenance: Provenance,
     /// The key the name is claimed for. `None` for a candidate path, which is
     /// hashed instead.
     pub declared: Option<Key>,
 }
 
+impl TableEntry {
+    /// Whether this name may be used for a lookup of `context`.
+    ///
+    /// An entry that states a use is eligible for it; an entry that states none
+    /// is eligible for every context, which is how a version 5 table keeps
+    /// working until its records are classified.
+    pub fn serves(&self, context: Use) -> bool {
+        self.uses.is_unknown() || self.uses.includes(context)
+    }
+}
+
 /// A parsed table and what was not accepted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StringTable {
     entries: Vec<TableEntry>,
-    seen: HashSet<TableEntry>,
+    seen: HashMap<(String, Option<Key>), usize>,
     skipped: usize,
     duplicates: usize,
     truncated: bool,
@@ -123,17 +137,21 @@ impl StringTable {
         table
     }
 
-    /// Adds one entry. Returns `false` when it is an exact duplicate or the
-    /// entry limit is reached. Duplicates and truncation are counted.
+    /// Adds one entry. Returns `false` when the name is already present for the
+    /// same key or the entry limit is reached. A repeat states an additional
+    /// use, which is merged; duplicates and truncation are counted.
     pub fn add(&mut self, entry: TableEntry) -> bool {
         if self.entries.len() >= MAX_ENTRIES {
             self.truncated = true;
             return false;
         }
-        if !self.seen.insert(entry.clone()) {
+        let key = (entry.name.clone(), entry.declared);
+        if let Some(&index) = self.seen.get(&key) {
+            self.entries[index].uses = self.entries[index].uses.union(entry.uses);
             self.duplicates += 1;
             return false;
         }
+        self.seen.insert(key, self.entries.len());
         self.entries.push(entry);
         true
     }
@@ -162,6 +180,7 @@ impl StringTable {
         for entry in lut.entries() {
             if self.add(TableEntry {
                 name: entry.name.clone(),
+                uses: entry.uses,
                 provenance: Provenance::UserMapping,
                 declared: Some(entry.hash),
             }) {
@@ -171,6 +190,7 @@ impl StringTable {
         for string in lut.strings() {
             if self.add(TableEntry {
                 name: string.text.clone(),
+                uses: string.uses,
                 provenance: Provenance::UserMapping,
                 declared: Some(string.hash),
             }) {
@@ -221,12 +241,15 @@ fn parse_entry(line: &str) -> Option<TableEntry> {
             }
             Some(TableEntry {
                 name: checked_name(name)?,
+                // A declared line is a name the user asserts for a key.
+                uses: Use::FILENAME,
                 provenance: Provenance::UserMapping,
                 declared: Some(parse_key(key)?),
             })
         }
         None => Some(TableEntry {
             name: checked_name(line)?,
+            uses: Use::FILENAME,
             provenance: Provenance::CandidatePath,
             declared: None,
         }),

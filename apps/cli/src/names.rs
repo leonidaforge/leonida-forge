@@ -1544,7 +1544,7 @@ fn print_harvest_text(summary: &Value) -> Result<(), String> {
     Ok(())
 }
 
-const AUDIT_SCHEMA: &str = "leonida-forge.lut-audit/2";
+const AUDIT_SCHEMA: &str = "leonida-forge.lut-audit/3";
 
 /// How many failing records an audit spells out before it only counts them.
 const AUDIT_EXAMPLES: usize = 20;
@@ -1578,11 +1578,21 @@ struct LutAudit {
     named_keys: usize,
     keys_with_text: usize,
     keys: usize,
+    /// Records per use. A record may serve more than one, so these counts can
+    /// exceed the record count; `unknown` counts the records that serve none.
+    by_use: BTreeMap<&'static str, usize>,
     ambiguous_keys: usize,
     ambiguous_examples: Vec<String>,
     normalized_duplicates: usize,
+    /// Records that claim to be a file name and are not a relative path. This is
+    /// a contradiction and fails the audit.
     path_unsafe: usize,
     path_unsafe_examples: Vec<String>,
+    /// Records that state no use and are not a relative path. Nothing
+    /// contradicts anything here — the record says it has no established use —
+    /// but a filename lookup would not accept the text.
+    unusable_names: usize,
+    unusable_name_examples: Vec<String>,
     extensions: BTreeMap<String, usize>,
     problem: Option<String>,
 }
@@ -1594,6 +1604,7 @@ impl LutAudit {
         self.problem.is_none()
             && self.unverified == 0
             && self.unverified_strings == 0
+            && self.path_unsafe == 0
             && self.keys == self.keys_with_text + self.unnamed
     }
 
@@ -1614,11 +1625,14 @@ impl LutAudit {
             "named_keys": self.named_keys,
             "keys_with_text": self.keys_with_text,
             "keys": self.keys,
+            "by_use": self.by_use,
             "ambiguous_keys": self.ambiguous_keys,
             "ambiguous_examples": self.ambiguous_examples,
             "normalized_duplicates": self.normalized_duplicates,
             "path_unsafe": self.path_unsafe,
             "path_unsafe_examples": self.path_unsafe_examples,
+            "unusable_names": self.unusable_names,
+            "unusable_name_examples": self.unusable_name_examples,
             "extensions": self.extensions,
             "problem": self.problem,
             "ok": self.ok(),
@@ -1646,20 +1660,23 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         }
     };
     // Both shapes are the same thing here: a key, the text that addresses it,
-    // and whether that text was confirmed.
+    // the use the record claims, and whether that text was confirmed.
     let records = lut
         .entries()
         .iter()
-        .map(|entry| (entry.hash, entry.name.as_str(), entry.verified))
-        .chain(
-            lut.strings()
-                .iter()
-                .map(|string| (string.hash, string.text.as_str(), text_verified(string))),
-        );
+        .map(|entry| (entry.hash, entry.name.as_str(), entry.uses, entry.verified))
+        .chain(lut.strings().iter().map(|string| {
+            (
+                string.hash,
+                string.text.as_str(),
+                string.uses,
+                text_verified(string),
+            )
+        }));
     let mut by_key: BTreeMap<(Class, u64), BTreeSet<Vec<u8>>> = BTreeMap::new();
     let mut spellings: BTreeMap<(Class, u64, Vec<u8>), usize> = BTreeMap::new();
     let mut named: BTreeSet<Key> = BTreeSet::new();
-    for (key, text, verified) in records {
+    for (key, text, uses, verified) in records {
         if verified {
             audit.verified += 1;
         } else {
@@ -1670,6 +1687,12 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
                     .push(format!("{} {text}", key.canonical()));
             }
         }
+        for word in uses.words() {
+            *audit.by_use.entry(word).or_default() += 1;
+        }
+        if uses.is_unknown() {
+            *audit.by_use.entry("unknown").or_default() += 1;
+        }
         let normalized = lforge_rage9::rpf::names::table::normalized(text);
         by_key
             .entry((key.class(), key.value()))
@@ -1678,14 +1701,26 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
         *spellings
             .entry((key.class(), key.value(), normalized))
             .or_default() += 1;
-        match lforge_rage9::rpf::names::relative_path(text) {
-            Some(_) => {
+        // A record that claims to be a file name has to be one. A record that
+        // states no use claims nothing, so a text a filename lookup would refuse
+        // is counted and not faulted; a stored value is text and is not measured
+        // here at all.
+        if uses.includes(lforge_rage9::rpf::names::Use::FILENAME) {
+            if lforge_rage9::rpf::names::relative_path(text).is_some() {
                 named.insert(key);
-            }
-            None => {
+            } else {
                 audit.path_unsafe += 1;
                 if audit.path_unsafe_examples.len() < AUDIT_EXAMPLES {
                     audit.path_unsafe_examples.push(text.to_string());
+                }
+            }
+        } else if uses.is_unknown() {
+            if lforge_rage9::rpf::names::relative_path(text).is_some() {
+                named.insert(key);
+            } else {
+                audit.unusable_names += 1;
+                if audit.unusable_name_examples.len() < AUDIT_EXAMPLES {
+                    audit.unusable_name_examples.push(text.to_string());
                 }
             }
         }
@@ -1818,7 +1853,8 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                     println!(
                         "{}: {} entries and {} text records, {} verified, {} unverified, {} keys \
                          ({} with text, {} named), {} unnamed keys, {} ambiguous keys, {} \
-                         normalized duplicates, {} path-unsafe texts, {} duplicate records",
+                         normalized duplicates, {} path-unsafe texts, {} unusable names, {} \
+                         duplicate records",
                         audit.file,
                         audit.entries,
                         audit.strings,
@@ -1831,8 +1867,15 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                         audit.ambiguous_keys,
                         audit.normalized_duplicates,
                         audit.path_unsafe,
+                        audit.unusable_names,
                         audit.duplicate_records
                     );
+                    let uses: Vec<String> = audit
+                        .by_use
+                        .iter()
+                        .map(|(word, count)| format!("{word} {count}"))
+                        .collect();
+                    println!("  uses: {}", uses.join(", "));
                     for example in &audit.unverified_examples {
                         println!("  unverified: {example}");
                     }
@@ -1844,6 +1887,9 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                     }
                     for example in &audit.path_unsafe_examples {
                         println!("  unsafe path: {example}");
+                    }
+                    for example in &audit.unusable_name_examples {
+                        println!("  unusable name: {example}");
                     }
                 }
             }
