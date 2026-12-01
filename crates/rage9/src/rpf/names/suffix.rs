@@ -12,45 +12,47 @@
 
 /// Suffixes one type needs, ordered so the first is the commoner one.
 ///
-/// Only types whose names agreed on one suffix are listed. `#`-prefixed entries
-/// are the engine's resource kinds; the others are ordinary extensions.
+/// Only types whose names agreed on one suffix are listed. A `z`-prefixed entry
+/// is an engine resource kind; the others are ordinary extensions. The community
+/// corpus these were measured from writes `#` where it did not know the real
+/// kind, which is why the table below is not copied from it verbatim.
 const SUFFIXES: &[(u8, &[&str])] = &[
     (0, &["rpf"]),
-    (2, &["#dr"]),
-    (3, &["#ft"]),
-    (4, &["#dd"]),
-    (5, &["#td"]),
-    (6, &["#bn"]),
-    (11, &["#mt"]),
-    (15, &["#dr", "#bdr"]),
-    (16, &["#dd"]),
-    (17, &["#ft"]),
+    (2, &["zdr"]),
+    (3, &["zft"]),
+    (4, &["zdd"]),
+    (5, &["ztd"]),
+    (6, &["zbn"]),
+    (11, &["zmt"]),
+    (15, &["zdr", "zbdr"]),
+    (16, &["zdd"]),
+    (17, &["zft"]),
     (64, &["mrf"]),
-    (67, &["#cd"]),
-    (70, &["#pm"]),
-    (72, &["#pt"]),
-    (73, &["#map"]),
-    (74, &["#typ"]),
-    (78, &["#ad"]),
-    (86, &["#fd"]),
-    (87, &["#as"]),
-    (88, &["#sm"]),
-    (89, &["#script"]),
-    (93, &["#fc"]),
-    (94, &["#dr", "#lfc"]),
-    (95, &["#cg"]),
-    (99, &["#cg", "#ft"]),
-    (101, &["#cg"]),
-    (102, &["#mmd"]),
-    (103, &["#fid"]),
-    (104, &["#msk"]),
-    (105, &["#hdat"]),
-    (108, &["#ascd"]),
+    (67, &["zcd"]),
+    (70, &["zpm"]),
+    (72, &["zpt"]),
+    (73, &["zmap"]),
+    (74, &["ztyp"]),
+    (78, &["zad"]),
+    (86, &["zfd"]),
+    (87, &["zas"]),
+    (88, &["zsm"]),
+    (89, &["zscript"]),
+    (93, &["zfc"]),
+    (94, &["zdr", "zlfc"]),
+    (95, &["zcg"]),
+    (99, &["zcg", "zft"]),
+    (101, &["zcg"]),
+    (102, &["zmmd"]),
+    (103, &["zfid"]),
+    (104, &["zmsk"]),
+    (105, &["zhdat"]),
+    (108, &["zascd"]),
     (110, &["rpf"]),
-    (111, &["#ldbmt"]),
-    (113, &["#kit"]),
-    (114, &["#cg"]),
-    (115, &["#cov"]),
+    (111, &["zldbmt"]),
+    (113, &["zkit"]),
+    (114, &["zcg"]),
+    (115, &["zcov"]),
     (255, &["awc", "bk2", "meta", "xml", "txt"]),
 ];
 
@@ -111,8 +113,8 @@ mod tests {
 
     #[test]
     fn a_type_with_one_suffix_settles_it_without_the_payload() {
-        assert_eq!(extension(2, b""), Some("#dr"));
-        assert_eq!(extension(73, b"anything"), Some("#map"));
+        assert_eq!(extension(2, b""), Some("zdr"));
+        assert_eq!(extension(73, b"anything"), Some("zmap"));
     }
 
     #[test]
@@ -141,7 +143,7 @@ mod tests {
         );
         assert_eq!(
             with_extension("occ_regions_5_2", 11, b""),
-            "occ_regions_5_2.#mt"
+            "occ_regions_5_2.zmt"
         );
     }
 }
