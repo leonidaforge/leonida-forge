@@ -56,9 +56,9 @@ pub const VERSION_EVIDENCE: u32 = 4;
 /// evidence: a reader appends the extension its entry type establishes.
 pub const VERSION_STEMS: u32 = 5;
 /// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
-/// the complete key set, and 64 MiB before a run resolved most of it: the
-/// `hash64` file alone reaches 107 MB when 97% of its keys carry a name.
-pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// the complete key set. A version 5 file holds one record per named key, so
+/// the largest this installation has produced is 42 MB.
+pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Unnamed keys one LUT may hold.
 pub const MAX_UNNAMED: usize = 4 << 20;
 /// General string records one LUT may hold.
