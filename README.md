@@ -8,6 +8,16 @@ The project aims to provide a native desktop application and CLI featuring archi
 
 Our goal is to make GTA VI modding more accessible through open research, shared knowledge, and reliable tooling.
 
+## Documentation
+
+- [docs/formats/capability.md](docs/formats/capability.md): what the application does with each format.
+- [docs/formats/rpf9-entry-classification.md](docs/formats/rpf9-entry-classification.md): how an entry is classified and dispatched.
+- [docs/formats/rpf9-authentication.md](docs/formats/rpf9-authentication.md): the metadata authentication chain.
+- [docs/formats/odrp.md](docs/formats/odrp.md), [pmap.md](docs/formats/pmap.md) and [rbf0.md](docs/formats/rbf0.md): metadata decoders.
+- [docs/animation.md](docs/animation.md), [docs/skinning.md](docs/skinning.md) and the `docs/metadata-*.md` notes: implementation detail.
+
+GTA VI format research and its evidence live in the research repository. This repository documents the software, not the game.
+
 ## Building
 
 The desktop application builds on Windows 11 x64 only. The CLI also builds on

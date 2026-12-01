@@ -17,6 +17,17 @@
 
 Write documentation for developers who need to use or maintain the software, not to demonstrate that work was completed.
 
+## Documentation ownership
+
+This repository owns documentation of the software: crate and module architecture, CLI and desktop behaviour, viewers, caching, performance, error handling, application capability, implementation tests and development workflow.
+
+- GTA VI formats, cryptography, engine mechanisms and build-specific findings belong to the research repository. Link to it; do not restate a format specification here.
+- Export architecture, dataset generation, package schemas and preview workflows belong to `exporter`. Import, database, public data model and API belong to `website`.
+- A statement about our software is not a game research finding, even when the software operates on game data. A successful parse or render does not prove that a format is understood.
+- State a capability for what it is. A structural parse is not a semantic decode, and a recognition is not support.
+- A shared contract has one authoritative owner. The other side links to it rather than copying it.
+- Do not create phase reports, handoff documents or progress logs. Git history is the record.
+
 ## Project rules
 
 - Leonida Forge targets GTA VI only. Treat its file formats, natives and scripts as unknown until verified. Never invent format details, archive entries or research results.
