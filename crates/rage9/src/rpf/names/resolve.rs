@@ -95,8 +95,25 @@ impl Resolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowNames {
     pub row: u32,
+    /// The type the row declares, which is what an extension comes from.
+    pub type_id: Option<u8>,
     pub namespace: Namespace,
     pub resolution: Resolution,
+}
+
+impl RowNames {
+    /// The name to show for this row, with the extension its type establishes.
+    ///
+    /// A type that carries one kind settles the extension by itself. One that
+    /// carries several needs the payload header, which a row does not hold, so
+    /// the name is returned without an extension rather than guessed at.
+    pub fn display(&self) -> Option<String> {
+        let name = self.resolution.names().first()?;
+        Some(match self.type_id {
+            Some(type_id) => super::suffix::with_typed_extension(&name.text, type_id),
+            None => name.text.clone(),
+        })
+    }
 }
 
 /// What became of one table entry.
@@ -206,6 +223,7 @@ impl<'a> Resolver<'a> {
             });
             rows.push(RowNames {
                 row: entry.row,
+                type_id: entry.type_id(),
                 namespace: Namespace::Unknown,
                 resolution: Resolution::Unresolved,
             });

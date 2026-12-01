@@ -107,6 +107,14 @@ pub fn with_extension(name: &str, type_id: u8, payload: &[u8]) -> String {
     }
 }
 
+/// [`with_extension`] for a caller that has the type but not the payload.
+///
+/// A type that carries several kinds needs the header, so it is left as it is
+/// rather than guessed at.
+pub fn with_typed_extension(name: &str, type_id: u8) -> String {
+    with_extension(name, type_id, &[])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
