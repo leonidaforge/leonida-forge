@@ -233,12 +233,28 @@ it; the key inventory stays in the state, where `debug discovery status` reports
 it.
 
 The extension is not lost, because the engine never hashed it. A reader recovers
-it from the entry type: a type whose names agreed on one suffix settles it alone
-(`2` is `#dr`, `3` is `#ft`, `67` is `#cd`, `73` is `#map`), and a type that
-carries several needs the payload magic (`15` is `#dr` or `#bdr`, `255` is `awc`,
-`bk2`, `meta`, `xml` or `txt`). `names::suffix` holds the measured table and
-resolves the magics this crate recognises. A type that was not measured, or a
-header that is not one of ours, yields no suffix rather than a guess.
+it from the entry type, and the engine answers that question itself: its loader
+keeps a table of extension strings indexed by type id, in three rows of
+spellings, and the path resolver reads the first. That table is the one the
+reader uses, so a name it resolves and a name the engine's own accessor resolves
+cannot disagree.
+
+Measurement was tried first and lost. Names found in the wild disagree with the
+engine about several types — type 15 was seen carrying 127 116 names ending
+`zdr` and 103 252 ending `zbdr`, while the engine declares `zbdr`; types 99 and
+114 were off by the same kind of margin — and the reason is that a name in the
+wild records what a contributor wrote, not what the loader expects. The `#`
+spelling that dominated the corpus is real, but it is the engine's third row, the
+hash spelling, not the path one. Where the two disagree the reader follows the
+loader.
+
+So a registered type settles the extension from its id alone and the payload is
+never consulted, and the id the loader answers "no extension" for is the only one
+whose payload is read, to name what it holds. An unregistered id gets nothing.
+
+An extension completes a name only when the row's key establishes that name. A
+candidate that does not reproduce its key is untested text, and dressing it as a
+file name would claim more than is known.
 
 | | version 4 | version 5 |
 | --- | --- | --- |
