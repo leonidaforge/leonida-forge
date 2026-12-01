@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::CliError;
-use store::{DOCUMENT_SCHEMA, Stats, Store};
+use store::{DOCUMENT_SCHEMA, Namespace, Stats, Store};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -150,6 +150,16 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Record keys and names that this installation did not produce
+    Import {
+        #[arg(long)]
+        state: PathBuf,
+        /// One JSON object per line: text, namespace (hash64 or key32) and hash
+        #[arg(long)]
+        records: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Replay payload files through the pipeline and time each stage
     Bench {
         /// Directory of payload files, replayed in name order
@@ -252,6 +262,7 @@ impl Command {
             | Command::Retry { json, .. }
             | Command::Reconcile { json, .. }
             | Command::Export { json, .. }
+            | Command::Import { json, .. }
             | Command::Bench { json, .. }
             | Command::Inventory { json, .. } => *json,
         }
@@ -333,6 +344,11 @@ fn dispatch(command: Command) -> Result<(), Failure> {
             overwrite,
             json,
         } => export(&state, &output, merge.as_deref(), overwrite, json).map_err(Failure::from),
+        Command::Import {
+            state,
+            records,
+            json,
+        } => import(&state, &records, json).map_err(Failure::from),
         Command::Bench {
             payloads,
             state,
@@ -1047,6 +1063,95 @@ fn reconcile(state: &Path, json: bool) -> Result<(), String> {
         print_stats(&stats);
     }
     Ok(())
+}
+
+/// Records keys and names that this installation did not produce.
+///
+/// The input is one JSON object per line: `{"text": ..., "namespace": ...,
+/// "hash": "0x..."}`. A line whose namespace is not one of ours is counted and
+/// skipped rather than guessed at.
+fn import(state: &Path, records: &Path, json_out: bool) -> Result<(), String> {
+    let body = fs::read_to_string(records)
+        .map_err(|err| format!("cannot read {}: {err}", records.display()))?;
+    let mut parsed = Vec::new();
+    let mut skipped = 0u64;
+    for (index, line) in body.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let record: Value =
+            serde_json::from_str(line).map_err(|err| format!("line {}: {err}", index + 1))?;
+        let Some(text) = record["text"].as_str().filter(|text| !text.is_empty()) else {
+            skipped += 1;
+            continue;
+        };
+        let namespace = match record["namespace"].as_str() {
+            Some("hash64") => Namespace::Known(Class::Hash64),
+            Some("key32") => Namespace::Known(Class::Key32),
+            Some("metadata32") => Namespace::Metadata32,
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let Some(value) = record["hash"].as_str().and_then(parse_hash_text) else {
+            skipped += 1;
+            continue;
+        };
+        if namespace.width() < 64 && value > u64::from(u32::MAX) {
+            skipped += 1;
+            continue;
+        }
+        parsed.push(store::ExternalRecord {
+            text: text.to_string(),
+            namespace,
+            value,
+        });
+    }
+    let mut store = Store::open(state, None, false, true)?;
+    let counts = store.import_records(&parsed)?;
+    let stats = store.stats()?;
+    let document = json!({
+        "schema": DOCUMENT_SCHEMA,
+        "kind": "import",
+        "records": counts.records,
+        "skipped": skipped,
+        "unheld_keys": counts.unknown,
+        "observed_keys": counts.observed,
+        "new_texts": counts.new_texts,
+        "consistent": counts.consistent,
+        "matches": counts.matches,
+        "stats": stats_json(&stats),
+    });
+    if json_out {
+        print_json(&document)?;
+    } else {
+        println!(
+            "imported {} record(s): {} new texts, {} values the installation holds, {} it does \
+             not, {} consistent with our functions, {counts_matches} new match record(s), \
+             {skipped} skipped",
+            counts.records,
+            counts.new_texts,
+            counts.observed,
+            counts.unknown,
+            counts.consistent,
+            counts_matches = counts.matches
+        );
+        print_stats(&stats);
+    }
+    Ok(())
+}
+
+/// The number a `0x`-prefixed hexadecimal literal holds.
+fn parse_hash_text(text: &str) -> Option<u64> {
+    let body = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    (!body.is_empty() && body.len() <= 16)
+        .then(|| u64::from_str_radix(body, 16).ok())
+        .flatten()
 }
 
 fn export(

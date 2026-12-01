@@ -6,7 +6,7 @@ mod common;
 use std::path::Path;
 
 use common::{assemble, lforge, spec, stderr, write_archive, zip_entries};
-use lforge_rage9::rpf::names::{Lut, hash64};
+use lforge_rage9::rpf::names::{Lut, hash64, joaat};
 use serde_json::Value;
 
 fn stdout(output: &std::process::Output) -> &str {
@@ -308,4 +308,72 @@ fn export_writes_a_lut_that_the_existing_audit_reads() {
     let document: Value = serde_json::from_str(stdout(&audit)).unwrap();
     assert_eq!(document["ok"], true, "{document}");
     assert_eq!(document["luts"][0]["problem"], Value::Null);
+}
+
+/// A name a scan could not see, imported from a table, names the key it
+/// addresses without inventing a key of its own.
+#[test]
+fn an_imported_name_names_a_key_the_scan_could_not() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("game");
+    std::fs::create_dir_all(&root).unwrap();
+    let mut keyed = spec(b"payload");
+    keyed.key = Some(joaat(b"levels/props/a.dds"));
+    let archive = assemble(&[keyed], &[]);
+    write_archive(&root, "one.rpf", &archive);
+    let state = temp.path().join("state.sqlite");
+    let work = temp.path().join("work");
+    let lut = temp.path().join("lut");
+    summary(&scan(&root, &state, &work, &lut));
+
+    let records = temp.path().join("records.jsonl");
+    std::fs::write(
+        &records,
+        format!(
+            "{}\n{}\n{}\n",
+            format_args!(
+                r#"{{"text":"levels/props/a.dds","namespace":"key32","hash":"{:#010X}"}}"#,
+                joaat(b"levels/props/a.dds")
+            ),
+            format_args!(
+                r#"{{"text":"nowhere/at/all.dds","namespace":"key32","hash":"{:#010X}"}}"#,
+                joaat(b"nowhere/at/all.dds")
+            ),
+            r#"{"text":"unrelated","namespace":"hash64","hash":"0x0000000000000002"}"#
+        ),
+    )
+    .unwrap();
+    let document = summary(&lforge(&[
+        "debug",
+        "discovery",
+        "import",
+        "--state",
+        state.to_str().unwrap(),
+        "--records",
+        records.to_str().unwrap(),
+        "--json",
+    ]));
+    assert_eq!(document["records"], 3, "{document}");
+    assert_eq!(document["skipped"], 0, "{document}");
+    assert_eq!(document["observed_keys"], 1, "{document}");
+    assert_eq!(document["unheld_keys"], 2, "{document}");
+    assert_eq!(document["consistent"], 2, "{document}");
+    assert_eq!(document["matches"], 1, "{document}");
+
+    let out = temp.path().join("out");
+    let export = lforge(&[
+        "debug",
+        "discovery",
+        "export",
+        "--state",
+        state.to_str().unwrap(),
+        "--output",
+        out.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(export.status.success(), "{}", stderr(&export));
+    let text = std::fs::read_to_string(out.join("rpf9-key32.lut")).unwrap();
+    assert!(text.contains("levels/props/a.dds"), "{text}");
+    // A key the installation never stored is not written, whatever the table says.
+    assert_eq!(Lut::parse(text.as_bytes()).unwrap().keys(), 1, "{text}");
 }

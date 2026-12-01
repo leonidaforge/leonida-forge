@@ -610,6 +610,41 @@ fn canonical_key(namespace: u8, value: u64) -> String {
     }
 }
 
+/// Whether one of our own functions reproduces the record's value from its name.
+fn record_matches_own_hash(record: &ExternalRecord) -> bool {
+    match record.namespace {
+        Namespace::Known(class) => candidate_variants(&record.text)
+            .iter()
+            .filter_map(|variant| hash_variant(variant, class))
+            .any(|key| key.value() == record.value),
+        Namespace::Metadata32 => u64::from(identifier_hash(record.text.as_bytes())) == record.value,
+        Namespace::Unclassified(_) => false,
+    }
+}
+
+/// One key and the name a source outside this installation attributes to it.
+#[derive(Debug, Clone)]
+pub struct ExternalRecord {
+    pub text: String,
+    pub namespace: Namespace,
+    pub value: u64,
+}
+
+/// What one import added.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ImportCounts {
+    pub records: u64,
+    /// Records whose value the run does not hold.
+    pub unknown: u64,
+    /// Records whose value the installation itself had already stored.
+    pub observed: u64,
+    /// Texts the run did not hold before.
+    pub new_texts: u64,
+    /// Records whose value one of our own functions reproduces from the name.
+    pub consistent: u64,
+    pub matches: u64,
+}
+
 /// How many candidates one sweep batch tests.
 const SWEEP_BATCH: usize = 20_000;
 
@@ -1602,6 +1637,70 @@ impl Store {
             .map_err(|err| format!("cannot commit the batch: {err}"))?;
         self.pending = Pending::default();
         Ok(flushed)
+    }
+
+    /// Records names that this installation did not produce.
+    ///
+    /// Only the name becomes a candidate. The value a record asserts is never
+    /// inserted as a key, because a key this installation did not store is not
+    /// evidence about this installation; the matching may only confirm that an
+    /// imported name addresses a key the run already holds. A value one of our
+    /// own functions reproduces from the name is counted as consistent, and a
+    /// value the run does not hold is counted apart, because the two counts
+    /// are what tell a missing name from a missing key.
+    pub fn import_records(&mut self, records: &[ExternalRecord]) -> Result<ImportCounts, String> {
+        let mut counts = ImportCounts {
+            records: records.len() as u64,
+            ..ImportCounts::default()
+        };
+        for record in records {
+            let namespace = namespace_byte(record.namespace.name());
+            if record_matches_own_hash(record) {
+                counts.consistent += 1;
+            }
+            if self.keys.evidence(namespace, record.value).is_empty() {
+                counts.unknown += 1;
+            } else {
+                counts.observed += 1;
+            }
+        }
+        let mut texts: Vec<&str> = records.iter().map(|record| record.text.as_str()).collect();
+        texts.sort_unstable();
+        texts.dedup();
+        for chunk in texts.chunks(SWEEP_BATCH) {
+            let tx = self
+                .conn
+                .transaction()
+                .map_err(|err| format!("cannot start a transaction: {err}"))?;
+            {
+                let mut insert = tx
+                    .prepare("INSERT OR IGNORE INTO candidate (run, text, path_like) VALUES (?1, ?2, ?3)")
+                    .map_err(|err| format!("cannot prepare a text insert: {err}"))?;
+                for text in chunk {
+                    counts.new_texts += insert
+                        .execute(params![self.run.id, text, i64::from(path_like(text))])
+                        .map(|value| value as u64)
+                        .map_err(|err| format!("cannot import a text: {err}"))?;
+                }
+            }
+            tx.commit()
+                .map_err(|err| format!("cannot commit the import: {err}"))?;
+        }
+        let mut found = Vec::new();
+        for text in &texts {
+            let id: i64 = self
+                .conn
+                .query_row(
+                    "SELECT id FROM candidate WHERE run = ?1 AND text = ?2",
+                    params![self.run.id, *text],
+                    |row| row.get(0),
+                )
+                .map_err(|err| format!("cannot read an imported text: {err}"))?;
+            find_matches(&self.keys, id, text, &mut found);
+        }
+        counts.matches = self.write_matches(&found)?;
+        self.checkpoint()?;
+        Ok(counts)
     }
 
     /// Matches this batch's findings, and optionally every candidate the run
