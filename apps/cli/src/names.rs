@@ -1578,6 +1578,8 @@ struct LutAudit {
     named_keys: usize,
     keys_with_text: usize,
     keys: usize,
+    /// Keys the file calls both named and unresolved.
+    contradictions: usize,
     /// Records per use. A record may serve more than one, so these counts can
     /// exceed the record count; `unknown` counts the records that serve none.
     by_use: BTreeMap<&'static str, usize>,
@@ -1605,7 +1607,7 @@ impl LutAudit {
             && self.unverified == 0
             && self.unverified_strings == 0
             && self.path_unsafe == 0
-            && self.keys == self.keys_with_text + self.unnamed
+            && self.contradictions == 0
     }
 
     fn json(&self) -> Value {
@@ -1625,6 +1627,7 @@ impl LutAudit {
             "named_keys": self.named_keys,
             "keys_with_text": self.keys_with_text,
             "keys": self.keys,
+            "contradictions": self.contradictions,
             "by_use": self.by_use,
             "ambiguous_keys": self.ambiguous_keys,
             "ambiguous_examples": self.ambiguous_examples,
@@ -1749,6 +1752,20 @@ fn audit_one(file: &str, lut: &Lut) -> LutAudit {
     audit.named_keys = named.len();
     audit.keys_with_text = lut.keys_with_text();
     audit.keys = lut.keys();
+    // A key is either named or unresolved; a file that states both contradicts
+    // itself, and the reader would apply the name while the audit's own key
+    // count called the key unexplained.
+    let named: BTreeSet<Key> = lut
+        .entries()
+        .iter()
+        .map(|entry| entry.hash)
+        .chain(lut.strings().iter().map(|record| record.hash))
+        .collect();
+    audit.contradictions = lut
+        .unnamed()
+        .iter()
+        .filter(|key| named.contains(key))
+        .count();
     audit.ambiguous_keys = by_key.values().filter(|names| names.len() > 1).count();
     for ((class, value), names) in by_key
         .iter()
@@ -1854,7 +1871,7 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                         "{}: {} entries and {} text records, {} verified, {} unverified, {} keys \
                          ({} with text, {} named), {} unnamed keys, {} ambiguous keys, {} \
                          normalized duplicates, {} path-unsafe texts, {} unusable names, {} \
-                         duplicate records",
+                         contradictions, {} duplicate records",
                         audit.file,
                         audit.entries,
                         audit.strings,
@@ -1868,6 +1885,7 @@ fn audit(lut_dir: Option<&Path>, research: Option<&Path>, json: bool) -> Result<
                         audit.normalized_duplicates,
                         audit.path_unsafe,
                         audit.unusable_names,
+                        audit.contradictions,
                         audit.duplicate_records
                     );
                     let uses: Vec<String> = audit

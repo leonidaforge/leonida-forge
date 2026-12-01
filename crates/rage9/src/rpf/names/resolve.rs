@@ -164,10 +164,14 @@ pub struct CandidateResult {
     pub outcome: CandidateOutcome,
 }
 
-/// Every row, in table order, and every table entry's outcome.
+/// Every row, and the outcome of every table entry the lookup considered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolutionSet {
     pub rows: Vec<RowNames>,
+    /// One result per entry whose use the lookup accepted, in lookup order:
+    /// the entries that include the context first, then the entries that state
+    /// no use. An entry that serves another context is not a candidate for this
+    /// one and has no result.
     pub candidates: Vec<CandidateResult>,
     /// Rows whose name fields did not parse. They are never matched.
     pub unusable_rows: usize,

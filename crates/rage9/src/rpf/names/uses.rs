@@ -50,6 +50,10 @@ impl Use {
     }
 
     /// Both sets at once.
+    ///
+    /// [`Use::UNKNOWN`] is the empty set: it states that no use is established,
+    /// so a text the table classifies twice ends up with the uses that were
+    /// actually stated, and `unknown` never survives beside one.
     pub fn union(self, other: Use) -> Use {
         Use(self.0 | other.0)
     }

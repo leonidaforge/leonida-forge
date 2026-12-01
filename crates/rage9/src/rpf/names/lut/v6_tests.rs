@@ -193,6 +193,77 @@ fn a_version_six_file_never_claims_the_evidence_extension() {
     .unwrap();
     let text = table.to_text();
     assert!(text.starts_with(&declarations("hash64")), "{text}");
-    assert_eq!(table.evidence(&key), Evidence::STORED);
+    // A version 6 record has three fields, so there is no fourth to read as
+    // evidence and none is claimed.
+    for line in text.lines().skip(3) {
+        assert_eq!(line.split('\t').count(), 3, "{line}");
+    }
     assert!(table.stated_evidence().is_empty());
+}
+
+#[test]
+fn a_conflicting_version_declaration_is_refused() {
+    let hash = Key::Hash64(hash64(b"levels/props/a")).canonical();
+    for text in [
+        format!(
+            "# leonida-forge-lut: 1\n# namespace: hash64\n{hash}\tlevels/props/a\n\
+             # leonida-forge-lut: 6\n"
+        ),
+        format!(
+            "# leonida-forge-lut: 6\n# namespace: hash64\n{hash}\tlevels/props/a\tfilename\n\
+             # Leonida marks\n"
+        ),
+    ] {
+        let parsed = Lut::parse(text.as_bytes());
+        if text.contains("lut: 1") {
+            let Err(LutError::Invalid { message, .. }) = parsed else {
+                panic!("two different versions must be refused: {text}");
+            };
+            assert!(message.contains("declared twice"), "{message}");
+        } else {
+            assert!(parsed.is_ok(), "a comment is not a declaration");
+        }
+    }
+    // The same version stated twice is not a conflict.
+    let text = format!(
+        "# leonida-forge-lut: 6\n# namespace: hash64\n{hash}\tlevels/props/a\tfilename\n\
+         # leonida-forge-lut: 6\n"
+    );
+    assert!(Lut::parse(text.as_bytes()).is_ok());
+}
+
+#[test]
+fn a_key_the_file_calls_both_named_and_unresolved_is_written_once() {
+    let key = Key::Hash64(hash64(b"levels/props/a")).canonical();
+    let text = format!(
+        "{}# leonida-forge-lut: 6\n# namespace: hash64\n\n{key}\tlevels/props/a\tfilename\n{key}\t\t\n",
+        ""
+    );
+    let table = parse_namespace(&text);
+    assert_eq!(table.keys(), 1, "a key is named or unresolved, never both");
+    assert!(table.unnamed().is_empty());
+    assert_eq!(table.duplicates(), 1);
+    assert_eq!(table.to_text().matches(&key).count(), 1);
+}
+
+#[test]
+fn a_text_that_cannot_fit_a_record_line_is_counted_not_dropped() {
+    let key = Key::Hash64(hash64(b"levels/props/a"));
+    let long = "a".repeat(MAX_LINE);
+    let table = Lut::stems(
+        Class::Hash64,
+        [
+            (key, "levels/props/a".to_string(), Use::FILENAME),
+            (Key::Hash64(hash64(long.as_bytes())), long, Use::FILENAME),
+        ],
+    )
+    .unwrap();
+    assert_eq!(table.strings().len(), 1);
+    assert_eq!(table.rejected(), 1);
+    let text = table.to_text();
+    assert!(
+        text.lines().all(|line| line.len() <= MAX_LINE),
+        "the writer must not produce a line its reader refuses"
+    );
+    assert!(Lut::parse(text.as_bytes()).is_ok());
 }

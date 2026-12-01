@@ -1181,6 +1181,7 @@ fn export(
                 "unused_variants": file.unused_variants,
                 "unsafe_texts": file.unsafe_texts,
                 "uses": file.by_use,
+                "rejected": file.rejected,
                 "concatenated": file.concatenated,
                 "duplicates": file.duplicates,
             })
@@ -1218,6 +1219,12 @@ fn export(
                 .filter_map(|word| file.by_use.get(word).map(|count| format!("{word} {count}")))
                 .collect();
             println!("  uses: {}", uses.join(", "));
+            if file.rejected > 0 {
+                println!(
+                    "  rejected: {} text(s) that do not reproduce their key or do not fit a line",
+                    file.rejected
+                );
+            }
         }
     }
     Ok(())

@@ -419,6 +419,16 @@ fact about that key while being no name for it. The audit now separates the two:
 fails the table; `unusable_names` counts records that claim nothing and cannot be
 a name, and reports them.
 
+Three counters keep the checks honest. `contradictions` counts keys the file
+calls both named and unresolved — a key is one or the other, and the reader drops
+the unresolved line, so a file that states both is reported rather than silently
+repaired. `rejected` counts texts the writer was given and did not write, because
+they do not reproduce their key or cannot fit a record line, so no export can
+lose a record without saying so. And the version declaration is now compared with
+the one already read: two different versions in one file were accepted before,
+and the rewrite that followed dropped every record the losing version had
+contributed.
+
 ## Tests
 
 `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D

@@ -66,17 +66,6 @@ pub struct TableEntry {
     pub declared: Option<Key>,
 }
 
-impl TableEntry {
-    /// Whether this name may be used for a lookup of `context`.
-    ///
-    /// An entry that states a use is eligible for it; an entry that states none
-    /// is eligible for every context, which is how a version 5 table keeps
-    /// working until its records are classified.
-    pub fn serves(&self, context: Use) -> bool {
-        self.uses.is_unknown() || self.uses.includes(context)
-    }
-}
-
 /// A parsed table and what was not accepted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StringTable {

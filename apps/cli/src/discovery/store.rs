@@ -2475,9 +2475,22 @@ impl Store {
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
             let unnamed = table.unnamed().len() as u64;
-            if keys != named_keys + unnamed {
+            // A key is either named or unresolved. A file that says both about
+            // one key is contradictory, and the writer refuses to produce it.
+            let named: std::collections::HashSet<lforge_rage9::rpf::names::Key> = table
+                .entries()
+                .iter()
+                .map(|entry| entry.hash)
+                .chain(table.strings().iter().map(|record| record.hash))
+                .collect();
+            let unresolved_named = table
+                .unnamed()
+                .iter()
+                .filter(|key| named.contains(key))
+                .count();
+            if unresolved_named != 0 {
                 return Err(format!(
-                    "{namespace}: {keys} keys, {named_keys} with text, {unnamed} unnamed"
+                    "{namespace}: {unresolved_named} key(s) are both named and unresolved"
                 ));
             }
             let path = directory.join(class.lut_file());
@@ -2510,6 +2523,7 @@ impl Store {
                 unused_variants,
                 unsafe_texts,
                 by_use,
+                rejected: table.rejected() as u64,
                 concatenated,
                 duplicates: table.duplicates() as u64,
             });
@@ -2541,6 +2555,9 @@ pub struct ExportFile {
     pub unsafe_texts: u64,
     /// Records per use, with `unknown` counting the records that serve none.
     pub by_use: BTreeMap<String, u64>,
+    /// Texts the writer dropped because they do not reproduce their key or do
+    /// not fit a record line.
+    pub rejected: u64,
     /// Imported records that concatenated alternatives, replaced by the ones
     /// that reproduce the key.
     pub concatenated: u64,

@@ -198,6 +198,13 @@ pub fn reproduces(text: &str, key: Key) -> bool {
     }
 }
 
+/// Whether a version 6 record with this text and use fits the line a reader
+/// will accept: the hash, two tabs and the use field take the rest of it.
+fn fits_record_line(namespace: Class, text: &str, uses: Use) -> bool {
+    let hash = 2 + namespace.width();
+    2 + hash + text.len() + uses.to_field().len() <= MAX_LINE
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LutEntry {
     pub hash: Key,
@@ -235,6 +242,9 @@ pub struct Lut {
     /// itself reproduces, and the key set and extensions are not part of it.
     stems: bool,
     duplicates: usize,
+    /// Texts a writer was given and did not write because they do not reproduce
+    /// their key or cannot fit a record line.
+    rejected: usize,
 }
 
 impl Lut {
@@ -298,6 +308,14 @@ impl Lut {
                              {VERSION_STEMS} or {VERSION_USES}"
                         ),
                     ));
+                }
+                // Two declarations would make the record forms ambiguous, and a
+                // reader that guessed would drop the records of one of them.
+                match version {
+                    Some(previous) if previous != declared => {
+                        return Err(invalid(line_number, "the format version is declared twice"));
+                    }
+                    _ => {}
                 }
                 version = Some(declared);
                 stems = declared >= VERSION_STEMS;
@@ -621,9 +639,28 @@ impl Lut {
             evidence: evidence_of,
             stems,
             duplicates,
+            rejected: 0,
         };
         table.sort();
+        table.drop_named_keys_from_unnamed();
         Ok(table)
+    }
+
+    /// A key that any record names is not also written as unresolved. A file
+    /// that states both contradicts itself, so the unresolved line goes.
+    fn drop_named_keys_from_unnamed(&mut self) {
+        if self.unnamed.is_empty() {
+            return;
+        }
+        let named: HashSet<Key> = self
+            .entries
+            .iter()
+            .map(|entry| entry.hash)
+            .chain(self.strings.iter().map(|string| string.hash))
+            .collect();
+        let before = self.unnamed.len();
+        self.unnamed.retain(|key| !named.contains(key));
+        self.duplicates += before - self.unnamed.len();
     }
 
     fn sort(&mut self) {
@@ -775,6 +812,7 @@ impl Lut {
             evidence,
             stems: false,
             duplicates,
+            rejected: 0,
         };
         table.sort();
         Ok(table)
@@ -783,11 +821,12 @@ impl Lut {
     /// A version 6 table: `hash<TAB>text<TAB>use`, where the text reproduces
     /// the key as written.
     ///
-    /// A text that its own namespace's function does not reproduce is refused
-    /// rather than written, so no reader has to guess which rule a line obeys.
-    /// Texts that differ only by case fold to one key, and only the first
-    /// spelling of each is kept, because they name the same thing; the uses of
-    /// both are kept.
+    /// A text its own namespace's function does not reproduce, and a text no
+    /// record line can hold, are dropped and counted by [`Lut::rejected`], so no
+    /// reader has to guess which rule a line obeys and no writer can lose a
+    /// record without saying so. Texts that differ only by case fold to one key,
+    /// and only the first spelling of each is kept, because they name the same
+    /// thing; the uses of both are kept.
     ///
     /// An empty text is an unresolved key: the table states that this
     /// installation stores the key and that no known text reproduces it. Both
@@ -802,6 +841,7 @@ impl Lut {
         let mut named: HashSet<Key> = HashSet::new();
         let mut folded: BTreeMap<(Key, String), usize> = BTreeMap::new();
         let mut duplicates = 0;
+        let mut rejected = 0;
         for (hash, text, uses) in mappings {
             if hash.class() != namespace {
                 return Err(invalid(
@@ -826,7 +866,11 @@ impl Lut {
             }
             let text = checked_name(&text)
                 .ok_or_else(|| invalid(0, "a text is empty or contains controls"))?;
-            if !reproduces(&text, hash) {
+            // A text this namespace's function does not reproduce, or one that a
+            // record line cannot hold, is dropped and counted rather than
+            // written and contradicted by the file.
+            if !reproduces(&text, hash) || !fits_record_line(namespace, &text, uses) {
+                rejected += 1;
                 continue;
             }
             // One pair, one row. A second use for the same text adds to it
@@ -868,6 +912,7 @@ impl Lut {
             evidence: BTreeMap::new(),
             stems: true,
             duplicates,
+            rejected,
         })
     }
 
@@ -911,6 +956,12 @@ impl Lut {
         self.duplicates
     }
 
+    /// Texts a writer did not write because they do not reproduce their key or
+    /// cannot fit on a record line.
+    pub fn rejected(&self) -> usize {
+        self.rejected
+    }
+
     pub fn verified(&self) -> usize {
         self.entries.iter().filter(|entry| entry.verified).count()
             + self.strings.iter().filter(|string| string.verified).count()
@@ -951,6 +1002,9 @@ impl Lut {
 
     /// Canonical text: declarations, a blank line, then sorted records.
     ///
+    /// A table read from an older file is written as version 6, the format the
+    /// reader of this release expects; the older versions exist only so that a
+    /// file written before this release can still be read.
     /// Version 4 is written exactly when some record states evidence other than
     /// a stored field, so a file whose keys are all stored stays byte-identical
     /// to what the earlier versions wrote.

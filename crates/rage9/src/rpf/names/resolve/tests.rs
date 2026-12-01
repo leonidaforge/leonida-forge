@@ -265,26 +265,45 @@ fn a_stored_value_is_not_taken_for_a_file_name() {
 #[test]
 fn an_unclassified_record_names_only_what_nothing_else_names() {
     let hash = hash64(b"a/b");
+    let other = hash64(b"other");
     let entries = [
         entry(0, Some(0), Some(hash), None),
-        entry(1, Some(0), Some(hash64(b"other")), None),
+        entry(1, Some(0), Some(other), None),
     ];
     let mut table = StringTable::default();
+    // One key, two records: the filename one wins even though the unclassified
+    // one is listed first.
+    table.add(TableEntry {
+        name: "unclassified".to_string(),
+        uses: Use::UNKNOWN,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
     table.add(TableEntry {
         name: "a/b".to_string(),
         uses: Use::FILENAME,
         provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
+    // The other key is named only by an unclassified record, which the fallback
+    // pass still applies.
     table.add(TableEntry {
-        name: "unclassified".to_string(),
+        name: "other".to_string(),
         uses: Use::UNKNOWN,
         provenance: Provenance::UserMapping,
-        declared: Some(Key::Hash64(hash64(b"other"))),
+        declared: Some(Key::Hash64(other)),
     });
     let resolved = resolve(&table, &entries);
-    assert_eq!(resolved.rows[0].resolution.names().len(), 1);
-    assert_eq!(resolved.rows[0].resolution.names()[0].text, "a/b");
+    assert_eq!(
+        resolved.rows[0].resolution.names()[0].text,
+        "a/b",
+        "the unclassified record must not compete with a file name"
+    );
+    assert_eq!(
+        resolved.rows[0].resolution.names().len(),
+        1,
+        "the row is named once, not made ambiguous"
+    );
     assert_eq!(resolved.rows[1].resolution.names().len(), 1);
-    assert_eq!(resolved.rows[1].resolution.names()[0].text, "unclassified");
+    assert_eq!(resolved.rows[1].resolution.names()[0].text, "other");
 }
