@@ -250,6 +250,12 @@ reason. They are harmless as data and misleading as names, and a consumer that
 applies them as names must check the path — the Explorer does, through
 `relative_path`, and the command line does not.
 
+The export had the same defect in its own counters: `invalid_filenames` and
+`unsafe_texts` were literal zeros, so a report could not say that a record was
+dropped or that a written text is no name. Both are measured now, and the export
+prints `0 invalid filenames, 126 unsafe texts, 733 unused variants` for the
+`key32` table, which is the same 126 the audit finds by reading the file back.
+
 The extension is not lost, because the engine never hashed it. A reader recovers
 it from the entry type, and the engine answers that question itself: its loader
 keeps a table of extension strings indexed by type id, in three rows of

@@ -225,6 +225,44 @@ fn export_writes_only_texts_that_reproduce_their_key() {
     assert!(parsed.unnamed().is_empty());
 }
 
+/// A text can address a key and still not be a name, or not be writable at all.
+/// Both are counted, so an export cannot look complete while dropping records.
+#[test]
+fn export_counts_the_texts_it_cannot_write_and_those_that_are_not_names() {
+    let mut store = store();
+    let entry = new_entry(&mut store, "a.rpf", 0);
+    let named = hash64_of("levels/props/a");
+    let escaped = hash64_of("levels/a:b");
+    let unwritable = hash64_of("levels/bell\u{7}c");
+    store
+        .add_batch_now(
+            entry,
+            &[
+                text("levels/props/a.rpf", "value"),
+                text("levels/a:b.rpf", "value"),
+                text("levels/bell\u{7}c.rpf", "value"),
+            ],
+            &[
+                NewHash::stored(named, "rpf_row", Some(0)),
+                NewHash::stored(escaped, "rpf_row", Some(0)),
+                NewHash::stored(unwritable, "rpf_row", Some(0)),
+            ],
+        )
+        .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let files = store.export(temp.path(), false, None).unwrap();
+    let file = files
+        .iter()
+        .find(|file| file.namespace == "hash64")
+        .unwrap();
+    // The control character cannot go on a record line and is dropped.
+    assert_eq!(file.string_records, 2, "{file:?}");
+    assert_eq!(file.invalid_filenames, 1, "{file:?}");
+    // A colon is not a character a name may hold, so the text is written but is
+    // no name.
+    assert_eq!(file.unsafe_texts, 1, "{file:?}");
+}
+
 #[test]
 fn a_key32_name_needs_a_class_verified_row() {
     let mut store = store();

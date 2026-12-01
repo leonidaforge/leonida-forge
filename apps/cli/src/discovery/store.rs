@@ -2332,8 +2332,9 @@ impl Store {
             // its `stem` match yields the text to write; the 32-bit namespace
             // hashes the name as written, so only an `exact` match qualifies.
             let mut records: Vec<(Key, String)> = Vec::new();
-            let invalid_filenames = 0u64;
-            let unsafe_texts = 0u64;
+            // A match whose text cannot be written on one line is dropped, and
+            // counted: a silent drop would make the export look complete.
+            let mut invalid_filenames = 0u64;
             let mut statement = self
                 .conn
                 .prepare(
@@ -2369,6 +2370,7 @@ impl Store {
                     _ => continue,
                 };
                 if !safe_text(&written) {
+                    invalid_filenames += 1;
                     continue;
                 }
                 records.push((key, written));
@@ -2406,6 +2408,14 @@ impl Store {
             }
             let table = lforge_rage9::rpf::names::Lut::stems(class, records)
                 .map_err(|err| err.to_string())?;
+            // What landed in the file but cannot be a name. A key's text may
+            // address it and still not be a path, and a reader that shows names
+            // needs to know how many such records it will meet.
+            let unsafe_texts = table
+                .strings()
+                .iter()
+                .filter(|record| lforge_rage9::rpf::names::relative_path(&record.text).is_none())
+                .count() as u64;
             let keys = table.keys() as u64;
             let named_keys = table.keys_with_text() as u64;
             let unnamed = 0;
@@ -2471,11 +2481,12 @@ pub struct ExportFile {
     pub unnamed: u64,
     pub ambiguous_keys: u64,
     pub collision_keys: u64,
-    /// Matches whose text is path-like but not a safe relative path; an exact
-    /// match is kept as a string record instead.
+    /// Matches whose text could not be written on one record line, and were
+    /// dropped.
     pub invalid_filenames: u64,
     /// Matches whose variant policy never produces a record.
     pub unused_variants: u64,
+    /// Records written whose text is not a safe relative path.
     pub unsafe_texts: u64,
     pub duplicates: u64,
 }
