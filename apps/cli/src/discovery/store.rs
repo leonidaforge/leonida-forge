@@ -422,8 +422,13 @@ pub struct Store {
     conn: Connection,
     run: RunRow,
     pending: Pending,
-    /// The keys this run stored, indexed for matching.
+    /// The keys this run stored, indexed for matching. Only a writing store
+    /// has it; see `keys_loaded`.
     keys: KeyIndex,
+    /// Whether `keys` was read from the state. Reading the index costs one pass
+    /// over every occurrence the run stored, so a command that only reads the
+    /// state does not pay it.
+    keys_loaded: bool,
     /// Time spent writing batches to the state.
     flush_seconds: f64,
     /// Held for the life of a writing store; the operating system releases it
@@ -809,11 +814,13 @@ impl Store {
             run,
             pending: Pending::default(),
             keys: KeyIndex::default(),
+            keys_loaded: false,
             flush_seconds: 0.0,
             _lock: lock,
         };
-        store.keys = KeyIndex::load(&store.conn, store.run.id)?;
         if write {
+            store.keys = KeyIndex::load(&store.conn, store.run.id)?;
+            store.keys_loaded = true;
             store.invalidate_other_pipeline()?;
         }
         Ok(store)
@@ -838,6 +845,7 @@ impl Store {
             run,
             pending: Pending::default(),
             keys: KeyIndex::default(),
+            keys_loaded: true,
             flush_seconds: 0.0,
             _lock: None,
         })
@@ -1449,10 +1457,24 @@ impl Store {
         if self.pending.texts.is_empty() && self.pending.hashes.is_empty() {
             return Ok(Flushed::default());
         }
+        self.require_keys()?;
         let started = std::time::Instant::now();
         let flushed = self.write_pending();
         self.flush_seconds += started.elapsed().as_secs_f64();
         flushed
+    }
+
+    /// Refuses to match when the key index was never read.
+    ///
+    /// A store opened for reading does not load the index, and matching against
+    /// an empty index would report that nothing resolves. The check turns that
+    /// into a failure instead of a wrong answer.
+    fn require_keys(&self) -> Result<(), String> {
+        if self.keys_loaded {
+            Ok(())
+        } else {
+            Err("the key index was not read; this command cannot match".to_string())
+        }
     }
 
     /// Time spent writing batches to the state, over the whole run. The scan
@@ -1649,6 +1671,7 @@ impl Store {
     /// value the run does not hold is counted apart, because the two counts
     /// are what tell a missing name from a missing key.
     pub fn import_records(&mut self, records: &[ExternalRecord]) -> Result<ImportCounts, String> {
+        self.require_keys()?;
         let mut counts = ImportCounts {
             records: records.len() as u64,
             ..ImportCounts::default()
@@ -1724,6 +1747,7 @@ impl Store {
     /// Tests every candidate of the run against the keys it holds and records
     /// the matches that earlier batches could not have seen.
     fn sweep(&mut self) -> Result<u64, String> {
+        self.require_keys()?;
         let mut added = 0u64;
         let mut after = 0i64;
         loop {
@@ -1761,6 +1785,7 @@ impl Store {
         if found.is_empty() {
             return Ok(0);
         }
+        self.require_keys()?;
         let tx = self
             .conn
             .transaction()
