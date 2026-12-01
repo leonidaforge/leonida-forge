@@ -23,6 +23,7 @@ pub mod index;
 pub mod lut;
 pub mod reference;
 pub mod resolve;
+pub mod suffix;
 pub mod table;
 
 pub use builtin::Builtin;
