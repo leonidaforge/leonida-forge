@@ -49,51 +49,8 @@ pub struct NativeExtension {
     pub variant: Variant,
 }
 
-/// Extensions for type ids 0 to 18, one row per variant.
-const LOW: [[&str; 19]; 3] = [
-    [
-        "rpf", "zmf", "zdr", "zft", "zdd", "ztd", "zbn", "zbd", "zpd", "zbs", "zsd", "zmt", "zsc",
-        "zcs", "zdatb", "zbdr", "zbdd", "zbft", "zvert",
-    ],
-    [
-        "rpf", "imf", "idr", "ift", "idd", "itd", "ibn", "ibd", "ipd", "ibs", "isd", "imt", "isc",
-        "ics", "idatb", "ibdr", "ibdd", "ibft", "ivert",
-    ],
-    [
-        "rpf", "#mf", "#dr", "#ft", "#dd", "#td", "#bn", "#bd", "#pd", "#bs", "#sd", "#mt", "#sc",
-        "#cs", "#datb", "#bdr", "#bdd", "#bft", "#vert",
-    ],
-];
-
-/// Extensions for type ids 64 to 115, one row per variant.
-const HIGH: [[&str; 52]; 3] = [
-    [
-        "mrf", "cut", "gfx", "zcd", "zld", "zpmd", "zpm", "zed", "zpt", "zmap", "ztyp", "zch",
-        "zldb", "zjd", "zad", "znv", "znvs", "zpl", "znd", "zvr", "zwr", "znh", "zfd", "zas",
-        "zsm", "zscript", "zascript", "zsma", "iasf", "zfc", "zlfc", "zcg", "zasd", "rdb", "zfbs",
-        "zcps", "zsp", "ztsl", "zmmd", "zfid", "zmsk", "zhdat", "znmd", "zsmm", "zascd", "zrd",
-        "zsmam", "zldbmt", "znmd", "zkit", "zcgc", "zcov",
-    ],
-    [
-        "mrf", "cut", "gfx", "icd", "ild", "ipmd", "ipm", "ied", "ipt", "imap", "ityp", "ich",
-        "ildb", "ijd", "iad", "inv", "invs", "ipl", "ind", "ivr", "iwr", "inh", "ifd", "ias",
-        "ism", "iscript", "iascript", "isma", "iasf", "ifc", "ilfc", "icg", "iasd", "rdb", "ifbs",
-        "icps", "isp", "itsl", "immd", "ifid", "imsk", "ihdat", "inmd", "ismm", "iascd", "ird",
-        "ismam", "ildbmt", "inmd", "ikit", "icgc", "icov",
-    ],
-    [
-        "mrf", "cut", "gfx", "#cd", "#ld", "#pmd", "#pm", "#ed", "#pt", "#map", "#typ", "#ch",
-        "#ldb", "#jd", "#ad", "#nv", "#nvs", "#pl", "#nd", "#vr", "#wr", "#nh", "#fd", "#as",
-        "#sm", "#script", "#ascript", "#sma", "iasf", "#fc", "#lfc", "#cg", "#asd", "rdb", "#fbs",
-        "#cps", "#sp", "#tsl", "#mmd", "#fid", "#msk", "#hdat", "#nmd", "#smm", "#ascd", "#rd",
-        "#smam", "#ldbmt", "#nmd", "#kit", "#cgc", "#cov",
-    ],
-];
-
-/// The lowest type id the second table covers.
-const HIGH_START: u8 = 64;
 /// The id the accessor answers with no extension, whatever the table holds.
-const NO_EXTENSION: u8 = 0xFF;
+pub const NO_EXTENSION: u8 = lforge_rage9::rpf::names::suffix::NO_EXTENSION;
 
 /// The native extension of `type_id` in the path variant.
 pub fn native_extension(type_id: u8) -> Option<NativeExtension> {
@@ -101,23 +58,16 @@ pub fn native_extension(type_id: u8) -> Option<NativeExtension> {
 }
 
 /// The native extension of `type_id` in `variant`.
+///
+/// The table is the one in [`lforge_rage9::rpf::names::suffix`], so a name this
+/// resolves and a name the archive reader resolves cannot disagree.
 pub fn extension(type_id: u8, variant: Variant) -> Option<NativeExtension> {
-    if type_id == NO_EXTENSION {
-        return None;
-    }
     let row = match variant {
         Variant::Path => 0,
         Variant::Alternate => 1,
         Variant::Hash => 2,
     };
-    let index = usize::from(type_id);
-    let extension = match LOW[row].get(index) {
-        Some(extension) => *extension,
-        None => {
-            let high = index.checked_sub(usize::from(HIGH_START))?;
-            *HIGH[row].get(high)?
-        }
-    };
+    let extension = lforge_rage9::rpf::names::suffix::native(type_id, row)?;
     Some(NativeExtension {
         type_id,
         extension,

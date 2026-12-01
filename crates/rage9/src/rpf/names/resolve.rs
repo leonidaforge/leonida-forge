@@ -102,17 +102,38 @@ pub struct RowNames {
 }
 
 impl RowNames {
+    /// `text` with the extension this row's type establishes, if any.
+    ///
+    /// The extension is a fact about the type, not about the text: the engine
+    /// hashed the name without it, so the same text names the same resource
+    /// whatever it is shown as.
+    pub fn named(&self, text: &str) -> String {
+        match self.type_id {
+            Some(type_id) => super::suffix::with_typed_extension(text, type_id),
+            None => text.to_string(),
+        }
+    }
+
+    /// The name to show for `name`, with the extension its type establishes.
+    ///
+    /// Only a name the row's key establishes is completed. A candidate that
+    /// does not produce the key is untested text, and dressing it as a file
+    /// name would claim more than is known.
+    pub fn shown(&self, name: &Name) -> String {
+        if name.verified {
+            self.named(&name.text)
+        } else {
+            name.text.clone()
+        }
+    }
+
     /// The name to show for this row, with the extension its type establishes.
     ///
-    /// A type that carries one kind settles the extension by itself. One that
-    /// carries several needs the payload header, which a row does not hold, so
-    /// the name is returned without an extension rather than guessed at.
+    /// A registered type settles the extension by itself. The engine's id for
+    /// "no extension declared" has no answer, so such a name is shown without
+    /// one rather than guessed at.
     pub fn display(&self) -> Option<String> {
-        let name = self.resolution.names().first()?;
-        Some(match self.type_id {
-            Some(type_id) => super::suffix::with_typed_extension(&name.text, type_id),
-            None => name.text.clone(),
-        })
+        self.resolution.names().first().map(|name| self.shown(name))
     }
 }
 

@@ -535,6 +535,7 @@ mod tests {
     fn resolved(names: &[(&str, bool)]) -> RowNames {
         RowNames {
             row: 0,
+            type_id: Some(0),
             namespace: Namespace::Hash64,
             resolution: Resolution::Resolved(
                 names
@@ -548,6 +549,17 @@ mod tests {
                     .collect(),
             ),
         }
+    }
+
+    /// A resolved name is shown with the extension its type establishes, and
+    /// the two ways of showing it agree.
+    #[test]
+    fn a_row_and_an_entry_show_the_same_name() {
+        let row = resolved(&[("packs/inner", true)]);
+        assert_eq!(row.display().as_deref(), Some("packs/inner.rpf"));
+        let (name, _) = name_evidence(Some(&row));
+        let entry = EntryId::new(Some(Key::Hash64(hash64(b"packs/inner"))), Some(0), name);
+        assert_eq!(Some(entry.display()), row.display());
     }
 
     #[test]

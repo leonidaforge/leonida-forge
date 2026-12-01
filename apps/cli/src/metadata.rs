@@ -354,11 +354,15 @@ fn entry_json(
         "contents": contents_json(entry, source, alternates, stream),
     });
     value["name_resolution"] = resolution_json(names);
+    value["name"] = match names.display() {
+        Some(name) => json!(name),
+        None => Value::Null,
+    };
     value["names"] = names
         .resolution
         .names()
         .iter()
-        .map(|name| json!(name.text))
+        .map(|name| json!(names.shown(name)))
         .collect();
     value["ambiguous"] = json!(names.resolution.is_ambiguous());
     value
@@ -387,7 +391,8 @@ pub(crate) fn resolution_json(row: &RowNames) -> Value {
             .names()
             .iter()
             .map(|name| json!({
-                "name": name.text,
+                "name": row.shown(name),
+                "text": name.text,
                 "provenance": name.provenance.text(),
                 "algorithm": match name.algorithm {
                     Class::Hash64 => "hash64",

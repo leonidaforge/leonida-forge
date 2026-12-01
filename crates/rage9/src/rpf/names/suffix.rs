@@ -1,72 +1,87 @@
-//! The suffix an entry name needs, given the entry's type.
+//! The extension an entry name needs, given the entry's type.
 //!
 //! A version 5 LUT holds stems: the text of a record reproduces its key, and the
 //! extension is not part of that text. It is not free information either, because
-//! the engine does not hash it. A reader recovers it from the entry's type, and
-//! for a type that carries more than one kind of resource, from the payload.
+//! the engine does not hash it. A reader recovers it from the row's type, and the
+//! engine answers that question itself: its loader keeps a table of extension
+//! strings indexed by type id, in three rows of spellings, and the path resolver
+//! reads the first. The table below is that table, so a name resolved here and a
+//! name resolved by the engine's own accessor cannot disagree.
 //!
-//! The table below is measured, not assumed: each pair was the dominant suffix
-//! of the names that resolved keys of that type in the installation run. Where
-//! the names disagreed, the payload was checked: type 15 carries 127 116 names
-//! ending `zdr` and 103 252 ending `zbdr`, but every one of those payloads
-//! classifies the same, so the split was a naming convention and not a format,
-//! and the type takes one suffix. A type absent from the table stayed unmeasured
-//! and is left unresolved rather than guessed at.
+//! Measurement was tried first and is kept only where the engine has no answer.
+//! Names found in the wild disagreed with the engine about several types — 15 was
+//! seen as `zdr` and `zbdr`, and the engine declares `zbdr` — because a name in
+//! the wild records what someone wrote, not what the loader expects.
 
-/// Suffixes one type needs, ordered so the first is the commoner one.
-///
-/// Only types whose names agreed on one suffix are listed. A `z`-prefixed entry
-/// is an engine resource kind; the others are ordinary extensions. The community
-/// corpus these were measured from writes `#` where it did not know the real
-/// kind, which is why the table below is not copied from it verbatim.
-const SUFFIXES: &[(u8, &[&str])] = &[
-    (0, &["rpf"]),
-    (2, &["zdr"]),
-    (3, &["zft"]),
-    (4, &["zdd"]),
-    (5, &["ztd"]),
-    (6, &["zbn"]),
-    (11, &["zmt"]),
-    (15, &["zdr"]),
-    (16, &["zdd"]),
-    (17, &["zft"]),
-    (64, &["mrf"]),
-    (67, &["zcd"]),
-    (70, &["zpm"]),
-    (72, &["zpt"]),
-    (73, &["zmap"]),
-    (74, &["ztyp"]),
-    (78, &["zad"]),
-    (86, &["zfd"]),
-    (87, &["zas"]),
-    (88, &["zsm"]),
-    (89, &["zscript"]),
-    (93, &["zfc"]),
-    (94, &["zlfc"]),
-    (95, &["zcg"]),
-    (99, &["zcg"]),
-    (101, &["zcg"]),
-    (102, &["zmmd"]),
-    (103, &["zfid"]),
-    (104, &["zmsk"]),
-    (105, &["zhdat"]),
-    (108, &["zascd"]),
-    (110, &["rpf"]),
-    (111, &["zldbmt"]),
-    (113, &["zkit"]),
-    (114, &["zcg"]),
-    (115, &["zcov"]),
-    (255, &["awc", "bk2", "meta", "xml", "txt"]),
+/// The engine's extension rows, indexed by type id: 0 to 18, then 64 to 115.
+const NATIVE: [[&str; 19]; 3] = [
+    [
+        "rpf", "zmf", "zdr", "zft", "zdd", "ztd", "zbn", "zbd", "zpd", "zbs", "zsd", "zmt", "zsc",
+        "zcs", "zdatb", "zbdr", "zbdd", "zbft", "zvert",
+    ],
+    [
+        "rpf", "imf", "idr", "ift", "idd", "itd", "ibn", "ibd", "ipd", "ibs", "isd", "imt", "isc",
+        "ics", "idatb", "ibdr", "ibdd", "ibft", "ivert",
+    ],
+    [
+        "rpf", "#mf", "#dr", "#ft", "#dd", "#td", "#bn", "#bd", "#pd", "#bs", "#sd", "#mt", "#sc",
+        "#cs", "#datb", "#bdr", "#bdd", "#bft", "#vert",
+    ],
 ];
 
-/// The suffixes `type_id` was seen with, most common first. Empty when the type
-/// was not measured or its names agreed on nothing.
-pub fn suffixes(type_id: u8) -> &'static [&'static str] {
-    SUFFIXES
-        .iter()
-        .find(|(id, _)| *id == type_id)
-        .map(|(_, suffixes)| *suffixes)
-        .unwrap_or(&[])
+/// The same rows for type ids 64 to 115.
+const NATIVE_HIGH: [[&str; 52]; 3] = [
+    [
+        "mrf", "cut", "gfx", "zcd", "zld", "zpmd", "zpm", "zed", "zpt", "zmap", "ztyp", "zch",
+        "zldb", "zjd", "zad", "znv", "znvs", "zpl", "znd", "zvr", "zwr", "znh", "zfd", "zas",
+        "zsm", "zscript", "zascript", "zsma", "iasf", "zfc", "zlfc", "zcg", "zasd", "rdb", "zfbs",
+        "zcps", "zsp", "ztsl", "zmmd", "zfid", "zmsk", "zhdat", "znmd", "zsmm", "zascd", "zrd",
+        "zsmam", "zldbmt", "znmd", "zkit", "zcgc", "zcov",
+    ],
+    [
+        "mrf", "cut", "gfx", "icd", "ild", "ipmd", "ipm", "ied", "ipt", "imap", "ityp", "ich",
+        "ildb", "ijd", "iad", "inv", "invs", "ipl", "ind", "ivr", "iwr", "inh", "ifd", "ias",
+        "ism", "iscript", "iascript", "isma", "iasf", "ifc", "ilfc", "icg", "iasd", "rdb", "ifbs",
+        "icps", "isp", "itsl", "immd", "ifid", "imsk", "ihdat", "inmd", "ismm", "iascd", "ird",
+        "ismam", "ildbmt", "inmd", "ikit", "icgc", "icov",
+    ],
+    [
+        "mrf", "cut", "gfx", "#cd", "#ld", "#pmd", "#pm", "#ed", "#pt", "#map", "#typ", "#ch",
+        "#ldb", "#jd", "#ad", "#nv", "#nvs", "#pl", "#nd", "#vr", "#wr", "#nh", "#fd", "#as",
+        "#sm", "#script", "#ascript", "#sma", "iasf", "#fc", "#lfc", "#cg", "#asd", "rdb", "#fbs",
+        "#cps", "#sp", "#tsl", "#mmd", "#fid", "#msk", "#hdat", "#nmd", "#smm", "#ascd", "#rd",
+        "#smam", "#ldbmt", "#nmd", "#kit", "#cgc", "#cov",
+    ],
+];
+
+/// The lowest type id the second block of rows covers.
+const NATIVE_HIGH_START: u8 = 64;
+
+/// The id the engine's accessor answers with no extension for, whatever the
+/// table holds.
+pub const NO_EXTENSION: u8 = 0xFF;
+
+/// `type_id` in the path variant, which is the spelling a path uses.
+pub fn native_extension(type_id: u8) -> Option<&'static str> {
+    native(type_id, 0)
+}
+
+/// `type_id` in the table row `variant`: 0 for paths, 1 for the alternate
+/// spelling, 2 for the hash spelling.
+pub fn native(type_id: u8, variant: usize) -> Option<&'static str> {
+    if type_id == NO_EXTENSION {
+        return None;
+    }
+    let row = NATIVE.get(variant).zip(NATIVE_HIGH.get(variant));
+    let (low, high) = row?;
+    let index = usize::from(type_id);
+    match low.get(index) {
+        Some(extension) => Some(*extension),
+        None => {
+            let high_index = usize::from(type_id.checked_sub(NATIVE_HIGH_START)?);
+            high.get(high_index).copied()
+        }
+    }
 }
 
 /// The suffix `payload` announces, when its header says so.
@@ -85,14 +100,15 @@ fn sniff(payload: &[u8]) -> Option<&'static str> {
 
 /// The suffix to append to a name found for an entry of `type_id`.
 ///
-/// A type with one suffix settles it. A type with several needs the payload, and
-/// yields `None` when its header is not one this crate recognises, so a caller
-/// shows the name without an extension instead of inventing one.
+/// A registered type settles it from the engine's table and the payload is not
+/// consulted. The engine's id for "no extension declared" has no answer, so a
+/// caller holding the payload may still name what its header shows, and one that
+/// does not gets `None` rather than a guess.
 pub fn extension(type_id: u8, payload: &[u8]) -> Option<&'static str> {
-    match suffixes(type_id) {
-        [] => None,
-        [only] => Some(only),
-        _ => sniff(payload),
+    match native_extension(type_id) {
+        Some(extension) => Some(extension),
+        None if type_id == NO_EXTENSION => sniff(payload),
+        None => None,
     }
 }
 
@@ -112,8 +128,9 @@ pub fn with_extension(name: &str, type_id: u8, payload: &[u8]) -> String {
 
 /// [`with_extension`] for a caller that has the type but not the payload.
 ///
-/// A type that carries several kinds needs the header, so it is left as it is
-/// rather than guessed at.
+/// Every registered type answers from the table, so this is exact for all of
+/// them. The engine's id for "no extension declared" has no answer, so a name of
+/// that type is left as it is rather than given a guess.
 pub fn with_typed_extension(name: &str, type_id: u8) -> String {
     with_extension(name, type_id, &[])
 }
@@ -123,32 +140,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_type_with_one_suffix_settles_it_without_the_payload() {
+    fn a_registered_type_settles_the_suffix_without_the_payload() {
+        assert_eq!(extension(0, b""), Some("rpf"));
         assert_eq!(extension(2, b""), Some("zdr"));
         assert_eq!(extension(73, b"anything"), Some("zmap"));
     }
 
-    /// Type 15's names split between `zdr` and `zbdr`, but the payloads do
-    /// not, so the split names a convention rather than a format and the type
-    /// takes one suffix.
+    /// Names in the wild wrote `zdr` for type 15 and the engine declares
+    /// `zbdr`. The engine's answer wins: it is what the loader reads.
     #[test]
-    fn a_naming_convention_alone_does_not_make_a_type_ambiguous() {
-        assert_eq!(suffixes(15), ["zdr"]);
-        assert_eq!(extension(15, b"\x00\x01\x02\x03"), Some("zdr"));
+    fn the_engine_answer_wins_over_a_name_seen_in_the_wild() {
+        assert_eq!(native_extension(15), Some("zbdr"));
+        assert_eq!(native_extension(99), Some("zcps"));
+        assert_eq!(native_extension(114), Some("zcgc"));
+    }
+
+    /// The three rows are the loader's three spellings of the same type.
+    #[test]
+    fn each_row_spells_the_same_type_its_own_way() {
+        assert_eq!(native(2, 0), Some("zdr"));
+        assert_eq!(native(2, 1), Some("idr"));
+        assert_eq!(native(2, 2), Some("#dr"));
     }
 
     #[test]
-    fn a_type_with_several_needs_a_header_it_recognises() {
-        assert_eq!(suffixes(255), ["awc", "bk2", "meta", "xml", "txt"]);
-        assert_eq!(extension(255, &crate::adat::MAGIC), Some("awc"));
-        assert_eq!(extension(255, &crate::kb2::MAGIC_N), Some("bk2"));
-        assert_eq!(extension(255, b"\x00\x01\x02\x03"), None);
+    fn the_id_that_declares_no_extension_has_none_until_the_payload_says() {
+        assert_eq!(native_extension(NO_EXTENSION), None);
+        assert_eq!(extension(NO_EXTENSION, &crate::adat::MAGIC), Some("awc"));
+        assert_eq!(extension(NO_EXTENSION, &crate::kb2::MAGIC_N), Some("bk2"));
+        assert_eq!(extension(NO_EXTENSION, b"\x00\x01\x02\x03"), None);
     }
 
     #[test]
-    fn a_type_that_was_not_measured_stays_unresolved() {
-        assert!(suffixes(1).is_empty());
-        assert_eq!(extension(1, &crate::adat::MAGIC), None);
+    fn an_id_the_engine_does_not_register_gets_nothing_even_with_a_header() {
+        assert_eq!(native_extension(19), None);
+        assert_eq!(extension(19, &crate::adat::MAGIC), None);
     }
 
     #[test]

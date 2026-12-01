@@ -32,8 +32,8 @@ use lforge_rage9::rpf::metadata::{
     ChunkTable, Companion, CompanionStatus, Entry as Row, Error, Metadata, Payload, Stored,
 };
 use lforge_rage9::rpf::names::{
-    self, Builtin, CandidateOutcome, Key, MountPrefix, Provenance, Resolution, ResolutionSet,
-    Resolver, StringTable, Types, builtin,
+    self, Builtin, CandidateOutcome, Key, MountPrefix, Name, Provenance, Resolution, ResolutionSet,
+    Resolver, RowNames, StringTable, Types, builtin,
 };
 
 use super::archive::{Archive, Dependency, Stamp, check_size, file_stamp};
@@ -786,11 +786,11 @@ impl Native {
     }
 
     fn resolution(&self, row: u32) -> Option<&Resolution> {
-        self.names
-            .as_ref()?
-            .matches
-            .row(row)
-            .map(|names| &names.resolution)
+        self.row_names(row).map(|names| &names.resolution)
+    }
+
+    fn row_names(&self, row: u32) -> Option<&RowNames> {
+        self.names.as_ref()?.matches.row(row)
     }
 
     fn names_text(&self, row: &Row) -> String {
@@ -800,20 +800,21 @@ impl Native {
         if self.names.is_none() {
             return "Unknown".to_string();
         }
-        match self.resolution(row.row) {
-            Some(Resolution::Resolved(list)) => list
-                .iter()
-                .map(|name| name.text.as_str())
+        let Some(names) = self.row_names(row.row) else {
+            return "Unknown: no candidate path or declared name has this entry's hash".to_string();
+        };
+        let listed = |list: &[Name]| {
+            list.iter()
+                .map(|name| names.shown(name))
                 .collect::<Vec<_>>()
-                .join(", "),
-            Some(Resolution::Ambiguous(list)) => format!(
-                "Ambiguous: {} (each has this entry's hash)",
-                list.iter()
-                    .map(|name| name.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            Some(Resolution::Unresolved) | None => {
+                .join(", ")
+        };
+        match &names.resolution {
+            Resolution::Resolved(list) => listed(list),
+            Resolution::Ambiguous(list) => {
+                format!("Ambiguous: {} (each has this entry's hash)", listed(list))
+            }
+            Resolution::Unresolved => {
                 "Unknown: no candidate path or declared name has this entry's hash".to_string()
             }
         }
