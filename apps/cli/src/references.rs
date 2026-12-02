@@ -268,8 +268,13 @@ pub fn scan(options: ScanOptions) -> Result<Value, String> {
         ) {
             Ok(opened) => {
                 let entries: Vec<Entry> = opened.metadata.entries().collect();
-                let resolution = Resolver::new(&tables.table, &options.types, MountPrefix::EMPTY)
-                    .resolve(&entries);
+                let resolution = Resolver::layered(
+                    &tables.table,
+                    tables.builtin.indexed(),
+                    &options.types,
+                    MountPrefix::EMPTY,
+                )
+                .resolve(&entries);
                 let known: HashMap<u32, bool> = resolution
                     .rows
                     .iter()

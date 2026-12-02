@@ -45,7 +45,13 @@ impl Listing {
         let tables = native::load_name_tables(path, name_files)?;
         let types = Types::default();
         let entries: Vec<Entry> = opened.metadata.entries().collect();
-        let resolved = Resolver::new(&tables.table, &types, MountPrefix::EMPTY).resolve(&entries);
+        let resolved = Resolver::layered(
+            &tables.table,
+            tables.builtin.indexed(),
+            &types,
+            MountPrefix::EMPTY,
+        )
+        .resolve(&entries);
         let by_row: std::collections::HashMap<u32, usize> = resolved
             .rows
             .iter()

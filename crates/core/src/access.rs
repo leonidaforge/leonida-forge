@@ -144,18 +144,34 @@ pub struct NameTableSource {
 ///
 /// A metadata name file declares its own hash domain and is not an archive name
 /// table, so it is kept apart in [`NameTables::schema`] and never merged into
-/// [`NameTables::table`].
+/// [`NameTables::table`]. The built-in table stays in its own immutable indexed
+/// form: resolving a local table queries it through its key index instead of
+/// copying a million entries into every archive's table.
 #[derive(Debug, Clone)]
 pub struct NameTables {
-    /// Local entries first, then the built-in ones.
+    /// The local entries, in the order the files supplied them.
     pub table: StringTable,
     /// Entries `table` holds from the local files.
     pub local: usize,
     pub sources: Vec<NameTableSource>,
     pub sidecar: bool,
-    pub builtin: Builtin,
+    pub builtin: &'static Builtin,
     /// Metadata name files read from the same arguments, in the order given.
     pub schema: Vec<(PathBuf, lforge_rage9::schema::Catalog)>,
+}
+
+impl NameTables {
+    /// Every name both tables apply, local first, as a metadata name catalog.
+    ///
+    /// This is the derivation `Catalog::from_table` already performed on the
+    /// merged table; it now reads each table once without building the merge.
+    pub fn catalog(&self) -> lforge_rage9::schema::Catalog {
+        let mut catalog = lforge_rage9::schema::Catalog::from_table(&self.table);
+        catalog.merge(lforge_rage9::schema::Catalog::from_table(
+            self.builtin.table(),
+        ));
+        catalog
+    }
 }
 
 fn sidecar_path(archive: &Path) -> PathBuf {
@@ -185,8 +201,10 @@ fn read_bounded(path: &Path) -> Result<(Vec<u8>, bool), String> {
     Ok((bytes, truncated))
 }
 
-/// Reads the local tables, then merges the built-in LUTs. The table next to an
-/// archive must be a `.names.txt` candidate table; a LUT there is refused.
+/// Reads the local tables and takes the shared built-in tables. The table next
+/// to an archive must be a `.names.txt` candidate table; a LUT there is refused.
+/// The local entries stay separate from the built-in ones; resolution queries
+/// the built-in index instead of building a merged table.
 pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables, String> {
     let (paths, sidecar) = if files.is_empty() {
         let path = sidecar_path(archive);
@@ -271,8 +289,7 @@ pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables,
         }
     }
     let local = table.entries().len();
-    let builtin = Builtin::beside_executable();
-    table.merge(builtin.table().clone());
+    let builtin = Builtin::shared();
     Ok(NameTables {
         table,
         local,
@@ -1055,20 +1072,19 @@ impl Archive {
     pub fn entries(&self, names: &NameTables) -> Vec<ArchiveEntry> {
         let types = Types::default();
         let entries: Vec<NativeEntry> = self.native.metadata.entries().collect();
-        // A local table has to be searched together with the built-in names.
-        // Otherwise the built-in table resolves through its key index, so an
-        // archive read does not scan every name the application carries.
+        // A local table keeps every one of its entries in the report while the
+        // immutable built-in table is queried by key. Neither path copies the
+        // built-in names into a merged table.
         let resolved = if names.local == 0 {
-            Resolver::indexed(
-                names.builtin.table(),
+            Resolver::indexed(names.builtin.indexed(), &types, MountPrefix::EMPTY).resolve(&entries)
+        } else {
+            Resolver::layered(
+                &names.table,
+                names.builtin.indexed(),
                 &types,
                 MountPrefix::EMPTY,
-                names.builtin.index(),
-                0,
             )
             .resolve(&entries)
-        } else {
-            Resolver::new(&names.table, &types, MountPrefix::EMPTY).resolve(&entries)
         };
         let by_row: std::collections::HashMap<u32, usize> = resolved
             .rows

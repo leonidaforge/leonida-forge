@@ -21,7 +21,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 
 use lforge_binary::Source;
@@ -32,8 +31,8 @@ use lforge_rage9::rpf::metadata::{
     ChunkTable, Companion, CompanionStatus, Entry as Row, Error, Metadata, Payload, Stored,
 };
 use lforge_rage9::rpf::names::{
-    self, Builtin, CandidateOutcome, Key, MountPrefix, Name, Provenance, Resolution, ResolutionSet,
-    Resolver, RowNames, StringTable, Types, builtin,
+    self, Builtin, CandidateOutcome, CandidateSource, Key, MountPrefix, Name, Provenance,
+    Resolution, ResolutionSet, Resolver, RowNames, StringTable, Types, builtin,
 };
 
 use super::archive::{Archive, Dependency, Stamp, check_size, file_stamp};
@@ -96,7 +95,8 @@ struct Names {
     file: Option<PathBuf>,
     /// Of `file`, to notice changes.
     stamp: Option<Stamp>,
-    /// The local entries first, then the built-in ones.
+    /// The local entries. The built-in ones stay in their immutable table and
+    /// are queried through its index.
     table: StringTable,
     /// Entries of `table` that the local file contributed.
     local: usize,
@@ -217,10 +217,9 @@ fn names_file(archive: &Archive) -> PathBuf {
     archive.root.with_file_name(name)
 }
 
-/// The built-in name tables, read once.
+/// The built-in name tables, built once per process and shared.
 fn builtin() -> &'static Builtin {
-    static BUILTIN: OnceLock<Builtin> = OnceLock::new();
-    BUILTIN.get_or_init(Builtin::beside_executable)
+    Builtin::shared()
 }
 
 /// Rows whose names can be matched: with a location record and well-formed
@@ -270,17 +269,9 @@ impl Names {
         // common case of no local table resolves through its key index instead
         // of copying every built-in name into this archive's table.
         let matches = if table.entries().is_empty() {
-            Resolver::indexed(
-                builtin.table(),
-                types,
-                MountPrefix::EMPTY,
-                builtin.index(),
-                0,
-            )
-            .resolve(rows)
+            Resolver::indexed(builtin.indexed(), types, MountPrefix::EMPTY).resolve(rows)
         } else {
-            table.merge(builtin.table().clone());
-            Resolver::new(&table, types, MountPrefix::EMPTY).resolve(rows)
+            Resolver::layered(&table, builtin.indexed(), types, MountPrefix::EMPTY).resolve(rows)
         };
         Some(Self {
             stamp: file.as_deref().and_then(file_stamp),
@@ -1330,7 +1321,7 @@ impl Native {
                         .candidates
                         .iter()
                         .filter(|candidate| {
-                            candidate.index < names.local
+                            candidate.source == CandidateSource::Local
                                 && candidate.provenance == Provenance::UserMapping
                                 && candidate.verified
                         })

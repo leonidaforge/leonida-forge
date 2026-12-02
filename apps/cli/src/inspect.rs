@@ -112,7 +112,7 @@ pub fn archive(
     // metadata name file declares its own hash domain, so it is merged into
     // the metadata catalog instead of the archive name table.
     let tables = crate::native::load_name_tables(file, &options.names)?;
-    let mut catalog = Catalog::from_table(&tables.table);
+    let mut catalog = tables.catalog();
     for (_, schema) in &tables.schema {
         catalog.merge(schema.clone());
     }

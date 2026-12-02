@@ -66,7 +66,6 @@ and could not be read.
 | `unsupported_compression` | The storage cannot be decoded |
 | `alternate_source` | The entry reads through a companion that was not opened |
 | `malformed` | The metadata describing the payload is malformed |
-| `recovered` | A scan-recovered entry, not a native table entry |
 
 `validated` separates framing from decoding. A row with a corrupt zlib stream is
 reported as `validated` by the listing and fails when it is extracted or

@@ -707,7 +707,7 @@ fn named_line(names: &Catalog) -> String {
 /// archive, then the built-in tables. The second value is what the loader said
 /// when it refused a file, so the viewer can report it.
 fn names_for(path: &Path) -> (Catalog, Option<String>) {
-    let mut catalog = Catalog::new();
+    let catalog = Catalog::new();
     let Some((archive, _)) = crate::files::split_location(path) else {
         return (catalog, None);
     };
@@ -722,7 +722,7 @@ fn names_for(path: &Path) -> (Catalog, Option<String>) {
             );
         }
     };
-    catalog.merge(Catalog::from_table(&tables.table));
+    let mut catalog = tables.catalog();
     for (_, schema) in tables.schema {
         catalog.merge(schema);
     }
