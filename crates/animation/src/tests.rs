@@ -123,9 +123,9 @@ fn sampler<'a>(source: &'a SourceAnimation, skeleton: &Skeleton) -> Sampler<'a> 
 #[test]
 fn a_native_animation_becomes_a_source_animation() {
     let clip = source();
-    assert_eq!(clip.provenance.key, 0xAAAA_0001);
-    assert_eq!(clip.provenance.name.as_deref(), Some("pack:/test.anim"));
-    assert_eq!(clip.provenance.encodings, vec![4, 7]);
+    assert_eq!(clip.origin.key, 0xAAAA_0001);
+    assert_eq!(clip.origin.name.as_deref(), Some("pack:/test.anim"));
+    assert_eq!(clip.origin.encodings, vec![4, 7]);
     assert_eq!(clip.frame_count, 3);
     assert!((clip.sample_interval - 0.1).abs() < 1e-6);
     assert_eq!(clip.sample_count(), 3);
@@ -140,8 +140,6 @@ fn binding_resolves_identifiers_and_reports_unresolved_targets() {
     assert_eq!(binding.namespace, TargetNamespace::SkeletonIdentifier);
     assert_eq!(binding.bones, vec![Some(0), Some(1)]);
     assert!(binding.complete());
-    assert_eq!(binding.provenance.name_hash_matches, 2);
-    assert_eq!(binding.provenance.name_hash_mismatches, 0);
 
     let mut unknown = clip.clone();
     unknown.tracks[0].target = 0xDEAD_BEEF;

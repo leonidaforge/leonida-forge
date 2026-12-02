@@ -275,7 +275,7 @@ fn two_equally_supported_boundaries_are_reported_as_ambiguous() {
     bytes[0x08..0x10].copy_from_slice(&0x5000_0100u64.to_le_bytes());
     // Two graphics pointers and two markers. Each pointer reaches a marker for a
     // different boundary and no boundary is supported twice, so none of them is
-    // evidence.
+    // the indication.
     bytes[0x18..0x20].copy_from_slice(&0x6000_0000u64.to_le_bytes());
     bytes[0x20..0x28].copy_from_slice(&0x6000_0040u64.to_le_bytes());
     bytes.extend_from_slice(&0x4042u32.to_le_bytes());

@@ -171,7 +171,7 @@ pub struct SourceTrack {
 /// Where a source animation came from. Diagnostics only; sampling does not use
 /// it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Provenance {
+pub struct SourceLocation {
     /// The animation key inside the dictionary that owns it. The key is not
     /// globally unique: several dictionaries can store different animations
     /// under one key and name.
@@ -190,7 +190,7 @@ pub struct Provenance {
 /// [`ClipSlice`] and [`Sampler`] to evaluate a clip.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceAnimation {
-    pub provenance: Provenance,
+    pub origin: SourceLocation,
     /// Duration of the whole source timeline in seconds.
     pub duration: f32,
     /// The stored sample count.
@@ -304,7 +304,7 @@ impl SourceAnimation {
             .into_iter()
             .collect();
         Ok(Self {
-            provenance: Provenance {
+            origin: SourceLocation {
                 key: animation.key,
                 at: animation.at,
                 name: animation.name.clone(),
@@ -465,17 +465,6 @@ pub enum TargetNamespace {
     SkeletonIdentifier,
 }
 
-/// How a binding was established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BindingProvenance {
-    /// Bones whose stored identifier equals the JOAAT of their stored name.
-    pub name_hash_matches: usize,
-    /// Bones whose stored identifier disagrees with the JOAAT of their name.
-    pub name_hash_mismatches: usize,
-    /// Bones that carry no identifier.
-    pub missing_identifiers: usize,
-}
-
 /// The resolved mapping from clip tracks to skeleton bones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binding {
@@ -489,7 +478,6 @@ pub struct Binding {
     pub unresolved: Vec<u32>,
     /// Tracks whose target resolved to a bone another track already drives.
     pub duplicate_bones: Vec<u32>,
-    pub provenance: BindingProvenance,
 }
 
 impl Binding {
@@ -512,26 +500,9 @@ impl Binding {
 /// carry stays unresolved and is reported as ambiguous.
 pub fn bind(source: &SourceAnimation, skeleton: &Skeleton) -> Binding {
     let mut targets: std::collections::HashMap<u32, Vec<usize>> = std::collections::HashMap::new();
-    let mut provenance = BindingProvenance {
-        name_hash_matches: 0,
-        name_hash_mismatches: 0,
-        missing_identifiers: 0,
-    };
     for (index, bone) in skeleton.bones.iter().enumerate() {
-        match bone.identifier {
-            Some(identifier) => {
-                targets.entry(identifier).or_default().push(index);
-                match bone.name.as_deref() {
-                    Some(name)
-                        if lforge_rage9::rpf::names::joaat(name.as_bytes()) == identifier =>
-                    {
-                        provenance.name_hash_matches += 1;
-                    }
-                    Some(_) => provenance.name_hash_mismatches += 1,
-                    None => {}
-                }
-            }
-            None => provenance.missing_identifiers += 1,
+        if let Some(identifier) = bone.identifier {
+            targets.entry(identifier).or_default().push(index);
         }
     }
     let mut bones = Vec::with_capacity(source.tracks.len());
@@ -572,7 +543,6 @@ pub fn bind(source: &SourceAnimation, skeleton: &Skeleton) -> Binding {
         ambiguous,
         unresolved,
         duplicate_bones,
-        provenance,
     }
 }
 

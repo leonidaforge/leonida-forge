@@ -660,8 +660,8 @@ impl AnimationPicker {
                             .text_color(rgb(theme::TEXT_MUTED))
                             .child(format!(
                                 "SOURCE \u{00B7} key {:#010x} at +{:#x} \u{00B7} {} sample(s) over {:.6} s \u{00B7} {} track(s)",
-                                source.provenance.key,
-                                source.provenance.at,
+                                source.origin.key,
+                                source.origin.at,
                                 source.sample_count(),
                                 source.duration,
                                 source.tracks.len()

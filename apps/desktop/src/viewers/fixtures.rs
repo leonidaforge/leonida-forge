@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use glam::{Quat, Vec3};
-use lforge_animation::{Channel, Provenance, Samples, SourceAnimation, SourceTrack};
+use lforge_animation::{Channel, Samples, SourceAnimation, SourceLocation, SourceTrack};
 use lforge_scene::{Bone, Material, Mesh, Primitive, Scene, Skeleton, Vertex};
 
 /// The bone the fixture source rotates.
@@ -29,7 +29,7 @@ pub(crate) fn source(key: u32) -> SourceAnimation {
         .map(|index| Vec3::new(0.1 * index as f32, 0.0, 0.0))
         .collect();
     SourceAnimation {
-        provenance: Provenance {
+        origin: SourceLocation {
             key,
             at: 0xA0C0,
             name: Some("pack:/fixture.anim".to_string()),

@@ -62,7 +62,7 @@ impl AssociationCompleteness {
 /// What the decoder can say about the space the authored geometry sits in.
 ///
 /// The decoder never moves geometry by a bone transform, and no rule for a
-/// bone-local vertex space is claimed. The only positive evidence available is
+/// bone-local vertex space is claimed. The only positive indication available is
 /// the box the record itself declares for a geometry: when the decoded vertices
 /// agree with it, the vertices and the record describe the same space. That is
 /// still not proof that no later stage places the geometry, so the verdict names

@@ -360,8 +360,8 @@ fn two_cores_keep_independent_sessions() {
     first.advance(0.2);
     assert!((first.session().unwrap().position() - 0.2).abs() < 1e-6);
     assert!((second.session().unwrap().position() - 0.0).abs() < 1e-6);
-    assert_eq!(second.source().unwrap().provenance.key, 0xBBBB_0002);
-    assert_eq!(first.source().unwrap().provenance.key, 0xAAAA_0001);
+    assert_eq!(second.source().unwrap().origin.key, 0xBBBB_0002);
+    assert_eq!(first.source().unwrap().origin.key, 0xAAAA_0001);
 }
 
 #[test]

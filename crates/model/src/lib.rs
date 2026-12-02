@@ -203,7 +203,7 @@ pub enum TextureBindingStatus {
     Failed(String),
 }
 
-/// Provenance for one material texture reference.
+/// Report for one material texture reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextureBindingReport {
     pub material: String,
@@ -261,7 +261,7 @@ pub enum LayoutProblem {
     /// Markers exist, but no graphics pointer lands on one.
     NoCandidates,
     /// Several boundaries are supported equally well, so choosing one would be
-    /// arithmetic rather than evidence.
+    /// arithmetic rather than a measured boundary.
     Ambiguous(Vec<usize>),
 }
 
@@ -534,7 +534,7 @@ fn build_scene(
     let mut associated_geometries = 0usize;
     // The declared per-geometry boxes are the record's own statement of where a
     // geometry sits in model space. Comparing them with the decoded vertices is
-    // the evidence that a vertex is already in the space the drawable draws in,
+    // the indication that a vertex is already in the space the drawable draws in,
     // which is a different question from whether its influences decode.
     let mut bounds_checked = 0usize;
     let mut bounds_matched = 0usize;

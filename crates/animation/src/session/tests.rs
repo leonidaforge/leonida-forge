@@ -10,7 +10,8 @@ use lforge_scene::{Bone, Skeleton};
 
 use super::*;
 use crate::{
-    Channel, ClipError, PlaybackState, Provenance, SampleError, SampleRule, Samples, SourceTrack,
+    Channel, ClipError, PlaybackState, SampleError, SampleRule, Samples, SourceLocation,
+    SourceTrack,
 };
 
 const BONE_A: u32 = 0x1111_0001;
@@ -25,7 +26,7 @@ fn source(key: u32) -> SourceAnimation {
         .map(|index| Vec3::new(0.1 * index as f32, 0.0, 0.0))
         .collect();
     SourceAnimation {
-        provenance: Provenance {
+        origin: SourceLocation {
             key,
             at: 0xA0C0,
             name: Some("pack:/test.anim".to_string()),
@@ -298,10 +299,7 @@ fn two_sessions_over_the_same_key_do_not_share_state() {
     assert_eq!(second.position(), 0.0);
     assert_eq!(second.rule(), SampleRule::Stored);
     assert_eq!(second.speed(), 1.0);
-    assert_eq!(
-        first.source().provenance.key,
-        second.source().provenance.key
-    );
+    assert_eq!(first.source().origin.key, second.source().origin.key);
 }
 
 #[test]

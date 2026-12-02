@@ -416,12 +416,6 @@ fn run() -> Result<(), String> {
         binding.ambiguous.len(),
         binding.duplicate_bones.len()
     );
-    println!(
-        "binding provenance: {} bone name hash match(es), {} mismatch(es), {} bone(s) without an identifier",
-        binding.provenance.name_hash_matches,
-        binding.provenance.name_hash_mismatches,
-        binding.provenance.missing_identifiers
-    );
     for target in &unresolved_keys {
         let tracks = binding
             .unresolved
@@ -970,7 +964,7 @@ fn report_clip(clip: &SourceAnimation) {
     }
     println!(
         "clip: {} rotation track(s), {translations} translation track(s), {others} other channel(s), {} undecoded track(s), encodings {:?}",
-        rotations, clip.undecoded_tracks, clip.provenance.encodings
+        rotations, clip.undecoded_tracks, clip.origin.encodings
     );
 }
 
