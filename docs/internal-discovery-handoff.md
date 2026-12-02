@@ -3,6 +3,8 @@
 Third round: correctness of the baseline and of the evidence model, the
 performance fix, and the execution. Written 2026-11-27.
 
+Historical record. The branch state below describes the time of writing, not the current tree.
+
 ## Repository status
 
 - `leonida-forge` worktree `worktrees/archive-string-hash-discovery/leonida-forge`,

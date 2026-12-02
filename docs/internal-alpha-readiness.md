@@ -3,6 +3,8 @@
 Scope: the Windows desktop explorer, its export workflow and the Windows x64
 package for an internal, recovery-focused Alpha. Date: 2026-11-26.
 
+Historical record. The readiness verdict and counts describe that date; see Git history for the current state.
+
 ## Verdict
 
 A recovery-focused internal Alpha is ready to hand to testers as an install-free

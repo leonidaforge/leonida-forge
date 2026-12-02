@@ -3,6 +3,8 @@
 Rebase onto the integrated work, then the extraction and coverage changes that
 followed from it. Written 2026-11-29.
 
+Historical record. The branch state below describes the time of writing, not the current tree.
+
 ## Repository status
 
 | Repository | Worktree | Branch | Base | Head | State |

@@ -42,6 +42,12 @@ This repository owns documentation of the software: crate and module architectur
 - Before committing, run the CI checks: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 - Commit messages follow Conventional Commits.
 
+## Git and integration
+
+- Work on a dedicated branch in an isolated worktree. Do not edit another workstream's worktree.
+- Keep history linear. Merge commits are prohibited. Never merge `main` into a feature branch; rebase onto it.
+- Do not push or fast-forward `main` without explicit maintainer approval.
+
 ## Development workflow
 
 Development is feature-driven.
