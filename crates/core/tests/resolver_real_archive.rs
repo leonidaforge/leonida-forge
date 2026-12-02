@@ -17,18 +17,17 @@ use std::path::PathBuf;
 
 use lforge_core::access::open_metadata;
 use lforge_rage9::rpf::names::{
-    Builtin, CandidateResult, CandidateSource, Key, MountPrefix, Provenance, Resolver, StringTable,
+    Builtin, CandidateResult, CandidateSource, Key, MountPrefix, Resolver, StringTable,
     TableEntry, Types, Use,
 };
 
 /// The candidate fields the indexed contract promises. `Debug` of the outcome
 /// stands in for `Hash`, which `CandidateOutcome` does not implement.
-type Summary = (String, &'static str, bool, String);
+type Summary = (String, bool, String);
 
 fn summary(candidate: &CandidateResult) -> Summary {
     (
         candidate.name.clone(),
-        candidate.provenance.text(),
         candidate.verified,
         format!("{:?}", candidate.outcome),
     )
@@ -45,7 +44,7 @@ fn promised(
         return true;
     }
     match table.entries()[candidate.index].declared {
-        None => candidate.provenance == Provenance::CandidatePath,
+        None => true,
         Some(Key::Hash64(hash)) => hashes.contains(&hash),
         Some(Key::Key32(key)) => keys.contains(&key),
         Some(Key::Metadata32(_)) => false,
@@ -156,7 +155,6 @@ fn a_real_archive_matches_the_merged_resolver() {
         local.add(TableEntry {
             name: name.text.clone(),
             uses: Use::FILENAME,
-            provenance: Provenance::CandidatePath,
             declared: None,
         });
         taken += 1;
@@ -168,7 +166,6 @@ fn a_real_archive_matches_the_merged_resolver() {
         local.add(TableEntry {
             name: format!("not/in/the/archive/{number}.rpf"),
             uses: Use::FILENAME,
-            provenance: Provenance::CandidatePath,
             declared: None,
         });
     }
