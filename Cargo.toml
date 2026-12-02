@@ -69,6 +69,17 @@ windows = "0.62"
 zeroize = "1.9"
 zip = { version = "9.4", default-features = false, features = ["deflate"] }
 
+# Name-table parsing and payload transforms are hash-heavy and dominated by
+# arithmetic in an unoptimized build, which makes the CLI's per-process start-up
+# and the tests that load the embedded tables take seconds instead of
+# milliseconds. Optimizing this crate alone keeps assertions and overflow checks
+# on while making test runs practical.
+[profile.dev.package.lforge-rage9]
+opt-level = 2
+
+[profile.test.package.lforge-rage9]
+opt-level = 2
+
 # Zed patches async-task for a waker identity fix that GPUI's executor relies on.
 # Patches of a dependency's workspace do not propagate, so it is repeated here.
 [patch.crates-io]
