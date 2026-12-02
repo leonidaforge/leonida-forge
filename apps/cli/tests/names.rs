@@ -2,7 +2,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{Spec, assemble, lforge, spec, write_archive};
+use common::{Spec, assemble, lforge, minimal_pe, spec, write_archive};
 use lforge_rage9::rpf::names::{hash64, joaat};
 use serde_json::Value;
 
@@ -168,45 +168,30 @@ fn harvests_payload_text_and_exports_a_lut_that_resolves_again() {
     assert!(key32_text.starts_with("# leonida-forge-lut: 1\n# namespace: key32\n"));
     assert!(key32_text.contains("readme.txt"));
 
+    // The exported tables name native rows through the production listing.
     let archive = temp.path().join("alpha.rpf");
+    let exe = temp.path().join("game.exe");
+    std::fs::write(&exe, minimal_pe()).unwrap();
     let resolved = json(&lforge(&[
-        "debug",
         "archive",
-        "metadata",
+        "--exe",
+        exe.to_str().unwrap(),
+        "ls",
         archive.to_str().unwrap(),
-        "--entries",
         "--name-file",
         hash64_lut.to_str().unwrap(),
         "--name-file",
         key32_lut.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(resolved["entries"]["names"]["mappings"], 2);
-    assert_eq!(resolved["entries"]["names"]["verified_mappings"], 2);
-    let listed = resolved["entries"]["listed"].as_array().unwrap();
-    assert_eq!(listed[0]["name_resolution"]["status"], "resolved");
+    assert_eq!(resolved["access"]["mode"], "native");
+    let listed = resolved["entries"].as_array().unwrap();
+    assert_eq!(listed[0]["name"], "synthetic/asset.rpf");
     assert_eq!(
-        listed[0]["name_resolution"]["candidates"][0]["name"],
-        "synthetic/asset.rpf"
-    );
-    assert_eq!(
-        listed[0]["name_resolution"]["candidates"][0]["provenance"],
-        "user_mapping"
-    );
-    assert_eq!(
-        listed[0]["name_resolution"]["candidates"][0]["verified"],
-        true
-    );
-    assert_eq!(
-        listed[0]["name_hash"],
+        listed[0]["hash"],
         format!("0x{:016X}", hash64(b"synthetic/asset"))
     );
-    assert_eq!(listed[1]["name_resolution"]["status"], "resolved");
-    assert_eq!(
-        listed[1]["name_resolution"]["candidates"][0]["name"],
-        "readme.txt"
-    );
-    assert_eq!(listed[1]["name_resolution"]["namespace"], "key32");
+    assert_eq!(listed[1]["name"], "readme.txt");
 }
 
 #[test]

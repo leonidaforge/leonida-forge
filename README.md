@@ -234,9 +234,7 @@ Exit codes are shared by every command:
 Diagnostics that expose implementation detail are under `debug`, and they say so:
 
 ```sh
-lforge debug archive scan     data.rpf --no-cache --entries --regions --json
-lforge debug archive metadata data.rpf --entries --exe game.exe
-lforge debug archive resource data.rpf 0x2010 --drawable --json
+lforge debug archive resource data.rpf 0x2010 --drawable --json --exe game.exe
 lforge debug archive inspect  data.rpf --row 42 --json --exe game.exe
 lforge debug archive inspect  outer.rpf --exe game.exe --enter row:12 --row 4 --json
 lforge debug archive probe    data.rpf --exe game.exe --json
@@ -245,11 +243,12 @@ lforge debug archive verify   data.rpf --exe game.exe --encoding 4
 lforge debug archive census   data.rpf --exe game.exe --recursive
 ```
 
-`debug archive scan` is the recovery-scan report: how many streams and resources
-were recovered, how much of the data area they account for, and, with `--entries`
-or `--regions`, exactly which entries and which unrecovered bytes. The public
-`archive info` and `archive ls` deliberately report the archive without those
-internals.
+The table of contents is the only source of entries. `archive info`, `archive ls`
+and `archive inspect` are the archive operations; `debug` adds resource-page,
+parser and authentication diagnostics on rows the table of contents declares.
+`debug archive resource` reads the selected row's decoded payload and reports
+its page map, page sizes and chunk offsets, with `--drawable` or `--dictionary`
+for the corresponding payload analysis.
 
 `debug archive inspect` keeps the `--enter` selector chain and the per-row
 selection, because a diagnostic may need to address a row before any name or

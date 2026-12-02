@@ -29,7 +29,7 @@ lforge info
 lforge archive info game.rpf
 lforge archive ls game.rpf
 lforge archive --exe game.exe ls game.rpf --json
-lforge debug archive metadata game.rpf --exe game.exe --entries --json
+lforge archive --exe game.exe info game.rpf --json
 ```
 
 ## RPF9 support
@@ -72,11 +72,12 @@ This is not full native GTA VI RPF9 support.
 - Reconstruct RAGE resources from consecutive page streams.
 - Inspect any file as bytes in the Binary Inspector.
 - Export an entry from its context menu or from **File > Save Selection As**.
-- List and export recovery candidates from the CLI.
+- Extract one entry, a folder subtree or every entry of an archive from the
+  CLI with `lforge archive extract`.
 - Index native hashes, harvest candidate names from readable payloads and the
   local executable, and export validated LUT files with `lforge debug names`.
-- List, search and export deterministic manifests of authenticated native rows
-  with `lforge archive ls`, `search` and `manifest`, and audit the LUTs with
+- List, search and extract entries of authenticated native rows with
+  `lforge archive ls`, `search` and `extract`, and audit the LUTs with
   `lforge debug names audit`.
 
 ## Known limitations

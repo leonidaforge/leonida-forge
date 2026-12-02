@@ -4,7 +4,6 @@ mod context;
 mod debug;
 mod discovery;
 mod inspect;
-mod metadata;
 mod metadata_names;
 mod names;
 mod native;

@@ -24,7 +24,7 @@ commands with an `--output` argument write a file, and only to the path given.
 ./lforge archive info game.rpf
 ./lforge archive ls game.rpf
 ./lforge archive --exe game.exe ls game.rpf --json
-./lforge debug archive metadata game.rpf --exe game.exe --entries --json
+./lforge archive --exe game.exe ls game.rpf --json
 ```
 
 The CLI validates publication packages for the website importer:

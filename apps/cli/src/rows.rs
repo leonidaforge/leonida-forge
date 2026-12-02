@@ -11,7 +11,6 @@ use std::sync::atomic::AtomicBool;
 
 use lforge_core::resource::{self, EntryId};
 use lforge_rage9::rpf::metadata::Entry;
-use lforge_rage9::rpf::metadata::transform::{Algorithm, CipherDescriptor};
 use lforge_rage9::rpf::names::{Key, MountPrefix, Resolver, RowNames, Types};
 use serde_json::{Value, json};
 
@@ -107,20 +106,6 @@ pub(crate) fn table_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-/// The descriptor the engine would use for a row's payload transform.
-pub(crate) fn cipher_json(cipher: &CipherDescriptor) -> Value {
-    match Algorithm::of(cipher.kind) {
-        Ok(algorithm) => json!({
-            "type": cipher.kind,
-            "algorithm": format!("{:#x}", algorithm.id()),
-            "key_id": format!("0x{:08X}", cipher.key_id),
-            "parameter": cipher.parameter.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
-            "supported": matches!(algorithm, Algorithm::Untraced(0x11)),
-        }),
-        Err(reason) => json!({ "type": cipher.kind, "malformed": reason.to_string() }),
-    }
-}
-
 pub fn authentication_json(authentication: &Authentication) -> Value {
     match authentication {
         Authentication::NotApplicable => json!({ "status": authentication.status() }),
@@ -159,36 +144,6 @@ pub fn parse_hash(text: &str) -> Result<Key, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn payload_cipher_descriptors_report_type_algorithm_key_and_parameter() {
-        let descriptor = CipherDescriptor {
-            key_id: 0x1000_002E,
-            kind: 0x11,
-            parameter: [0xAB; 16],
-        };
-        let value = cipher_json(&descriptor);
-        assert_eq!(value["type"], 0x11);
-        assert_eq!(value["algorithm"], "0x11");
-        assert_eq!(value["key_id"], "0x1000002E");
-        assert_eq!(value["parameter"], "abababababababababababababababab");
-        assert_eq!(value["supported"], true);
-
-        let cbc = CipherDescriptor {
-            kind: 16,
-            ..descriptor
-        };
-        assert_eq!(cipher_json(&cbc)["algorithm"], "0x10");
-
-        let invalid = CipherDescriptor {
-            kind: 13,
-            ..descriptor
-        };
-        let value = cipher_json(&invalid);
-        assert_eq!(value["type"], 13);
-        assert!(value["malformed"].is_string());
-        assert!(value.get("algorithm").is_none());
-    }
 
     #[test]
     fn parses_both_hash_widths_exactly() {

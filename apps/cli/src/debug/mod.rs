@@ -12,7 +12,7 @@ pub mod archive;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Native table-of-contents, recovery-scan and resource diagnostics
+    /// Native table-of-contents, resource and parser diagnostics
     #[command(subcommand)]
     Archive(archive::Command),
     /// Name-hash indexing, candidate harvesting and LUT export

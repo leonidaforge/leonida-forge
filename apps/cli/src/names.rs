@@ -26,10 +26,52 @@ use lforge_rage9::rpf::names::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::metadata;
 use crate::native::{self, Alternates, Opened};
 use crate::output;
 use crate::references;
+
+/// A caller-supplied extension mapping, `EXT=TYPE` or `EXT=TYPE:CLASS`.
+#[derive(Debug, Clone)]
+pub struct Extension {
+    extension: String,
+    type_id: u8,
+    class: Option<Class>,
+}
+
+pub fn parse_extension(text: &str) -> Result<Extension, String> {
+    let usage = || format!("'{text}' is not EXT=TYPE or EXT=TYPE:hash64|key32");
+    let (extension, rest) = text.split_once('=').ok_or_else(usage)?;
+    let (type_id, class) = match rest.split_once(':') {
+        Some((type_id, class)) => (type_id, Some(class)),
+        None => (rest, None),
+    };
+    let type_id = lforge_binary::parse_offset(type_id)
+        .ok()
+        .and_then(|id| u8::try_from(id).ok())
+        .ok_or_else(usage)?;
+    let class = match class {
+        None => None,
+        Some("hash64") => Some(Class::Hash64),
+        Some("key32") => Some(Class::Key32),
+        Some(_) => return Err(usage()),
+    };
+    Ok(Extension {
+        extension: extension.to_string(),
+        type_id,
+        class,
+    })
+}
+
+impl Extension {
+    /// Applies the mapping to `types`: the extension selects the type and,
+    /// when given, the type's key class.
+    pub fn apply(&self, types: &mut Types) {
+        types.insert_extension(self.extension.as_bytes(), self.type_id);
+        if let Some(class) = self.class {
+            types.insert_class(self.type_id, class);
+        }
+    }
+}
 
 const MAX_METADATA: u64 = 256 * 1024 * 1024;
 const MAX_JSONL_BYTES: u64 = 512 * 1024 * 1024;
@@ -138,8 +180,8 @@ pub enum Command {
         #[arg(long = "exe", value_name = "PATH", requires = "archive")]
         executable: Option<PathBuf>,
         /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32]
-        #[arg(long = "extension", value_parser = metadata::parse_extension)]
-        extensions: Vec<metadata::Extension>,
+        #[arg(long = "extension", value_parser = parse_extension)]
+        extensions: Vec<Extension>,
         #[arg(long)]
         json: bool,
     },
@@ -165,8 +207,8 @@ pub enum Command {
         #[arg(long = "name-file", visible_alias = "candidates")]
         candidates: Vec<PathBuf>,
         /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32]
-        #[arg(long = "extension", value_parser = metadata::parse_extension)]
-        extensions: Vec<metadata::Extension>,
+        #[arg(long = "extension", value_parser = parse_extension)]
+        extensions: Vec<Extension>,
         #[arg(long, default_value_t = 8 * 1024 * 1024)]
         max_payload_bytes: u64,
         #[arg(long, default_value_t = 100_000)]
@@ -360,7 +402,7 @@ pub fn run(command: Command) -> Result<(), String> {
     }
 }
 
-fn types_from(extensions: &[metadata::Extension]) -> Types {
+fn types_from(extensions: &[Extension]) -> Types {
     let mut types = Types::default();
     // The engine maps an extension to a type by a case-sensitive comparison
     // against the path variant of its first table only, ids 0 to 18, and

@@ -1,10 +1,10 @@
 //! Shared output writer for the archive export commands.
 //!
-//! Both native entry extraction (`archive extract`) and scan-recovery export
-//! (`archive recover`) stream their decoded bytes through a temporary file in
-//! the destination directory and move it into place only once the whole
-//! payload decoded. A failed or cancelled decode leaves no partial final file,
-//! and an existing file is replaced only with `overwrite`.
+//! `archive extract` streams decoded bytes through a temporary file in the
+//! destination directory and moves it into place only once the whole payload
+//! decoded, whether the entry came from the native table of contents or from
+//! recovery. A failed or cancelled decode leaves no partial final file, and an
+//! existing file is replaced only with `overwrite`.
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};

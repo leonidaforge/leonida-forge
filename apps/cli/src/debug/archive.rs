@@ -1,112 +1,53 @@
-//! `lforge debug archive`: native table-of-contents and recovery-scan
+//! `lforge debug archive`: native table-of-contents, resource and parser
 //! diagnostics.
 //!
 //! Every command here reports implementation detail that a public archive
 //! operation must not expose: raw offsets, internal row indices, resource page
-//! structures, native metadata flags, parser and authentication diagnostics,
-//! and recovery scan details. None of them is a general archive operation;
+//! structures, native metadata flags, and parser and authentication
+//! diagnostics. None of them is a general archive operation;
 //! `lforge archive info|ls|search|inspect|extract` are.
+//!
+//! The table of contents is the only source of entries. Nothing here scans a
+//! data area to guess what an archive holds.
 
-use std::collections::BTreeMap;
-use std::io::{self, BufWriter, IsTerminal, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::atomic::AtomicBool;
 
 use clap::Subcommand;
-use lforge_rage9::Status;
-use lforge_rage9::resource::{Segment, Storage};
-use lforge_rage9::rpf::{self, Index, Origin, Progress, Resource};
+use lforge_rage9::resource::Segment;
 use serde_json::{Value, json};
 
-use crate::metadata;
-
-/// How the contents of an RPF9 archive are obtained, for users who expect a
-/// file listing.
-const RECOVERY_NOTE: &str = "The table of contents is encrypted and is not read. Entries are zlib \
-     streams recovered from the data area; they have no original names or paths.";
-
-const NOTHING_RECOVERED: &str = "No zlib streams were found, so no entries can be listed. This does not mean the archive is empty.";
-
-/// The schema of an `archive scan` document. It reports what a recovery scan
-/// of the data area found, which the public commands deliberately summarise.
-const SCAN_SCHEMA: &str = "leonida-forge.archive-scan/1";
-
-/// Resource streams are only listed after they inflated completely.
-const TRANSPORT_NOTE: &str = "every stream inflated completely with a valid checksum";
+use crate::native::{self, Alternates};
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Scan the data area and report what was recovered from it
-    Scan {
-        file: PathBuf,
-        /// Neither read nor write the index cache
-        #[arg(long)]
-        no_cache: bool,
-        /// List every recovered entry, not only the counts
-        #[arg(long)]
-        entries: bool,
-        /// List the bytes that no stream or resource page accounts for
-        #[arg(long)]
-        regions: bool,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the pages and checks of one reconstructed resource
+    /// Show the pages and checks of one native resource row
     Resource {
         file: PathBuf,
-        /// The resource id, or the id of one of its pages
-        #[arg(value_parser = lforge_binary::parse_offset)]
-        id: u64,
-        /// Neither read nor write the index cache
-        #[arg(long)]
-        no_cache: bool,
-        /// Walk the drawable structure of the reconstructed segments
+        /// The payload offset of the resource row, or of one of its chunks
+        #[arg(
+            value_parser = lforge_binary::parse_offset,
+            required_unless_present = "row",
+            conflicts_with = "row"
+        )]
+        id: Option<u64>,
+        /// The native row index of the resource
+        #[arg(long, conflicts_with = "id")]
+        row: Option<u32>,
+        /// The executable to recognize the metadata key provider in. Required
+        /// only for encrypted metadata
+        #[arg(long = "exe", value_name = "PATH")]
+        executable: Option<PathBuf>,
+        /// Walk the drawable structure of the decoded segments
         #[arg(long)]
         drawable: bool,
-        /// Read the reconstructed segments as a texture dictionary
+        /// Read the decoded segments as a texture dictionary
         #[arg(long)]
         dictionary: bool,
         /// With `--dictionary`, show one record in full
         #[arg(long, requires = "dictionary")]
         record: Option<u32>,
-        /// Print as JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show the table of contents and its entries. Processed metadata is
-    /// authenticated with a compatible executable before its entries are used
-    Metadata {
-        file: PathBuf,
-        /// List the entries
-        #[arg(long)]
-        entries: bool,
-        /// List at most this many entries
-        #[arg(long, default_value_t = 100)]
-        limit: usize,
-        /// A local name table: candidate paths, `hash64:HASH<TAB>name` and
-        /// `key32:HASH<TAB>name` mappings, or a `.lut` file. Repeatable.
-        /// Defaults to `<archive>.names.txt` next to the archive when it exists.
-        /// The built-in tables are always applied, and a table beside the
-        /// executable is read as well
-        #[arg(long = "name-file", visible_alias = "candidates")]
-        candidates: Vec<PathBuf>,
-        /// The archive's own path, whose directory is the mount prefix
-        #[arg(long, conflicts_with = "mount_prefix", requires = "candidates")]
-        archive_path: Option<String>,
-        /// The prefix the archive is mounted at, ending in a slash or backslash
-        #[arg(long, requires = "candidates")]
-        mount_prefix: Option<String>,
-        /// Map an extension to a type ID and class: EXT=TYPE[:hash64|key32].
-        /// Only rpf=0:hash64 is built in
-        #[arg(long = "extension", value_parser = metadata::parse_extension, requires = "candidates")]
-        extensions: Vec<metadata::Extension>,
-        /// The executable to recognize the metadata key provider in. Required
-        /// only for encrypted metadata
-        #[arg(long = "exe", value_name = "PATH")]
-        executable: Option<PathBuf>,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -297,22 +238,25 @@ pub enum Command {
 
 pub fn run(command: Command) -> Result<(), String> {
     match command {
-        Command::Scan {
-            file,
-            no_cache,
-            entries,
-            regions,
-            json,
-        } => scan(&file, no_cache, entries, regions, json),
         Command::Resource {
             file,
             id,
-            no_cache,
+            row,
+            executable,
             drawable,
             dictionary,
             record,
             json,
-        } => resource(&file, id, no_cache, drawable, dictionary, record, json),
+        } => resource(
+            &file,
+            id,
+            row,
+            executable.as_deref(),
+            drawable,
+            dictionary,
+            record,
+            json,
+        ),
         Command::Registry { json } => crate::registry::run(json),
         Command::Verify {
             path,
@@ -404,29 +348,6 @@ pub fn run(command: Command) -> Result<(), String> {
                 &cancel,
             )
         }
-        Command::Metadata {
-            file,
-            entries,
-            limit,
-            candidates,
-            archive_path,
-            mount_prefix,
-            extensions,
-            executable,
-            json,
-        } => metadata::run(
-            &file,
-            &metadata::Options {
-                entries,
-                limit,
-                candidates,
-                archive_path,
-                mount_prefix,
-                extensions,
-                executable,
-                json,
-            },
-        ),
         Command::Inspect {
             file,
             enters,
@@ -473,275 +394,91 @@ pub fn run(command: Command) -> Result<(), String> {
     }
 }
 
-/// The stable identifier of an entry, page or region: its archive offset.
-pub(crate) fn id(offset: u64) -> String {
+/// The stable identifier of an entry or page: its archive offset.
+fn id(offset: u64) -> String {
     format!("0x{offset:010X}")
 }
 
-/// Loads the cached index or scans the archive, showing progress on a
-/// terminal. Ctrl+C ends a scan without writing a cache file.
-pub(crate) fn index(path: &Path, no_cache: bool) -> Result<(Index, Origin), String> {
-    let mut source = lforge_binary::Source::open(path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    rpf::read_header(&mut source).map_err(|err| format!("{}: {err}", path.display()))?;
+/// The largest table-of-contents area one archive access reads.
+const MAX_METADATA: u64 = 256 * 1024 * 1024;
 
-    let cache_dir = (!no_cache)
-        .then(lforge_core::data_dir)
-        .flatten()
-        .map(|dir| dir.join("cache").join("rpf"));
-    let progress = Progress::default();
-    let cancel = AtomicBool::new(false);
-    let show_progress = io::stderr().is_terminal();
-    let (done, finished) = mpsc::channel::<()>();
-    let result = thread::scope(|scope| {
-        if show_progress {
-            let progress = &progress;
-            scope.spawn(move || crate::context::report_progress(&finished, progress));
-        }
-        let result = rpf::open(path, cache_dir.as_deref(), &progress, &cancel);
-        drop(done);
-        result
-    });
-    if show_progress && progress.total() > 0 && !cancel.load(Ordering::Relaxed) {
-        eprint!("\r{:16}\r", "");
-    }
-    result.map_err(|err| format!("cannot index {}: {err}", path.display()))
-}
-
-fn counts(index: &Index) -> BTreeMap<(&'static str, &'static str), (u64, u64)> {
-    let mut counts = BTreeMap::new();
-    for entry in &index.entries {
-        let count = counts
-            .entry((entry.kind.name(), entry.status.name()))
-            .or_insert((0, 0));
-        count.0 += 1;
-        count.1 += entry.len;
-    }
-    counts
-}
-
-#[derive(Default)]
-struct ResourceSummary {
-    complete: u64,
-    partial: u64,
-    unverified: u64,
-    system_pages: u64,
-    graphics_pages: u64,
-    system_len: u64,
-    graphics_len: u64,
-}
-
-fn resource_summary(index: &Index) -> ResourceSummary {
-    let mut summary = ResourceSummary::default();
-    for resource in &index.resources {
-        match resource.status() {
-            Status::Complete => summary.complete += 1,
-            Status::Partial => summary.partial += 1,
-            Status::Unverified => summary.unverified += 1,
-        }
-        let layout = &resource.layout;
-        summary.system_pages += layout.segment_pages(Segment::System).count() as u64;
-        summary.graphics_pages += layout.segment_pages(Segment::Graphics).count() as u64;
-        summary.system_len += layout.segment_len(Segment::System);
-        summary.graphics_len += layout.segment_len(Segment::Graphics);
-    }
-    summary
-}
-
-/// Reports what a recovery scan of the data area found: how many streams and
-/// resources were recovered, how much of the data area they account for, and
-/// optionally every recovered entry and every unrecovered region.
-///
-/// The public commands report the same archive without the scan internals: an
-/// entry's kind, status and stream count, and the bytes no stream accounts
-/// for, are recovery diagnostics rather than archive navigation.
-fn scan(
-    path: &Path,
-    no_cache: bool,
-    entries: bool,
-    regions: bool,
-    json: bool,
-) -> Result<(), String> {
-    let (index, origin) = index(path, no_cache)?;
-    let header = &index.header;
-    let percent = |part: u64| {
-        if index.data_len() == 0 {
-            0.0
-        } else {
-            part as f64 * 100.0 / index.data_len() as f64
-        }
-    };
-    let counts = counts(&index);
-    let resources = resource_summary(&index);
-    let origin = match origin {
-        Origin::Cache => "cache",
-        Origin::Scan => "scan",
-    };
-
-    if json {
-        let mut value = json!({
-            "schema": SCAN_SCHEMA,
-            "path": std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()).to_string_lossy(),
-            "format": "RPF9",
-            "size": index.archive_len,
-            "toc_end": index.header.toc_end(),
-            "data_start": header.data_start(),
-            "header": lforge_binary::hex_bytes(header.bytes()),
-            "table_of_contents": "encrypted, not read",
-            "index_source": origin,
-            "streams": index.streams.len(),
-            "entry_count": index.entries.len(),
-            "recovered_bytes": index.recovered_len(),
-            "unrecovered_regions": index.regions.len(),
-            "unrecovered_bytes": index.unrecovered_len(),
-            "resources": {
-                "count": index.resources.len(),
-                "complete": resources.complete,
-                "partial": resources.partial,
-                "unverified": resources.unverified,
-                "system_pages": resources.system_pages,
-                "graphics_pages": resources.graphics_pages,
-                "system_size": resources.system_len,
-                "graphics_size": resources.graphics_len,
-            },
-            "by_kind": counts.iter().map(|((kind, status), (count, bytes))| json!({
-                "kind": kind,
-                "status": status,
-                "count": count,
-                "size": bytes,
-            })).collect::<Vec<Value>>(),
-        });
-        if entries {
-            value["entries"] = json!(entry_list_json(&index));
-        }
-        if regions {
-            value["regions"] = json!(region_list_json(&index));
-        }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&value).expect("JSON value")
-        );
-        return Ok(());
-    }
-
-    println!("format:      RPF9");
-    println!(
-        "size:        {} bytes ({:#x})",
-        index.archive_len, index.archive_len
-    );
-    println!("toc end:     {:#x}", header.toc_end());
-    println!("data start:  {:#x}", header.data_start());
-    for (row, bytes) in header.bytes().chunks(16).enumerate() {
-        let label = if row == 0 { "header:" } else { "" };
-        println!("{label:13}{}", lforge_binary::hex_bytes(bytes));
-    }
-    println!("index:       from {origin}");
-    println!();
-    println!("{RECOVERY_NOTE}");
-    if index.entries.is_empty() {
-        println!("{NOTHING_RECOVERED}");
-    }
-    println!();
-    println!(
-        "entries:     {} from {} streams, {:.1}% of the data area",
-        index.entries.len(),
-        index.streams.len(),
-        percent(index.recovered_len())
-    );
-    println!(
-        "unrecovered: {} regions, {} bytes ({:.1}%)",
-        index.regions.len(),
-        index.unrecovered_len(),
-        percent(index.unrecovered_len())
-    );
-    if !index.resources.is_empty() {
-        println!(
-            "resources:   {} ({} complete, {} partial, {} unverified)",
-            index.resources.len(),
-            resources.complete,
-            resources.partial,
-            resources.unverified
-        );
-        println!(
-            "             system {} bytes in {} pages, graphics {} bytes in {} pages",
-            resources.system_len,
-            resources.system_pages,
-            resources.graphics_len,
-            resources.graphics_pages
-        );
-    }
-    if !counts.is_empty() {
-        println!();
-        println!(
-            "{:<10} {:<11} {:>8} {:>14}",
-            "kind", "status", "count", "bytes"
-        );
-        for ((kind, status), (count, bytes)) in &counts {
-            println!("{kind:<10} {status:<11} {count:>8} {bytes:>14}");
-        }
-    }
-    if entries {
-        let out = io::stdout().lock();
-        let mut out = BufWriter::new(out);
-        write_entry_list(&index, &mut out)
-            .and_then(|()| out.flush())
-            .or_else(ignore_broken_pipe)
-            .map_err(|err| format!("cannot write output: {err}"))?;
-    }
-    if regions {
-        let out = io::stdout().lock();
-        let mut out = BufWriter::new(out);
-        write_region_list(&index, &mut out)
-            .and_then(|()| out.flush())
-            .or_else(ignore_broken_pipe)
-            .map_err(|err| format!("cannot write output: {err}"))?;
-    }
-    Ok(())
-}
-
-/// Bytes reconstructed for a drawable walk or a dictionary read.
+/// Bytes read from one resource row.
 const MAX_RECONSTRUCT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Reconstructs the two segments of a resource.
-fn reconstruct_segments(
-    path: &Path,
-    index: &Index,
-    resource: &Resource,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let entry = index
-        .entry_at(resource.offset)
-        .ok_or_else(|| "the resource has no entry to reconstruct".to_string())?;
-    let source = lforge_binary::Source::open(path)
-        .map_err(|err| format!("cannot open {}: {err}", path.display()))?;
-    let mut bytes = Vec::new();
-    rpf::read_entry(
-        source,
-        index,
-        entry,
-        MAX_RECONSTRUCT_BYTES,
-        &mut bytes,
-        &AtomicBool::new(false),
-    )
-    .map_err(|err| format!("the resource cannot be reconstructed: {err}"))?;
-    let system_len = resource.layout.segment_len(Segment::System) as usize;
-    if system_len > bytes.len() {
-        return Err(format!(
-            "the reconstructed resource is {} bytes, shorter than the {system_len} byte system segment",
-            bytes.len()
-        ));
+/// The native row a requested payload offset names. A resource is first looked
+/// for by the offset its location record declares; a chunk offset selects the
+/// row that stores that chunk.
+fn find_resource(
+    metadata: &lforge_rage9::rpf::metadata::Metadata,
+    id: u64,
+) -> Option<lforge_rage9::rpf::metadata::Entry> {
+    let mut chunk_match = None;
+    for entry in metadata.entries() {
+        let Ok(Some(location)) = &entry.location else {
+            continue;
+        };
+        if location.payload_offset == id {
+            return Some(entry);
+        }
+        let Ok(Some(table)) = &entry.chunks else {
+            continue;
+        };
+        let prefix = table.stored_prefix(location.stored_len).unwrap_or(0);
+        let mut at = location.payload_offset.saturating_add(prefix);
+        for chunk in &table.chunks {
+            if at == id {
+                chunk_match.get_or_insert(entry.clone());
+                break;
+            }
+            at = at.saturating_add(u64::from(chunk.stored_len));
+        }
     }
-    let (system, graphics) = bytes.split_at(system_len);
-    Ok((system.to_vec(), graphics.to_vec()))
+    chunk_match
 }
 
-/// Reconstructs the resource and walks its drawable structure.
-fn inspect_drawable(
+/// Reads the decoded payload of one row through the shared access strategies.
+fn read_row(
     path: &Path,
-    index: &Index,
-    resource: &Resource,
+    opened: &native::Opened,
+    entry: &lforge_rage9::rpf::metadata::Entry,
+) -> Result<Vec<u8>, String> {
+    let alternates = Alternates::resolve(path, &opened.metadata);
+    let mut payload = match entry.payload(&opened.source, alternates.sources()) {
+        Ok(payload) => payload,
+        Err(err) => match (&opened.stream, &entry.payload_transform) {
+            (Some(stream), Ok(true)) => {
+                native::transformed_payload(entry, &opened.source, &alternates, stream)?
+            }
+            _ => return Err(format!("row {} cannot be read: {err}", entry.row)),
+        },
+    };
+    let cancel = AtomicBool::new(false);
+    let mut buffer = vec![0u8; crate::output::BUFFER];
+    let mut bytes = Vec::new();
+    loop {
+        match payload.read_cancellable(&mut buffer, &cancel) {
+            Ok(0) => break,
+            Ok(read) => {
+                bytes.extend_from_slice(&buffer[..read]);
+                if bytes.len() as u64 > MAX_RECONSTRUCT_BYTES {
+                    return Err(format!(
+                        "row {} decodes to more than the {MAX_RECONSTRUCT_BYTES} byte limit",
+                        entry.row
+                    ));
+                }
+            }
+            Err(err) => return Err(format!("row {} cannot be decoded: {err}", entry.row)),
+        }
+    }
+    Ok(bytes)
+}
+
+/// Walks the drawable structure of decoded resource segments.
+fn inspect_drawable(
+    system: &[u8],
+    graphics: &[u8],
 ) -> Result<lforge_rage9::drawable::Report, String> {
-    let (system, graphics) = reconstruct_segments(path, index, resource)?;
-    lforge_rage9::drawable::inspect(&system, &graphics)
+    lforge_rage9::drawable::inspect(system, graphics)
         .ok_or_else(|| "the resource does not have the drawable chain shape".to_string())
 }
 
@@ -941,154 +678,138 @@ fn drawable_json(report: &lforge_rage9::drawable::Report) -> Value {
     })
 }
 
-fn resource_json(index: &Index, resource: &Resource) -> Value {
-    let layout = &resource.layout;
-    let pages: Vec<Value> = index
-        .resource_pages(resource)
-        .map(|(page, streams)| {
-            let offset = match page.storage {
-                Storage::Raw { offset } => offset,
-                Storage::Streams => streams.first().map_or(resource.offset, |s| s.offset),
-            };
-            let stored: u64 = match page.storage {
-                Storage::Raw { .. } => page.len,
-                Storage::Streams => streams.iter().map(|s| u64::from(s.stored_len)).sum(),
-            };
-            json!({
-                "id": id(offset),
-                "offset": offset,
-                "segment": page.segment.name(),
-                "size": page.len,
-                "storage": page.storage.name(),
-                "compressed_size": stored,
-                "streams": page.stream_count,
-            })
-        })
+fn resource_json(
+    entry: &lforge_rage9::rpf::metadata::Entry,
+    table: &lforge_rage9::rpf::metadata::ChunkTable,
+    split: lforge_rage9::rpf::resource::PageSplit,
+    map: lforge_rage9::resource::PageMap,
+) -> Value {
+    let location = entry
+        .location
+        .as_ref()
+        .ok()
+        .and_then(|location| location.as_ref());
+    let payload_offset = location.map_or(0, |location| location.payload_offset);
+    let stored_len = location.map_or(0, |location| location.stored_len);
+    let lengths: Vec<u64> = table
+        .chunks
+        .iter()
+        .map(|chunk| u64::from(chunk.logical_len))
         .collect();
-    let pointers = layout.pointers;
+    let mut groups = lforge_rage9::resource::group_pages(&lengths);
+    let declared = usize::from(map.system_pages) + usize::from(map.graphics_pages);
+    // A page of exactly the split length is indistinguishable from the start
+    // of a split page; the map decides between the two readings.
+    if groups.len() != declared && lengths.len() == declared {
+        groups = lengths.iter().map(|&len| (1, len)).collect();
+    }
+    let prefix = table.stored_prefix(stored_len).unwrap_or(0);
+    let mut pages = Vec::new();
+    let mut chunk = 0usize;
+    let mut stored = payload_offset.saturating_add(prefix);
+    for (index, (streams, len)) in groups.iter().enumerate() {
+        let segment = if index < usize::from(map.system_pages) {
+            Segment::System
+        } else {
+            Segment::Graphics
+        };
+        pages.push(json!({
+            "index": index,
+            "segment": segment.name(),
+            "offset": stored,
+            "size": len,
+            "streams": streams,
+        }));
+        for _ in 0..*streams {
+            stored = stored.saturating_add(u64::from(table.chunks[chunk].stored_len));
+            chunk += 1;
+        }
+    }
     json!({
-        "status": resource.status().name(),
-        "transport": TRANSPORT_NOTE,
-        "system_size": layout.segment_len(Segment::System),
-        "graphics_size": layout.segment_len(Segment::Graphics),
-        "page_map": match layout.page_map {
-            Ok(map) => json!({
-                "offset": map.offset,
-                "system_pages": map.system_pages,
-                "graphics_pages": map.graphics_pages,
-            }),
-            Err(_) => Value::Null,
+        "row": entry.row,
+        "status": "complete",
+        "system_size": split.system_len,
+        "graphics_size": split.graphics_len,
+        "page_map": {
+            "offset": map.offset,
+            "system_pages": map.system_pages,
+            "graphics_pages": map.graphics_pages,
         },
-        "tag": layout.tag,
+        "encoding": table.encoding,
+        "chunks": table.chunks.len(),
         "pages": pages,
-        "pointers": {
-            "system": pointers.system,
-            "graphics": pointers.graphics,
-            "system_outside": pointers.system_outside,
-            "graphics_outside": pointers.graphics_outside,
-            "all_checked": pointers.checked,
-        },
-        "issues": layout.issues().iter().map(|issue| issue.describe()).collect::<Vec<_>>(),
+        "issues": [],
     })
 }
 
-/// Every recovered entry, with the resource record of the ones that hold a
-/// resource.
-fn entry_list_json(index: &Index) -> Vec<Value> {
-    index
-        .entries
-        .iter()
-        .map(|entry| {
-            let mut value = json!({
-                "id": id(entry.offset),
-                "offset": entry.offset,
-                "kind": entry.kind.name(),
-                "extension": entry.kind.extension(),
-                "extension_synthetic": entry.kind.extension_is_synthetic(),
-                "status": entry.status.name(),
-                "size": entry.len,
-                "compressed_size": entry.stored_len,
-                "streams": entry.stream_count(),
-            });
-            if let Some(resource) = index.resource_at(entry.offset) {
-                value["resource"] = resource_json(index, resource);
-            }
-            value
-        })
-        .collect()
-}
-
-/// The bytes inside the data area that no stream or raw resource page accounts
-/// for.
-fn region_list_json(index: &Index) -> Vec<Value> {
-    index
-        .regions
-        .iter()
-        .map(|region| {
-            json!({
-                "id": id(region.offset),
-                "offset": region.offset,
-                "size": region.len,
-            })
-        })
-        .collect()
-}
-
-fn write_entry_list(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out)?;
-    writeln!(
-        out,
-        "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-        "id", "kind", "status", "size", "compressed", "streams"
-    )?;
-    for entry in &index.entries {
-        writeln!(
-            out,
-            "{:<12} {:<10} {:<11} {:>12} {:>12} {:>7}",
-            id(entry.offset),
-            entry.kind.name(),
-            entry.status.name(),
-            entry.len,
-            entry.stored_len,
-            entry.stream_count()
-        )?;
-    }
-    Ok(())
-}
-
-fn write_region_list(index: &Index, out: &mut impl Write) -> io::Result<()> {
-    writeln!(out)?;
-    writeln!(out, "{:<12} {:>12}", "id", "unrecovered")?;
-    for region in &index.regions {
-        writeln!(out, "{:<12} {:>12}", id(region.offset), region.len)?;
-    }
-    Ok(())
-}
-
+#[allow(clippy::too_many_arguments)]
 fn resource(
     path: &Path,
-    offset: u64,
-    no_cache: bool,
+    id_value: Option<u64>,
+    row: Option<u32>,
+    executable: Option<&Path>,
     drawable: bool,
     dictionary: bool,
     record: Option<u32>,
     json: bool,
 ) -> Result<(), String> {
-    let (index, _) = index(path, no_cache)?;
-    let resource = index
-        .resource_at(offset)
-        .or_else(|| index.page_at(offset).map(|(resource, ..)| resource))
-        .ok_or_else(|| format!("no resource or resource page has the id {}", id(offset)))?;
+    let opened = native::open_metadata(path, MAX_METADATA, executable)?;
+    let entry = if let Some(row) = row {
+        opened
+            .metadata
+            .entry(row)
+            .map_err(|err| format!("row {row}: {err}"))?
+    } else {
+        let id_value = id_value.expect("clap requires an id when no row is given");
+        find_resource(&opened.metadata, id_value)
+            .ok_or_else(|| format!("no native row has a payload at {}", id(id_value)))?
+    };
+    let row = entry.row;
+    let table = opened
+        .metadata
+        .chunk_table(row)
+        .map_err(|err| format!("row {row}: {err}"))?
+        .ok_or_else(|| format!("row {row} has no chunk table, so it is not a resource"))?;
+    let bytes = read_row(path, &opened, &entry)?;
+    let split = lforge_rage9::rpf::resource::page_split(
+        &mut Cursor::new(bytes.as_slice()),
+        bytes.len() as u64,
+        &table,
+        lforge_rage9::rpf::RESOURCE_SYSTEM_LIMIT,
+    )
+    .map_err(|err| format!("row {row} does not split into resource pages: {err}"))?;
+    let system_len = usize::try_from(split.system_len)
+        .map_err(|_| format!("row {row} declares a system segment this build cannot address"))?;
+    if system_len > bytes.len() {
+        return Err(format!(
+            "row {row} decoded to {} bytes, shorter than the {system_len} byte system segment",
+            bytes.len()
+        ));
+    }
+    let (system, graphics) = bytes.split_at(system_len);
+    let map_offset = lforge_rage9::resource::page_map_offset(system)
+        .ok_or_else(|| format!("row {row} has no page-map pointer in its system segment"))?;
+    let map = lforge_rage9::resource::PageMap::parse(
+        map_offset,
+        &system[usize::try_from(map_offset).map_err(|_| {
+            format!("row {row} declares a page-map offset this build cannot address")
+        })?..],
+    )
+    .map_err(|err| {
+        format!(
+            "row {row}: the page map at {map_offset:#x}: {}",
+            err.describe()
+        )
+    })?;
     let drawable = if drawable {
-        Some(inspect_drawable(path, &index, resource)?)
+        Some(inspect_drawable(system, graphics)?)
     } else {
         None
     };
     let dictionary = if dictionary {
-        let (system, graphics) = reconstruct_segments(path, &index, resource)?;
         Some(
             lforge_core::dictionary::report(
-                &system,
+                system,
                 graphics.len() as u64,
                 record,
                 lforge_core::dictionary::DEFAULT_RECORD_SAMPLE,
@@ -1098,7 +819,13 @@ fn resource(
     } else {
         None
     };
-    let mut report = resource_json(&index, resource);
+    let payload_offset = entry
+        .location
+        .as_ref()
+        .ok()
+        .and_then(|location| location.as_ref())
+        .map_or(0, |location| location.payload_offset);
+    let mut report = resource_json(&entry, &table, split, map);
     if let Some(drawable_report) = &drawable {
         report
             .as_object_mut()
@@ -1112,7 +839,7 @@ fn resource(
             .insert("dictionary".into(), dictionary_report.clone());
     }
     if json {
-        let mut value = json!({ "id": id(resource.offset), "offset": resource.offset });
+        let mut value = json!({ "id": id(payload_offset), "offset": payload_offset });
         value
             .as_object_mut()
             .expect("object")
@@ -1124,75 +851,30 @@ fn resource(
         return Ok(());
     }
 
-    let layout = &resource.layout;
-    let segment = |segment: Segment| {
-        let pages = layout.segment_pages(segment).count();
-        format!(
-            "{} bytes in {pages} {}",
-            layout.segment_len(segment),
-            if pages == 1 { "page" } else { "pages" }
-        )
-    };
-    println!("resource:    {}", id(resource.offset));
-    println!("status:      {}", resource.status().name());
-    println!("transport:   {TRANSPORT_NOTE}");
-    println!("system:      {}", segment(Segment::System));
-    println!("graphics:    {}", segment(Segment::Graphics));
-    match layout.page_map {
-        Ok(map) => println!(
-            "page map:    at {:#x}, declares {} system and {} graphics pages",
-            map.offset, map.system_pages, map.graphics_pages
-        ),
-        Err(err) => println!("page map:    {}", err.describe()),
-    }
-    if let Some(tag) = layout.tag {
-        println!("tag:         0DRP {tag:#04x}");
-    }
-    let pointers = layout.pointers;
+    println!("resource:    {}", id(payload_offset));
+    println!("row:         {row}");
+    println!("status:      complete");
+    println!("system:      {} bytes", split.system_len);
+    println!("graphics:    {} bytes", split.graphics_len);
     println!(
-        "pointers:    {} system, {} graphics; {} and {} outside{}",
-        pointers.system,
-        pointers.graphics,
-        pointers.system_outside,
-        pointers.graphics_outside,
-        if pointers.checked {
-            ""
-        } else {
-            " (not all checked)"
-        }
+        "page map:    at {:#x}, declares {} system and {} graphics pages",
+        map.offset, map.system_pages, map.graphics_pages
     );
     println!();
     println!(
-        "{:<12} {:<9} {:<8} {:>12} {:>12} {:>7}",
-        "page", "segment", "storage", "size", "compressed", "streams"
+        "{:<8} {:<9} {:>12} {:>12} {:>7}",
+        "page", "segment", "offset", "size", "streams"
     );
-    for (page, streams) in index.resource_pages(resource) {
-        let (offset, stored) = match page.storage {
-            Storage::Raw { offset } => (offset, page.len),
-            Storage::Streams => (
-                streams.first().map_or(resource.offset, |s| s.offset),
-                streams.iter().map(|s| u64::from(s.stored_len)).sum(),
-            ),
-        };
-        println!(
-            "{:<12} {:<9} {:<8} {:>12} {:>12} {:>7}",
-            id(offset),
-            page.segment.name(),
-            page.storage.name(),
-            page.len,
-            stored,
-            page.stream_count
-        );
-    }
-    if let Some(tail) = layout.tail {
-        println!();
-        println!("warning: {}", tail.describe());
-    }
-    let issues = layout.issues();
-    if !issues.is_empty() {
-        println!();
-        for issue in issues {
-            println!("warning: {}", issue.describe());
+    if let Some(pages) = report["pages"].as_array() {
+        for page in pages {
+            println!(
+                "{:<8} {:<9} {:>12} {:>12} {:>7}",
+                page["index"].as_u64().unwrap_or(0),
+                page["segment"].as_str().unwrap_or("-"),
+                id(page["offset"].as_u64().unwrap_or(0)),
+                page["size"].as_u64().unwrap_or(0),
+                page["streams"].as_u64().unwrap_or(0)
+            );
         }
     }
     if let Some(drawable) = &drawable {
@@ -1308,13 +990,4 @@ fn resource(
         }
     }
     Ok(())
-}
-
-/// Piping into `head` closes stdout early; that is not a failure.
-pub(crate) fn ignore_broken_pipe(err: io::Error) -> io::Result<()> {
-    if err.kind() == io::ErrorKind::BrokenPipe {
-        Ok(())
-    } else {
-        Err(err)
-    }
 }
