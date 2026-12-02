@@ -1,8 +1,8 @@
 //! Read-only access to directories and archives.
 //!
 //! A path may continue inside an archive file, and inside archives stored in
-//! it, e.g. `mods\pack.zip\cars\data.rpf\Recovered Entries`. [`list`] and
-//! [`read`] resolve such paths, so callers treat archives like folders.
+//! it, e.g. `mods\pack.zip\cars\data.rpf\data`. [`list`] and [`read`] resolve
+//! such paths, so callers treat archives like folders.
 
 pub mod animation;
 pub mod archive;
@@ -203,7 +203,7 @@ pub fn list_with(path: &Path, access: &Access) -> io::Result<Vec<Entry>> {
 }
 
 /// Explains where the contents of a folder come from, when that is not
-/// obvious, e.g. for entries recovered from an RPF archive.
+/// obvious, e.g. for rows of an RPF9 table of contents.
 #[cfg(test)]
 pub fn describe(path: &Path) -> Option<String> {
     describe_with(path, &Access::none())
@@ -395,7 +395,7 @@ pub fn open_binary_with(path: &Path, access: &Access) -> io::Result<BinaryFile> 
 /// untouched, so no partial final file remains. An existing `dest` is replaced
 /// only after a complete export; the caller is expected to have confirmed the
 /// overwrite through the save dialog. Reuses the archive readers, so native,
-/// scan-recovered and ZIP contents are decoded through their existing paths
+/// RPF9 and ZIP contents are decoded through their existing paths
 /// (see [`archive::export_to`]).
 /// [`export_with`] without an executable.
 #[cfg(test)]
@@ -611,7 +611,6 @@ pub fn format_modified(time: SystemTime) -> String {
 #[cfg(test)]
 mod export_tests {
     use super::*;
-    use crate::files::rpf::tests::{rpf_bytes, zlib};
     use crate::files::toc::tests::{
         Spec, companion_of, deflate, native_rpf, native_rpf_with, spec,
     };
@@ -620,15 +619,6 @@ mod export_tests {
 
     fn no_cancel() -> AtomicBool {
         AtomicBool::new(false)
-    }
-
-    /// The offset-named path of the single recovered entry of an RPF9 archive
-    /// written by `rpf_bytes` with one part, which lands at offset 0x100.
-    fn recovered(archive: &Path, folder: &str, ext: &str) -> PathBuf {
-        archive
-            .join(rpf::RECOVERED)
-            .join(folder)
-            .join(format!("0x{:010X}.{ext}", 0x100))
     }
 
     /// Entries in `dir` that are neither the archive nor the destination: a
@@ -642,15 +632,15 @@ mod export_tests {
     }
 
     #[test]
-    fn exports_a_recovered_entry() {
+    fn exports_a_native_entry() {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("data.rpf");
-        let xml = b"<?xml version=\"1.0\"?><root/>";
-        fs::write(&archive, rpf_bytes(&[zlib(xml)])).unwrap();
+        let payload = b"<?xml version=\"1.0\"?><root/>";
+        fs::write(&archive, native_rpf(&[spec(payload, 0)])).unwrap();
         let dest = temp.path().join("out.xml");
-        let written = export(&recovered(&archive, "XML", "xml"), &dest, &no_cancel()).unwrap();
-        assert_eq!(written, xml.len() as u64);
-        assert_eq!(fs::read(&dest).unwrap(), xml);
+        let written = export(&archive.join("Row 00000"), &dest, &no_cancel()).unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(fs::read(&dest).unwrap(), payload);
     }
 
     #[test]
@@ -663,18 +653,15 @@ mod export_tests {
         export(&native.join("Row 00000"), &dest, &no_cancel()).unwrap();
         assert_eq!(fs::read(&dest).unwrap(), b"stored payload");
 
-        // A recovered entry of an RPF9 archive stored inside a ZIP.
-        let xml = b"<?xml version=\"1.0\"?><nested/>";
+        // A native RPF9 archive stored inside a ZIP.
+        let nested_payload = b"<?xml version=\"1.0\"?><nested/>";
         let outer = temp.path().join("outer.zip");
-        fs::write(
-            &outer,
-            zip_bytes(&[("inner.rpf", &rpf_bytes(&[zlib(xml)]))]),
-        )
-        .unwrap();
-        let entry = recovered(&outer.join("inner.rpf"), "XML", "xml");
+        let inner = native_rpf(&[spec(nested_payload, 0)]);
+        fs::write(&outer, zip_bytes(&[("inner.rpf", &inner)])).unwrap();
+        let entry = outer.join("inner.rpf").join("Row 00000");
         let nested = temp.path().join("nested.xml");
         export(&entry, &nested, &no_cancel()).unwrap();
-        assert_eq!(fs::read(&nested).unwrap(), xml);
+        assert_eq!(fs::read(&nested).unwrap(), nested_payload);
     }
 
     #[test]

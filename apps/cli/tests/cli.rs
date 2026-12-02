@@ -120,7 +120,6 @@ fn command_and_option_descriptions_read_in_one_voice() {
         "\n  ls       list entries",
         "\n  inspect  inspect the decoded",
         "--exe <PATH>        a local GTA VI executable",
-        "--no-cache          neither read nor write",
     ] {
         assert!(
             archive.contains(line),
@@ -236,17 +235,16 @@ fn the_archive_operations_accept_an_invocation_without_an_executable() {
 }
 
 #[test]
-fn an_unusable_executable_falls_back_to_recovery() {
-    // A syntactically valid --exe that is not a readable executable is a
-    // recovery reason, not a usage error.
+fn an_unusable_executable_is_ignored_for_an_unprocessed_table() {
+    // A syntactically valid --exe that cannot be read does not block a table
+    // that needs no processing.
     let temp = tempfile::tempdir().unwrap();
     let exe = temp.path().join("not-an-exe.bin");
     std::fs::write(&exe, b"not an executable").unwrap();
-    let payload = common::zlib(b"<?xml version=\"1.0\"?><root/>");
     let archive = common::write_archive(
         temp.path(),
-        "fallback.rpf",
-        &common::assemble(&[common::spec(&payload)], &[]),
+        "plain.rpf",
+        &common::assemble(&[common::spec(b"<?xml version=\"1.0\"?><root/>")], &[]),
     );
     let output = lforge(&[
         "archive",
@@ -254,17 +252,17 @@ fn an_unusable_executable_falls_back_to_recovery() {
         archive.to_str().unwrap(),
         "--exe",
         exe.to_str().unwrap(),
-        "--no-cache",
         "--json",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(document["access"]["mode"], "recovery");
-    assert_eq!(
-        document["access"]["fallback"]["kind"],
-        "executable_unusable"
+    assert_eq!(document["access"]["mode"], "native");
+    assert!(
+        document["entries"][0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("!unidentified")
     );
-    assert_eq!(document["entries"][0]["provenance"], "recovered");
 }
 
 #[test]

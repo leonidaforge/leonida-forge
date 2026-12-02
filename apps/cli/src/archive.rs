@@ -1,10 +1,9 @@
 //! `lforge archive`: the public archive command group.
 //!
-//! Every subcommand shares one access strategy, owned by the group's optional
-//! `--exe` argument. With a usable executable the native table of contents is
-//! resolved and authenticated first; without one, or when that resolution
-//! fails, entries are recovered from the data area. The commands differ only
-//! in what they do with the entries they find.
+//! Every subcommand reads the archive's own table of contents, owned by the
+//! group's optional `--exe` argument. An unencrypted table is decoded directly;
+//! a processed table is authenticated with the executable that produced it.
+//! The commands differ only in what they do with the entries they find.
 //!
 //! Canonical paths are the entry identities everywhere: in listings, in search
 //! results, in diagnostics, and as the address every other command accepts.
@@ -13,9 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use clap::{Args, Subcommand};
-use lforge_core::access::{
-    self, Archive, ArchiveEntry, Authentication, Mode, NestedLimits, PayloadSource, Provenance,
-};
+use lforge_core::access::{self, Archive, ArchiveEntry, Authentication, NestedLimits};
 use lforge_core::resource::{self, ResourcePath};
 use serde_json::{Value, json};
 
@@ -24,15 +21,15 @@ use crate::context::Context;
 use crate::output::{self, Target};
 
 /// The schema of an `archive info` document.
-const INFO_SCHEMA: &str = "leonida-forge.archive-info/2";
+const INFO_SCHEMA: &str = "leonida-forge.archive-info/3";
 /// The schema of an `archive ls` document.
-const LIST_SCHEMA: &str = "leonida-forge.archive-list/2";
+const LIST_SCHEMA: &str = "leonida-forge.archive-list/3";
 /// The schema of an `archive search` document.
-const SEARCH_SCHEMA: &str = "leonida-forge.archive-search/2";
+const SEARCH_SCHEMA: &str = "leonida-forge.archive-search/3";
 /// The schema of an `archive inspect` document.
-const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/2";
+const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/3";
 /// The schema of an `archive extract` report.
-const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/2";
+const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/3";
 
 /// The largest payload one extraction writes.
 const MAX_OUTPUT: u64 = output::MAX_OUTPUT;
@@ -41,27 +38,19 @@ const MAX_INSPECT: u64 = 512 * 1024 * 1024;
 /// The most nested archives one traversal opens.
 const MAX_NESTED_ARCHIVES: usize = 4096;
 
-/// Why recovery cannot be treated as a complete inventory.
-const RECOVERY_LIMITATION: &str = "recovery reads the archive's data area, so it cannot find every \
-     original entry; it does not establish authenticity";
-
 /// The options the whole archive group shares.
 ///
 /// The executable belongs to the group, not to an individual subcommand, so
 /// every archive operation is configured the same way.
 #[derive(Args)]
 pub struct GroupOptions {
-    /// A local GTA VI executable. When supplied, the native table of contents
-    /// is resolved and authenticated before any recovery is attempted.
+    /// A local GTA VI executable. A processed table of contents requires it.
     #[arg(long, global = true, value_name = "PATH")]
     pub exe: Option<PathBuf>,
     /// The directory in which a bare archive file name in a canonical path is
     /// found
     #[arg(long, global = true, value_name = "DIR")]
     pub root: Option<PathBuf>,
-    /// Neither read nor write the recovery index cache
-    #[arg(long, global = true)]
-    pub no_cache: bool,
     /// A name table or LUT used to resolve entry names. Repeatable
     #[arg(long = "name-file", global = true, value_name = "FILE")]
     pub name_files: Vec<PathBuf>,
@@ -69,7 +58,7 @@ pub struct GroupOptions {
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Show an archive's format, size and access mode, or one entry's metadata
+    /// Show an archive's format, size and authentication, or one entry's metadata
     Info {
         /// An archive file, or a canonical entry path
         path: String,
@@ -195,11 +184,7 @@ pub enum Command {
 }
 
 pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
-    let context = Context::new(
-        options.exe.as_deref(),
-        options.root.as_deref(),
-        options.no_cache,
-    )?;
+    let context = Context::new(options.exe.as_deref(), options.root.as_deref())?;
     let names = &options.name_files;
     match command {
         Command::Info { path, json } => info(&context, names, &path, json),
@@ -273,30 +258,20 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
     }
 }
 
-/// The access block every document carries. It states how entries were found,
-/// whether the native metadata authenticated, and why recovery was used.
+/// The access block every document carries. It states which table of contents
+/// was read and whether its processing was authenticated.
 fn access_json(archive: &Archive) -> Value {
-    let mut value = json!({
-        "mode": archive.mode().code(),
-        "access": archive.mode().text(),
-        "authenticated": matches!(archive.authentication(), Some(Authentication::Authenticated(_))),
-    });
-    if let Some(authentication) = archive.authentication() {
-        value["authentication"] = crate::rows::authentication_json(authentication);
-    }
-    if let Some(fallback) = archive.fallback() {
-        value["fallback"] = json!({
-            "kind": fallback.kind.code(),
-            "reason": fallback.kind.text(),
-            "detail": fallback.reason,
-        });
-        value["limitations"] = json!([RECOVERY_LIMITATION]);
-    }
-    value
+    let authentication = archive.authentication();
+    json!({
+        "mode": "native",
+        "access": "Native TOC",
+        "authenticated": matches!(authentication, Authentication::Authenticated(_)),
+        "authentication": crate::rows::authentication_json(authentication),
+    })
 }
 
-/// One entry, in whichever mode found it. The canonical path is the identity;
-/// the row index and the archive offset are diagnostic metadata only.
+/// One entry. The canonical path is the identity; the row index is diagnostic
+/// metadata only.
 fn entry_json(path: &ResourcePath, entry: &ArchiveEntry) -> Value {
     let mut value = json!({
         "path": path.display(),
@@ -305,18 +280,13 @@ fn entry_json(path: &ResourcePath, entry: &ArchiveEntry) -> Value {
         "hash": entry.key.map(|key| key.canonical()),
         "type_id": entry.type_id,
         "extension": entry.extension,
-        "provenance": entry.provenance.code(),
-        "authenticated": entry.provenance.authenticated(),
         "size": {
             "logical": entry.logical_size,
             "stored": entry.stored_size,
         },
         "readable": entry.readable(),
         "readability": entry.readability.state,
-        "completeness": entry.completeness.map(|complete| complete.code()),
-        "kind": entry.kind,
         "row": entry.row,
-        "offset": entry.offset,
     });
     if let Some(reason) = &entry.readability.reason {
         value["readability_reason"] = json!(reason);
@@ -331,9 +301,7 @@ fn info(context: &Context, names: &[PathBuf], text: &str, json: bool) -> Result<
     let (_, components) = resource::split_canonical(text)
         .ok_or_else(|| CliError::failure(format!("'{text}' is not a canonical path")))?;
     if components.is_empty() {
-        // Archive-level information is cheap: a recovery scan is not spent just
-        // to report that recovery is the access mode.
-        let archive = context.open_named(text, true)?;
+        let archive = context.open_named(text)?;
         return archive_info(&archive, json);
     }
     let resolved = context.resolve(text, names).map_err(unresolved_error)?;
@@ -364,10 +332,6 @@ fn info(context: &Context, names: &[PathBuf], text: &str, json: bool) -> Result<
         "extension:    {}",
         entry.extension.as_deref().unwrap_or("-")
     );
-    println!("provenance:   {}", entry.provenance.code());
-    if let Some(complete) = entry.completeness {
-        println!("completeness: {}", complete.code());
-    }
     println!("logical size: {}", size_text(entry.logical_size));
     println!("stored size:  {}", size_text(entry.stored_size));
     println!(
@@ -386,40 +350,25 @@ fn info(context: &Context, names: &[PathBuf], text: &str, json: bool) -> Result<
 fn archive_info(archive: &Archive, json: bool) -> Result<(), CliError> {
     let path = archive.path.archive_display();
     let size = archive.source().len();
-    let entries = archive
-        .native()
-        .map(|opened| opened.metadata.rows() as usize)
-        .or_else(|| archive.recovery().map(|index| index.entries.len()));
+    let entries = archive.native().metadata.rows() as usize;
     if json {
-        let mut document = json!({
+        let document = json!({
             "schema": INFO_SCHEMA,
             "archive": path,
             "format": "RPF9",
             "size": size,
             "access": access_json(archive),
+            "entries": entries,
         });
-        if let Some(entries) = entries {
-            document["entries"] = json!(entries);
-        }
         print_json(&document)?;
         return Ok(());
     }
     println!("archive:      {path}");
     println!("format:       RPF9");
     println!("size:         {size} bytes");
-    println!("access:       {}", archive.mode().text());
-    if let Some(authentication) = archive.authentication() {
-        println!("authentication: {}", authentication.status());
-    }
-    if let Some(fallback) = archive.fallback() {
-        println!("reason:       {}", fallback.kind.text());
-        println!("detail:       {}", fallback.reason);
-        println!("note:         {RECOVERY_LIMITATION}");
-    }
-    match entries {
-        Some(entries) => println!("entries:      {entries}"),
-        None => println!("entries:      not enumerated"),
-    }
+    println!("access:       Native TOC");
+    println!("authentication: {}", archive.authentication().status());
+    println!("entries:      {entries}");
     Ok(())
 }
 
@@ -435,7 +384,6 @@ struct Row {
     entry: ArchiveEntry,
     depth: usize,
     archive: String,
-    mode: Mode,
 }
 
 /// A traversal's side effects: entries that could not be entered, and whether
@@ -469,11 +417,7 @@ fn ls(
     };
     // A path that names an archive selects what is inside it, not the entry
     // that stores it.
-    if selection.single
-        && entries.first().is_some_and(|entry| {
-            entry.is_archive_type() || entry.provenance == Provenance::Recovered
-        })
-    {
+    if selection.single && entries.first().is_some_and(ArchiveEntry::is_archive_type) {
         let entry = entries.first().expect("one entry").clone();
         let (child, _) = context.open_child(&archive, &entry, NestedLimits::default())?;
         base = child.path.archive_display();
@@ -525,16 +469,12 @@ fn ls(
         return Ok(());
     }
     println!("archive:  {base}");
-    println!("access:   {}", archive.mode().text());
-    if let Some(fallback) = archive.fallback() {
-        println!("reason:   {}", fallback.kind.text());
-    }
+    println!("access:   Native TOC");
     println!();
     for row in &shown {
         let extension = row.entry.extension.as_deref().unwrap_or("-");
         println!(
-            "{:<8} {:<9} {:<6} {:>12}  {}",
-            row.entry.provenance.code(),
+            "{:<9} {:<6} {:>12}  {}",
             row.entry
                 .type_id
                 .map_or("".to_string(), |id| id.to_string()),
@@ -545,9 +485,6 @@ fn ls(
     }
     println!();
     println!("showing {} of {} entries", shown.len(), total);
-    if archive.mode() == Mode::Recovery {
-        println!("note: {RECOVERY_LIMITATION}");
-    }
     for skipped in &traversal.skipped {
         println!("skipped: {skipped}");
     }
@@ -570,14 +507,12 @@ fn descend(
 ) {
     for entry in entries {
         let path = archive.entry_path(&entry);
-        let enterable = depth_left > 0
-            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        let enterable = depth_left > 0 && entry.is_archive_type();
         traversal.rows.push(Row {
             path,
             entry: entry.clone(),
             depth,
             archive: archive.path.archive_display(),
-            mode: archive.mode(),
         });
         if !enterable {
             continue;
@@ -709,7 +644,6 @@ fn search(
             target.display()
         )));
     }
-    let single = target.is_file();
     let (archives, walk_truncated) = access::collect_archives(
         target,
         access::ScanLimits {
@@ -722,9 +656,8 @@ fn search(
     let mut skipped: Vec<String> = Vec::new();
     let mut truncated = walk_truncated;
     let mut opened = 0usize;
-    let mut complete = true;
     for file in &archives {
-        let archive = match context.open(file, false) {
+        let archive = match context.open(file) {
             Ok(archive) => archive,
             Err(reason) => {
                 skipped.push(format!("{}: {reason}", file.display()));
@@ -732,7 +665,6 @@ fn search(
             }
         };
         opened += 1;
-        complete &= archive.mode() == Mode::Native;
         let tables = match context.tables(archive.origin(), names) {
             Ok(tables) => tables,
             Err(reason) => {
@@ -769,15 +701,13 @@ fn search(
                 let mut value = entry_json(&row.path, &row.entry);
                 value["archive"] = json!(row.archive);
                 value["depth"] = json!(row.depth);
-                value["archive_mode"] = json!(row.mode.code());
                 value
             })
             .collect();
-        let mut document = json!({
+        let document = json!({
             "schema": SEARCH_SCHEMA,
             "root": target.display().to_string(),
             "archives": opened,
-            "complete_enumeration": complete,
             "matched": total,
             "offset": offset,
             "limit": limit,
@@ -786,9 +716,6 @@ fn search(
             "skipped": skipped,
             "entries": entries,
         });
-        if !complete {
-            document["limitations"] = json!([RECOVERY_LIMITATION]);
-        }
         print_json(&document)?;
         return Ok(());
     }
@@ -801,8 +728,7 @@ fn search(
     );
     for row in &shown {
         println!(
-            "{:<9} {:<6} {:>12}  {}",
-            row.entry.provenance.code(),
+            "{:<6} {:>12}  {}",
             row.entry.extension.as_deref().unwrap_or("-"),
             size_text(row.entry.logical_size),
             row.path.display()
@@ -811,20 +737,8 @@ fn search(
     for skipped in &skipped {
         println!("skipped: {skipped}");
     }
-    if !complete {
-        println!("note: {RECOVERY_LIMITATION}");
-        if total == 0 {
-            println!(
-                "note: a recovery-based search found no match, which does not establish that the \
-                 archive has no matching entry"
-            );
-        }
-    }
     if truncated {
         println!("stopped: a traversal limit was reached");
-    }
-    if single {
-        // The root is a file, so the archive count above is the file itself.
     }
     Ok(())
 }
@@ -880,7 +794,6 @@ impl Scratch {
 /// What one entry's inspection found.
 struct Inspected {
     bytes: u64,
-    payload: PayloadSource,
     report: lforge_core::inspect::Report,
 }
 
@@ -890,7 +803,6 @@ impl Inspected {
         json!({
             "representation": representation,
             "bytes": self.bytes,
-            "payload": payload_json(&self.payload),
             "format": self.report.format.map(|format| format.json()),
             "structure": self.report.structure,
             "failure": self.report.failure.as_ref().map(|failure| json!({
@@ -899,15 +811,6 @@ impl Inspected {
             })),
         })
     }
-}
-
-/// Which layer produced the bytes, for the documents that report it.
-fn payload_json(payload: &PayloadSource) -> Value {
-    let mut value = json!({ "source": payload.code() });
-    if let Some(failure) = payload.native_failure() {
-        value["native_failure"] = json!(failure);
-    }
-    value
 }
 
 /// Decodes one entry into `scratch` and inspects it there. The scratch file is
@@ -927,12 +830,12 @@ fn inspect_entry(
     file.seek(SeekFrom::Start(0))
         .map_err(|err| err.to_string())?;
     file.set_len(0).map_err(|err| err.to_string())?;
-    let (written, payload) = if raw {
-        let bytes = archive.write_raw(entry, file, MAX_INSPECT, &cancel)?;
-        (bytes, PayloadSource::Native)
+    let written = if raw {
+        archive.write_raw(entry, file, MAX_INSPECT, &cancel)?
     } else {
-        let content = archive.write_entry(entry, file, MAX_INSPECT, &cancel)?;
-        (content.bytes, content.payload)
+        archive
+            .write_entry(entry, file, MAX_INSPECT, &cancel)?
+            .bytes
     };
     file.seek(SeekFrom::Start(0))
         .map_err(|err| err.to_string())?;
@@ -945,7 +848,6 @@ fn inspect_entry(
     let report = lforge_core::inspect::inspect(file, written, &options, &cancel)?;
     Ok(Inspected {
         bytes: written,
-        payload,
         report,
     })
 }
@@ -1012,8 +914,7 @@ fn inspect_entries(
             archive: archive.path.archive_display(),
             result,
         });
-        let enterable = depth_left > 0
-            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        let enterable = depth_left > 0 && entry.is_archive_type();
         if !enterable {
             continue;
         }
@@ -1141,7 +1042,7 @@ fn inspect(
                 value
             })
             .collect();
-        let mut document = json!({
+        let document = json!({
             "schema": INSPECT_SCHEMA,
             "archive": archive.path.archive_display(),
             "access": access_json(&archive),
@@ -1154,14 +1055,11 @@ fn inspect(
             "skipped": inspection.skipped,
             "entries": entries,
         });
-        if archive.mode() == Mode::Recovery {
-            document["limitations"] = json!([RECOVERY_LIMITATION]);
-        }
         print_json(&document)?;
-        return finish_inspection(&inspection, &archive, false);
+        return finish_inspection(&inspection);
     }
     println!("archive:  {}", archive.path.archive_display());
-    println!("access:   {}", archive.mode().text());
+    println!("access:   Native TOC");
     println!();
     for row in &inspection.rows {
         match &row.result {
@@ -1172,20 +1070,13 @@ fn inspect(
                     .map(|format| format!("{} ({})", format.name, format.support))
                     .unwrap_or_else(|| "unrecognised".to_string());
                 println!(
-                    "{:<9} {:>10}  {:<26}  {}",
-                    row.entry.provenance.code(),
+                    "{:>10}  {:<26}  {}",
                     inspected.bytes,
                     format,
                     row.path.display()
                 );
             }
-            Err(_) => println!(
-                "{:<9} {:>10}  {:<26}  {}",
-                row.entry.provenance.code(),
-                "-",
-                "failed",
-                row.path.display()
-            ),
+            Err(_) => println!("{:>10}  {:<26}  {}", "-", "failed", row.path.display()),
         }
         if let Err(reason) = &row.result {
             println!("          {reason}");
@@ -1203,23 +1094,16 @@ fn inspect(
     for skipped in &inspection.skipped {
         println!("skipped: {skipped}");
     }
-    finish_inspection(&inspection, &archive, true)
+    finish_inspection(&inspection)
 }
 
 /// The exit status a recursive inspection reports: a run that inspected
 /// nothing but reported failures failed, and a run that inspected some entries
 /// and failed others is partial. A run whose every failure is a content this
 /// build recognises but does not decode is unsupported instead.
-fn finish_inspection(
-    inspection: &Inspection,
-    archive: &Archive,
-    text: bool,
-) -> Result<(), CliError> {
+fn finish_inspection(inspection: &Inspection) -> Result<(), CliError> {
     let inspected = inspection.inspected();
     let failed = inspection.rows.len() - inspected;
-    if text && archive.mode() == Mode::Recovery {
-        println!("note: {RECOVERY_LIMITATION}");
-    }
     if failed == 0 {
         return Ok(());
     }
@@ -1263,11 +1147,6 @@ fn print_inspection_text(
         "extension:      {}",
         entry.extension.as_deref().unwrap_or("-")
     );
-    println!("provenance:     {}", entry.provenance.code());
-    println!("payload:        {}", inspected.payload.code());
-    if let Some(failure) = inspected.payload.native_failure() {
-        println!("native failure: {failure}");
-    }
     println!("representation: {representation}");
     println!("bytes:          {}", inspected.bytes);
     match inspected.report.format {
@@ -1433,11 +1312,7 @@ impl ExtractReport {
         if self.first_error.is_none() {
             self.first_error = Some(reason.clone());
         }
-        self.entries.push(json!({
-            "path": path,
-            "provenance": entry.provenance.code(),
-            "error": reason,
-        }));
+        self.entries.push(json!({ "path": path, "error": reason }));
     }
 
     /// A failure that belongs to no single entry, such as a child archive that
@@ -1481,10 +1356,8 @@ fn extract_entries(
     for entry in entries {
         let path = archive.entry_path(&entry);
         let components = path.components();
-        let fallback = format!("recovered-0x{:010X}", entry.offset.unwrap_or_default());
-        let enterable = recursive
-            && depth < depth_limit
-            && (entry.is_archive_type() || entry.provenance == Provenance::Recovered);
+        let fallback = entry.id.file_label();
+        let enterable = recursive && depth < depth_limit && entry.is_archive_type();
         if enterable {
             if *opened >= MAX_NESTED_ARCHIVES {
                 report.truncated = true;
@@ -1501,8 +1374,8 @@ fn extract_entries(
                             }
                         };
                         if child_entries.is_empty() {
-                            // An archive with no recovered entry still leaves
-                            // the directory that stands for it.
+                            // An archive with no entry still leaves the
+                            // directory that stands for it.
                             if let Err(reason) = target.directory_for(&components, &fallback) {
                                 report.fail(&entry, &path.display(), reason);
                                 continue;
@@ -1510,7 +1383,6 @@ fn extract_entries(
                             report.written += 1;
                             report.entries.push(json!({
                                 "path": path.display(),
-                                "provenance": entry.provenance.code(),
                                 "output": target
                                     .directory_for(&components, &fallback)
                                     .map(|directory| directory.display().to_string())
@@ -1543,30 +1415,24 @@ fn extract_entries(
         match target.path_for(&components, &fallback) {
             Ok(destination) => {
                 let cancel = AtomicBool::new(false);
-                let mut payload = PayloadSource::Native;
                 let written = output::write_file(&destination, overwrite, |writer| {
                     if raw {
                         archive.write_raw(&entry, writer, MAX_OUTPUT, &cancel)
                     } else {
-                        let content = archive.write_entry(&entry, writer, MAX_OUTPUT, &cancel)?;
-                        payload = content.payload;
-                        Ok(content.bytes)
+                        archive
+                            .write_entry(&entry, writer, MAX_OUTPUT, &cancel)
+                            .map(|content| content.bytes)
                     }
                 });
                 match written {
                     Ok(bytes) => {
                         report.written += 1;
-                        let mut entry_doc = json!({
+                        report.entries.push(json!({
                             "path": path.display(),
-                            "provenance": entry.provenance.code(),
                             "output": destination.display().to_string(),
                             "bytes": bytes,
                             "representation": if raw { "stored" } else { "decoded" },
-                        });
-                        if !raw {
-                            entry_doc["payload"] = payload_json(&payload);
-                        }
-                        report.entries.push(entry_doc);
+                        }));
                     }
                     Err(reason) => {
                         report.fail(&entry, &path.display(), reason);

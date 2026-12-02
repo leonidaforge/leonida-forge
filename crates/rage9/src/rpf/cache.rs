@@ -12,7 +12,8 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
-use super::{Error, HEADER_LEN, Header, Index, Kind, Progress, Region, Resource, Stream, scan};
+use super::scan::scan;
+use super::{Error, HEADER_LEN, Header, Index, Kind, Progress, Region, Resource, Stream};
 use crate::resource::{Issue, Layout, Page, PageMap, PageMapError, Pointers, Segment, Storage};
 
 const MAGIC: &[u8; 8] = b"LFRPFIDX";
@@ -474,6 +475,7 @@ fn decode(bytes: &[u8], key: &CacheKey, archive_len: u64) -> Option<Index> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rpf::scan::scan;
     use crate::rpf::tests::{add_resource, archive, system_data, zlib};
 
     /// Bytes before the RPF header in a cache file for `key`.
@@ -591,13 +593,13 @@ mod tests {
     fn keyed_indexes_are_kept_apart_and_follow_their_version() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join("cache");
-        let one = crate::rpf::scan(
+        let one = scan(
             std::io::Cursor::new(archive(&[zlib(b"one")])),
             &Progress::default(),
             &AtomicBool::new(false),
         )
         .unwrap();
-        let two = crate::rpf::scan(
+        let two = scan(
             std::io::Cursor::new(archive(&[zlib(b"two"), zlib(b"three")])),
             &Progress::default(),
             &AtomicBool::new(false),

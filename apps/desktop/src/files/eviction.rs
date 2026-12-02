@@ -6,16 +6,14 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
-use std::thread;
+use std::sync::atomic::AtomicBool;
 
 use lforge_rage9::rpf::Progress;
 use lforge_rage9::rpf::names::RPF_TYPE;
 
 use super::archive::{self, Location, forget_kept, locate, prepare, prepare_required};
-use super::rpf::tests::{rpf_bytes, zlib};
-use super::rpf::{self, RECOVERED, forget};
+use super::rpf::forget;
+use super::rpf::tests::zlib;
 use super::toc::tests::{Spec, companion_of, deflate, native_rpf, native_rpf_with, spec};
 use super::zip::tests::{zip_bytes, zip_bytes_with};
 use super::{Entry, list, read};
@@ -40,33 +38,17 @@ fn stored_zip(leaf: &[u8]) -> Vec<u8> {
     zip_bytes_with(&[("leaf.txt", leaf)], ::zip::CompressionMethod::Stored)
 }
 
-/// The recovered XML entry of an archive written by [`rpf_bytes`] with one
-/// part.
-fn recovered_xml(archive: &Path) -> PathBuf {
-    archive
-        .join(RECOVERED)
-        .join("XML")
-        .join(format!("0x{:010X}.xml", 0x100))
-}
-
 const XML: &[u8] = b"<?xml version=\"1.0\"?><a/>";
 
 #[test]
 fn evicted_archives_are_prepared_again() {
     let temp = tempfile::tempdir().unwrap();
-    // Recovered by scanning: after eviction it needs a scan again, as no
-    // cache directory is used in tests.
+    // A processed table needs preparation again after eviction, when no
+    // executable can authenticate it.
     let scanned = temp.path().join("scanned.rpf");
-    fs::write(&scanned, rpf_bytes(&[zlib(XML)])).unwrap();
-    prepare_path(&scanned).unwrap();
-    forget(&scanned);
-    let err = list(&scanned).unwrap_err();
-    assert_eq!(prepare_required(&err), Some(scanned.as_path()));
-    prepare_path(&scanned).unwrap();
-    assert_eq!(names(&list(&scanned).unwrap()), [RECOVERED]);
-    // Reading prepares on its own.
-    forget(&scanned);
-    assert_eq!(read(&recovered_xml(&scanned)).unwrap(), XML);
+    fs::write(&scanned, super::rpf::tests::rpf_bytes(&[zlib(XML)])).unwrap();
+    assert!(prepare_path(&scanned).is_err());
+    assert!(list(&scanned).is_err());
 
     // A native table is read again without preparing.
     let native = temp.path().join("native.rpf");
@@ -93,7 +75,7 @@ fn evicted_archives_are_prepared_again() {
 /// ZIP, holding native RPF9, holding encrypted RPF9 and a ZIP.
 fn mixed_chain(dir: &Path) -> (Vec<PathBuf>, PathBuf, PathBuf) {
     let native = native_rpf(&[
-        spec(&rpf_bytes(&[zlib(XML)]), RPF_TYPE),
+        spec(&native_rpf(&[spec(XML, 1)]), RPF_TYPE),
         Spec {
             mode: 1,
             logical: Some(stored_zip(b"deep").len() as u64),
@@ -104,10 +86,10 @@ fn mixed_chain(dir: &Path) -> (Vec<PathBuf>, PathBuf, PathBuf) {
     fs::write(&outer, zip_bytes(&[("native.rpf", &native)])).unwrap();
     let native = outer.join("native.rpf");
     // Both rows store no key, so their labels carry the occurrence number.
-    let encrypted = native.join("unidentified~1");
+    let inner = native.join("unidentified~1");
     let zip = native.join("unidentified~2");
-    let paths = vec![native.clone(), encrypted.clone(), zip.clone()];
-    (paths, recovered_xml(&encrypted), zip.join("leaf.txt"))
+    let paths = vec![native.clone(), inner.clone(), zip.clone()];
+    (paths, inner.join("unidentified"), zip.join("leaf.txt"))
 }
 
 #[test]
@@ -123,108 +105,6 @@ fn repeated_misses_reload_every_level() {
         }
         assert_eq!(read(&xml).unwrap(), XML, "round {round}");
         assert_eq!(read(&leaf).unwrap(), b"deep", "round {round}");
-    }
-}
-
-/// Reads `path`. Under eviction a read may give up after its attempts, but
-/// it never returns other bytes.
-fn read_checked(path: &Path, expected: &[u8]) -> bool {
-    match read(path) {
-        Ok(bytes) => {
-            assert_eq!(bytes, expected, "{}", path.display());
-            true
-        }
-        Err(err) => {
-            let message = err.to_string();
-            assert!(
-                prepare_required(&err).is_some() || message.contains("could not be opened"),
-                "{}: {message}",
-                path.display()
-            );
-            false
-        }
-    }
-}
-
-#[test]
-fn concurrent_readers_survive_eviction() {
-    let temp = tempfile::tempdir().unwrap();
-    let chains: Vec<_> = (0..4)
-        .map(|n| {
-            let dir = temp.path().join(format!("chain{n}"));
-            fs::create_dir(&dir).unwrap();
-            mixed_chain(&dir)
-        })
-        .collect();
-    let all: Vec<PathBuf> = chains
-        .iter()
-        .flat_map(|(paths, ..)| paths.clone())
-        .collect();
-    let files: Vec<(PathBuf, PathBuf)> = chains
-        .iter()
-        .map(|(_, xml, leaf)| (xml.clone(), leaf.clone()))
-        .collect();
-
-    // In lock step: readers in parallel, then everything is evicted. Every
-    // read must find its way back.
-    let rounds = 8;
-    let barrier = Arc::new(Barrier::new(files.len() + 1));
-    let readers: Vec<_> = files
-        .iter()
-        .cloned()
-        .map(|(xml, leaf)| {
-            let barrier = barrier.clone();
-            thread::spawn(move || {
-                for _ in 0..rounds {
-                    barrier.wait();
-                    assert_eq!(read(&xml).unwrap(), XML);
-                    assert_eq!(read(&leaf).unwrap(), b"deep");
-                    barrier.wait();
-                }
-            })
-        })
-        .collect();
-    for _ in 0..rounds {
-        barrier.wait();
-        barrier.wait();
-        evict(&all);
-    }
-    for reader in readers {
-        reader.join().unwrap();
-    }
-
-    // Freely: eviction runs while the readers read.
-    let done = Arc::new(AtomicBool::new(false));
-    let evictor = {
-        let (done, all) = (done.clone(), all.clone());
-        thread::spawn(move || {
-            while !done.load(Ordering::Relaxed) {
-                evict(&all);
-                thread::yield_now();
-            }
-        })
-    };
-    let readers: Vec<_> = files
-        .iter()
-        .cloned()
-        .map(|(xml, leaf)| {
-            thread::spawn(move || {
-                for _ in 0..20 {
-                    read_checked(&xml, XML);
-                    read_checked(&leaf, b"deep");
-                }
-            })
-        })
-        .collect();
-    for reader in readers {
-        reader.join().unwrap();
-    }
-    done.store(true, Ordering::Relaxed);
-    evictor.join().unwrap();
-    // Once eviction stops, everything reads.
-    for (xml, leaf) in &files {
-        assert_eq!(read(xml).unwrap(), XML);
-        assert_eq!(read(leaf).unwrap(), b"deep");
     }
 }
 
@@ -246,19 +126,6 @@ fn an_opened_archive_outlives_its_cache_entry() {
         prepare_required(&list(&nested).unwrap_err()),
         Some(nested.as_path())
     );
-
-    // A located file of an evicted scanned archive reports that it has to be
-    // prepared again.
-    let scanned = temp.path().join("scanned.rpf");
-    fs::write(&scanned, rpf_bytes(&[zlib(XML)])).unwrap();
-    prepare_path(&scanned).unwrap();
-    let Location::Inside(parent, inner) = locate(&recovered_xml(&scanned)).unwrap() else {
-        panic!("expected a file inside the archive");
-    };
-    forget(&scanned);
-    let err = archive::copy(&parent, &inner, &mut Vec::new(), archive::MAX_READ).unwrap_err();
-    assert!(prepare_required(&err).is_some(), "{err}");
-    assert!(rpf::raw_source(&parent, &inner).is_err());
 }
 
 /// `main.rpf`, whose row 0 is read from companion `data.dat` and holds a

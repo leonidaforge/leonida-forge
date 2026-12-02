@@ -1,7 +1,7 @@
 # Leonida Forge internal Alpha for Windows x64
 
-This is a recovery-focused Alpha for exploring GTA VI archives. Unpack the ZIP
-and run either executable. Nothing is installed. Windows 11 x64 is the only
+This is an internal Alpha for exploring GTA VI archives. Unpack the ZIP and run
+either executable. Nothing is installed. Windows 11 x64 is the only
 supported target.
 
 ## Contents
@@ -12,8 +12,8 @@ supported target.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
 
 The package contains no game files, no research data and no installer. The
-desktop app writes settings and its archive index under
-`%APPDATA%\Leonida Forge`. It opens game files read-only.
+desktop app writes settings under `%APPDATA%\Leonida Forge`. It opens game
+files read-only.
 
 ## Start
 
@@ -47,17 +47,11 @@ explorer, choose **File > Select Game Executable…** and pick the game's main
 `.exe`. **File > Clear Executable** removes the selection. Only the path is
 stored. The executable and the archive are read only; the executable is not
 copied, and no key state is stored. The metadata signature is checked before
-native entries are listed or exported. When the archive needs no executable, or
-when authentication fails, the explorer offers recovery by scanning instead.
-Payload bytes are not covered by the metadata signature.
+native entries are listed or exported. A processed table without a usable
+executable fails with an actionable error. Payload bytes are not covered by the
+metadata signature.
 
 The CLI takes the same executable with `--exe`.
-
-Recovered entries are named by archive offset. Their original names and folder
-structure are unknown, and the scan does not produce a complete archive
-inventory. Recovered and native entries are never mixed in one list.
-
-This is not full native GTA VI RPF9 support.
 
 ## Features
 
@@ -68,8 +62,6 @@ This is not full native GTA VI RPF9 support.
   type.
 - List an RPF9 archive's own entries after authenticating its table of contents
   against a local game executable.
-- Recover entries from encrypted RPF9 archives and group them by detected kind.
-- Reconstruct RAGE resources from consecutive page streams.
 - Inspect any file as bytes in the Binary Inspector.
 - Export an entry from its context menu or from **File > Save Selection As**.
 - Extract one entry, a folder subtree or every entry of an archive from the
@@ -83,7 +75,7 @@ This is not full native GTA VI RPF9 support.
 ## Known limitations
 
 - Encrypted RPF9 table-of-contents metadata needs a compatible local
-  executable. Without one, only recovery by scanning is available.
+  executable. Without one, the archive cannot be listed.
 - Native entries are labelled by a verified unambiguous name when the embedded
   LUTs, a `rpf9-hash64.lut` or `rpf9-key32.lut` beside the executable, or a local
   `<archive>.names.txt` table supplies one, otherwise by the stored key in
@@ -93,9 +85,6 @@ This is not full native GTA VI RPF9 support.
   use the 32-bit key class; types 11 and 14 still have no confirmed extension.
   Many rows remain unresolved, and a hash match is a candidate, not proof of the
   original developer filename.
-- Recovered entries have no original names or paths.
-- A recovered entry can be partial or unverified. The UI reports its status,
-  and an export keeps that caveat in the result message.
 - Payload transforms and compression modes beyond the supported list are
   refused rather than guessed.
 - All file access is read-only.

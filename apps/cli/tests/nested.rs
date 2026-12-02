@@ -567,7 +567,7 @@ fn ls_descends_into_a_nested_archive() {
         "--recursive",
         "--json",
     ]));
-    assert_eq!(document["schema"], "leonida-forge.archive-list/2");
+    assert_eq!(document["schema"], "leonida-forge.archive-list/3");
     assert_eq!(document["access"]["mode"], "native");
     assert_eq!(document["nested_archives"], 1);
     assert_eq!(document["total"], 3);
@@ -575,7 +575,6 @@ fn ls_descends_into_a_nested_archive() {
     assert_eq!(entries[0]["depth"], 0);
     assert_eq!(entries[1]["depth"], 1);
     assert_eq!(entries[2]["depth"], 1);
-    assert_eq!(entries[1]["provenance"], "native");
 }
 
 #[test]

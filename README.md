@@ -100,14 +100,11 @@ Archives stored in other archives open the same way, up to 8 levels deep.
 The explorer decompresses each one to a temporary file, up to 512 MB each and 2 GB per chain.
 To see the raw archive bytes, right-click it and choose **Open in Binary Inspector**.
 
-When the RPF9 table of contents is stored without encryption, Leonida Forge reads its native entries directly.
+When the RPF9 table of contents is stored without encryption, Leonida Forge reads its entries directly.
 In retail game archives the engine processes the table before reading it.
-For those archives Leonida Forge can authenticate the table against a compatible local game executable that you select, and then list the archive's own entries.
-Without such an executable, or when authentication fails, it offers to recover entries by scanning the data instead.
-That is scan recovery, not a complete native archive index, and it does not make this a full native GTA VI RPF9 reader.
-The first visit reads the whole archive. A 773 MB archive takes about 2 seconds from the disk cache.
-The index goes to `%APPDATA%\Leonida Forge\cache\rpf` and is reused until the archive's size or modification time changes.
-Recovered entries and native entries are never mixed in one list.
+For those archives Leonida Forge authenticates the table against a compatible local game executable that you select, and then lists the archive's own entries.
+Without such an executable, or when authentication fails, the operation fails with an actionable error and suggests selecting the executable.
+No entry is inferred from payload data, and no scan fallback is used.
 
 ## Local executable
 
@@ -120,15 +117,10 @@ The recognizer checks the executable's structure and fails explicitly when it fi
 If the file is moved, replaced or unreadable, Leonida Forge reports that and asks you to select it again.
 Each time an archive is opened, the executable is checked against the file that was selected.
 
-Inside an archive:
-
-- `Recovered Entries` has one folder per detected kind, such as `XML`, `PSIN` or `Resources`.
-  Files are named after their archive offset, for example `0x000000B000.xml`. Original names and folders are unknown.
-- `Resource Pages` has one file per page of each reconstructed resource.
-- `Unrecovered Regions` holds bytes that are not zlib streams, shown as stored.
-
-An entry is complete when it starts with a known file signature and ends with a chunk shorter than 64 KiB.
-Entries without a known signature are unverified and may be parts of larger files.
+Inside an archive, entries are listed from the table of contents. A verified relative
+name is shown as folders; every other row is listed in `Unnamed Entries` with its
+stored key as the label. The archive's row index is diagnostic metadata and is not
+a resource identifier.
 
 `--texture N` reconstructs the bytes of one RDS5 element through every block its descriptor names, in the order the descriptor declares, and reports the chain: descriptor fields, virtual range, selected block count, storage classes, stored length, padding, the reconstructed length and whether the chain is complete. The report lists the components separately: descriptor, block selection, storage class, decompression and virtual reconstruction have a supported byte-level path, while pixel format, element ordering and mip selection are not established. `--output FILE` writes those bytes; `--overwrite` replaces an existing file. The bytes are the element's stored representation, not a decoded image: no pixel format is established, so nothing is interpreted as texels. The unit-size fits in the research are candidate extent relationships, not byte scales, and the application uses none of them.
 
@@ -140,35 +132,28 @@ It is partial when pages are missing, and unverified when its page map fails val
 These rules come from observed data, not from game code.
 
 ```sh
-# With an executable: the native table of contents is resolved and authenticated.
+# A processed table of contents needs the executable that authenticates it.
 lforge archive --exe "D:/GTA VI/game_scarlett_master.exe" info "D:/GTA VI/common.rpf"
 lforge archive --exe "D:/GTA VI/game_scarlett_master.exe" ls "D:/GTA VI/common.rpf" --limit 20 --json
 lforge archive --exe "D:/GTA VI/game_scarlett_master.exe" search "D:/GTA VI" --name timecycle --json
 
-# Without one: the same commands read the archive through recovery.
-lforge archive info "D:/GTA VI/common.rpf"
-lforge archive ls "D:/GTA VI/common.rpf" --limit 20
+# An unencrypted table needs no executable.
+lforge archive ls "path/to/plain.rpf" --limit 20
 ```
 
 `--exe` belongs to the whole `archive` group, so it is written once and every
 operation inherits it. The executable is opened read-only, never modified and
 never executed; it is loaded once per invocation and shared with every nested
-archive. Without `--exe`, native access is not attempted at all: entries are
-recovered from the data area. A supplied executable that cannot be used, or
-whose native resolution fails, does not fail the command: the operation falls
-back to recovery and reports the specific reason.
+archive. An unencrypted table is decoded without it. A processed table without a
+usable executable fails with an actionable error; no entry is inferred.
 
-The access mode is always visible and always structured. A JSON document carries
-`access.mode` (`native` or `recovery`), `access.authenticated`, and, when
-recovery was used, `access.fallback.kind` with the decoder's own reason. A
-recovered entry carries `provenance: "recovered"`, `authenticated: false`, its
-completeness and an explicit recovery address; it is never presented as a native
-table-of-contents entry. Recovery cannot find every original entry, and a search
-that returns no recovered match does not prove the archive has none.
+The access block is always visible and always structured. A JSON document
+carries `access.mode` (`native`), `access.access` and `access.authenticated`,
+with the authentication report when the table was processed. Entries have no
+recovery provenance: every row comes from the table of contents.
 
 Entries are named by canonical paths. `archive ls` and `archive search` print
-paths such as `common.rpf!vehicles/adder.yft` or
-`common.rpf!recovered-0x000000B000.xml`, and every other command accepts them:
+paths such as `common.rpf!vehicles/adder.yft`, and every other command accepts them:
 
 ```sh
 lforge archive info    "common.rpf!packs/a.rpf!leaf.ztd" --exe game.exe --json
@@ -176,15 +161,13 @@ lforge archive inspect "common.rpf!packs/a.rpf!leaf.ztd" --exe game.exe
 lforge archive extract "common.rpf!packs/a.rpf" --exe game.exe --output out
 ```
 
-The archive's row index and a recovered entry's offset stay diagnostic fields.
-Where no verified name exists, the label is the stored key; where a name and a
-key are both absent, a recovered entry gets a stable `recovered-0xOFFSET.ext`
-label. `archive ls --recursive`, `archive inspect --recursive` and `archive
-extract --recursive` enter archives stored in the selection, applying the access
-strategy independently to each one: one nested archive that falls back to
-recovery never forces another one to. All three take the same `--depth` (default
-8); a recursive inspection also takes `--limit`, default 100 entries, because it
-decodes rather than lists; `--limit 0` inspects every selected entry.
+The archive's row index stays a diagnostic field.
+Where no verified name exists, the label is the stored key. `archive ls
+--recursive`, `archive inspect --recursive` and `archive extract --recursive`
+enter archives stored in the selection, reading each one's own table of
+contents. All three take the same `--depth` (default 8); a recursive inspection
+also takes `--limit`, default 100 entries, because it decodes rather than lists;
+`--limit 0` inspects every selected entry.
 
 A canonical path names exactly one entry. A label two entries share gets a
 deterministic `~N` occurrence marker, including when the labels differ only in
@@ -194,13 +177,8 @@ so a path this build printed always splits back into the same components. An
 ambiguous component is refused with the candidates rather than resolved to the
 first match.
 
-A native entry whose own storage cannot be decoded is re-read from the stored
-range its table of contents declares, and only when those bytes inflate to
-exactly the declared logical length. The entry keeps its native identity and its
-provenance, and the report says where the bytes came from: `payload.source` is
-`native` or `recovered`, with `payload.native_failure` naming why the native read
-did not produce them. When no exact match exists, the native failure stands and
-nothing is substituted.
+An entry whose storage this build cannot decode fails explicitly. Nothing is
+substituted from the data area, and no alternate byte range is guessed.
 
 `archive extract` writes a single entry, a folder subtree or a whole archive into
 `--output`, decoded where the storage is supported. Names from archive metadata
@@ -213,22 +191,15 @@ directory that holds the supplied executable is refused. An archive entered by
 them, because a file and a directory cannot share a canonical name; an archive
 that cannot be entered is written as its own bytes and reported as a note.
 
-The recovery index is cached under `%APPDATA%\Leonida Forge\cache\rpf`, keyed by
-the archive's path, size and modification time, and reused only while those
-match. `--no-cache` neither reads nor writes it. Native access never scans, so a
-cached index only ever shortens a recovery run; the cache holds stream, region
-and resource tables, never archive bytes, and is never written into the game
-installation.
-
 Exit codes are shared by every command:
 
 | Code | Meaning |
 |---|---|
-| 0 | success, including a successful recovery-based operation |
+| 0 | success |
 | 1 | the operation failed |
 | 2 | invalid usage |
 | 3 | partial completion: some entries were written and some failed |
-| 4 | a requested entry could not be resolved in the selected access mode |
+| 4 | a requested entry could not be resolved in the selected archive |
 | 5 | the content is recognised but not supported |
 
 Diagnostics that expose implementation detail are under `debug`, and they say so:
@@ -255,13 +226,13 @@ selection, because a diagnostic may need to address a row before any name or
 canonical path exists. It reads archive entries, not arbitrary files: a file
 given without `--row` or `--zip` is refused, so the generic binary inspection the
 old CLI offered is gone. `--metadata-output` writes a decoded `PSIN`/`LSCH`,
-`PSIN`/`PMAP`, `RBF0` or `0DRP` document, `--texture N --output FILE`
-reconstructs one RDS5 element's stored bytes, and `--raw` inspects the stored
-representation. The public `archive inspect` reports the same formats for an
-entry named by a canonical path.
+`PSIN`/`PMAP`, `RBF0` or `0DRP` document, and `--texture N --output FILE`
+reconstructs one RDS5 element's stored bytes. The public `archive inspect`
+reports the same formats for an entry named by a canonical path, and owns the
+documented `--raw`, `--sample`, `--blocks` and `--verify` options.
 
 The `validated` readability state is structural: it is decided from the table of
-contents and the chunk table without inflating a stream. `debug archive inspect
+contents and the chunk table without inflating a stream. `archive inspect
 --verify` checks a row's streams, `debug archive verify` decodes and hashes every
 row of one chunk encoding, and `archive extract` produces the bytes.
 
@@ -327,8 +298,8 @@ selection and publication. Neither is a general archive operation, and neither
 is a command of this CLI.
 
 The exporter reads archives through the same `lforge-core` access API the CLI
-uses, so native table-of-contents access, recovery fallback and canonical paths
-mean the same thing in both. `lforge-exporter export` extracts the observations
+uses, so native table-of-contents access and canonical paths mean the same thing
+in both. `lforge-exporter export` extracts the observations
 and writes the package in one pass, reporting the observation counts per category
 and entity type in the extraction report
 (`leonida-forge.catalog-extraction-report/1`), and
@@ -340,9 +311,8 @@ ZIP paths, entry count, sizes, compression ratio, declared SHA-256 digests,
 duplicate JSON keys, manifest fields, the five catalog schemas, record identity
 uniqueness and relationship endpoints. It never writes to the package and never
 extracts an entry to a directory. Publishing policy is stricter than the archive
-CLI: a recovery fallback that is fine for an interactive listing does not make a
-publication dataset complete, and the exporter refuses a package that claims
-completeness from a partial source.
+CLI: the exporter refuses a package that claims completeness from an incomplete
+source.
 
 ## Development workflow
 

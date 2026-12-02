@@ -1,7 +1,7 @@
 # Leonida Forge internal Alpha for Linux x64
 
-This is the command-line interface of the recovery-focused Alpha for exploring
-GTA VI archives. Unpack the tarball and run `./lforge`. Nothing is installed.
+This is the command-line interface of the internal Alpha for exploring GTA VI
+archives. Unpack the tarball and run `./lforge`. Nothing is installed.
 Linux x64 is the only Linux target.
 
 The desktop application remains Windows-only; this archive contains the CLI.
@@ -45,10 +45,5 @@ raw DEFLATE, chunked payloads and companion-file payloads.
 Encrypted table-of-contents metadata needs a compatible local executable,
 passed with `--exe`. The executable and the archive are read only; the
 executable is not copied, and no key state is stored. The metadata signature is
-checked before native entries are listed or exported.
-
-Recovered entries are named by archive offset. Their original names and folder
-structure are unknown, and the scan does not produce a complete archive
-inventory. Recovered and native entries are never mixed in one list.
-
-This is not full native GTA VI RPF9 support.
+checked before entries are listed or exported. A processed table without a
+usable executable fails with an actionable error.

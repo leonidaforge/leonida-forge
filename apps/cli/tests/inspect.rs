@@ -19,9 +19,8 @@ fn run(args: &[&str]) -> Output {
 }
 
 /// `binary inspect FILE` is no longer a public command. The same format
-/// recognition is reached through the diagnostic archive inspector, on one
-/// archive row, so these tests keep their assertions and now exercise the
-/// path that actually exists.
+/// recognition and diagnostic report are reached through `debug archive
+/// inspect` on one archive row.
 fn lforge(args: &[&str]) -> Output {
     if args.len() >= 3 && args[0] == "binary" && args[1] == "inspect" {
         let mut rewritten = vec!["debug", "archive", "inspect", args[2], "--row", "0"];

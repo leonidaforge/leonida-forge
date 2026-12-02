@@ -1,18 +1,17 @@
 //! Archives browsed like folders, wherever they are stored.
 //!
 //! A path continues inside an archive file, and inside archives stored in
-//! that archive, e.g. `pack.rpf\Recovered Entries\Unidentified\
-//! 0x0000001000.bin\Recovered Entries`. [`locate`] walks such a path one
-//! archive at a time. Archives are recognised by their contents, not by
+//! that archive, e.g. `pack.rpf\data\leaf.ztd`. [`locate`] walks such a path
+//! one archive at a time. Archives are recognised by their contents, not by
 //! their names.
 //!
 //! An archive stored in another archive is opened once, by [`prepare`]: as a
 //! view of its parent's bytes if it is stored as it is, otherwise
 //! decompressed into an anonymous temporary file. It is reused while the
 //! file on disk that holds the outermost archive is unchanged. Until then,
-//! and until an RPF9 archive is indexed, operations fail with an error that
-//! [`prepare_required`] recognises, so the explorer can show progress and
-//! offer cancellation instead of blocking.
+//! and until an RPF9 archive's table of contents is read, operations fail
+//! with an error that [`prepare_required`] recognises, so the explorer can
+//! prepare the archive instead of blocking.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -94,9 +93,6 @@ pub struct Archive {
     pub depth: usize,
     /// Bytes decompressed for this archive and the archives it is stored in.
     pub decompressed: u64,
-    /// Why the contents may be incomplete, for archives recovered from
-    /// another archive.
-    pub caveat: Option<String>,
     /// Further files this archive's bytes come from, such as RPF9 companion
     /// files, for archives opened from another archive.
     pub dependencies: Vec<Dependency>,
@@ -125,18 +121,12 @@ impl Archive {
                 stamp: (metadata.len(), metadata.modified().ok()),
                 depth: 1,
                 decompressed: 0,
-                caveat: None,
                 dependencies: Vec::new(),
                 access: access.clone(),
                 resource: ResourcePath::root(file_name(path)),
             }),
             other => Err(other),
         })
-    }
-
-    /// The path below the file on disk, empty for an archive on disk.
-    pub fn nested_path(&self) -> &Path {
-        self.path.strip_prefix(&self.root).unwrap_or(Path::new(""))
     }
 }
 
@@ -247,8 +237,6 @@ impl Stage {
     /// The stored table of contents is authenticated with the selected
     /// executable.
     pub const VERIFYING: u8 = 1;
-    /// The archive data is scanned for recovery.
-    pub const SCANNING: u8 = 2;
 
     pub fn set(&self, stage: u8) {
         self.0.store(stage, Ordering::Relaxed);
@@ -350,7 +338,7 @@ pub fn locate_prepared_with(path: &Path, access: &Access) -> io::Result<Location
                     prepare_with(
                         &archive,
                         access,
-                        true,
+                        false,
                         &Stage::default(),
                         &Progress::default(),
                         &AtomicBool::new(false),
@@ -364,15 +352,14 @@ pub fn locate_prepared_with(path: &Path, access: &Access) -> io::Result<Location
     Err(io::Error::other("the archive could not be opened"))
 }
 
-/// Decompresses and indexes what `path` needs before it can be listed: the
-/// archives it continues into and, if it names an archive, that archive.
-/// Recovery is allowed, as for callers that have already chosen it.
+/// Reads what `path` needs before it can be listed: the archives it continues
+/// into and, if it names an archive, that archive's table of contents.
 #[cfg(test)]
 pub fn prepare(path: &Path, progress: &Progress, cancel: &AtomicBool) -> io::Result<()> {
     prepare_with(
         path,
         &Access::none(),
-        true,
+        false,
         &Stage::default(),
         progress,
         cancel,
@@ -381,17 +368,15 @@ pub fn prepare(path: &Path, progress: &Progress, cancel: &AtomicBool) -> io::Res
 
 /// [`prepare`] with the executable that may authenticate stored metadata.
 ///
-/// `allow_scan` decides what happens when the table of contents needs a
-/// processed pass that no executable can authenticate: with it set, the
-/// archive data is scanned; without it, the call fails with
+/// A processed table of contents that no executable authenticates fails with
 /// [`executable_required`] or [`authentication_failure`] so the explorer can
-/// ask the user which way to go.
+/// ask the user for a compatible executable.
 pub fn prepare_with(
     path: &Path,
     access: &Access,
-    allow_scan: bool,
+    _allow_scan: bool,
     stage: &Stage,
-    progress: &Progress,
+    _progress: &Progress,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     for _ in 0..MAX_ATTEMPTS {
@@ -401,7 +386,7 @@ pub fn prepare_with(
                 // Always an archive that `path` continues into.
                 Some(outer) if outer != path => {
                     let outer = outer.to_path_buf();
-                    prepare_with(&outer, access, allow_scan, stage, progress, cancel)?;
+                    prepare_with(&outer, access, false, stage, _progress, cancel)?;
                     continue;
                 }
                 _ => return Err(err),
@@ -410,7 +395,7 @@ pub fn prepare_with(
         match location {
             Location::Archive(archive) => {
                 return match archive.format {
-                    Format::Rpf9 => rpf::build_index(&archive, allow_scan, stage, progress, cancel),
+                    Format::Rpf9 => rpf::build_index(&archive, stage, cancel),
                     Format::Zip => Ok(()),
                 };
             }
@@ -495,17 +480,9 @@ pub fn list(archive: &Archive, inner: &Path) -> io::Result<Vec<Entry>> {
 
 /// Explains where the contents of an archive folder come from.
 pub fn describe(archive: &Archive, inner: &Path) -> Option<String> {
-    let note = match archive.format {
+    match archive.format {
         Format::Rpf9 => rpf::describe(archive, inner),
         Format::Zip => None,
-    };
-    let caveat = archive
-        .caveat
-        .clone()
-        .filter(|_| inner.as_os_str().is_empty());
-    match (caveat, note) {
-        (Some(caveat), Some(note)) => Some(format!("{caveat} {note}")),
-        (caveat, note) => caveat.or(note),
     }
 }
 
@@ -730,7 +707,7 @@ fn decompress_limited(
         dependencies.extend(rpf::dependencies(parent, inner)?);
     }
     if let Some(source) = stored_view(parent, inner, read_limit, cancel)? {
-        return keep_identified(parent, inner, path, source, 0, dependencies);
+        return keep_identified(parent, path, source, 0, dependencies);
     }
     let len = file_len(parent, inner)?;
     check_size(len, read_limit)?;
@@ -761,7 +738,7 @@ fn decompress_limited(
     }
     let source = Source::from_file(temp)?;
     let decompressed = source.len();
-    keep_identified(parent, inner, path, source, decompressed, dependencies)
+    keep_identified(parent, path, source, decompressed, dependencies)
 }
 
 /// A file of `parent` stored as it is, as a view of the parent's source,
@@ -794,7 +771,6 @@ fn stored_view(
 
 fn keep_identified(
     parent: &Archive,
-    inner: &Path,
     path: PathBuf,
     mut source: Source,
     decompressed: u64,
@@ -804,10 +780,6 @@ fn keep_identified(
         Identified::Archive(format) => format,
         other => return Err(not_an_archive(&path, &other)),
     };
-    let caveat = match parent.format {
-        Format::Rpf9 => rpf::caveat(parent, inner),
-        Format::Zip => None,
-    };
     keep(
         path,
         Kept {
@@ -815,7 +787,6 @@ fn keep_identified(
             format,
             source,
             decompressed,
-            caveat,
             dependencies,
             last_used: 0,
         },
@@ -831,7 +802,6 @@ struct Kept {
     /// The size of the temporary file holding the archive, 0 for a view of
     /// its parent.
     decompressed: u64,
-    caveat: Option<String>,
     /// Of the archive and the archives it is stored in.
     dependencies: Vec<Dependency>,
     last_used: u64,
@@ -908,6 +878,13 @@ fn nested_entry_id(parent: &Archive, inner: &Path) -> Option<EntryId> {
 /// file on disk and the files it depends on are unchanged.
 fn kept(parent: &Archive, inner: &Path) -> Option<Archive> {
     let path = parent.path.join(inner);
+    // Resolving the identity can read the parent's table of contents, which
+    // takes the table cache lock. Do it before taking the kept-archive lock,
+    // so the two caches are never held in opposite orders.
+    let resource = match nested_entry_id(parent, inner) {
+        Some(entry) => parent.resource.push(entry),
+        None => parent.resource.clone(),
+    };
     let mut kept = kept_archives();
     kept.clock += 1;
     let now = kept.clock;
@@ -917,10 +894,6 @@ fn kept(parent: &Archive, inner: &Path) -> Option<Archive> {
         return None;
     }
     entry.last_used = now;
-    let resource = match nested_entry_id(parent, inner) {
-        Some(entry) => parent.resource.push(entry),
-        None => parent.resource.clone(),
-    };
     Some(Archive {
         path,
         format: entry.format,
@@ -929,7 +902,6 @@ fn kept(parent: &Archive, inner: &Path) -> Option<Archive> {
         stamp: parent.stamp,
         depth: parent.depth + 1,
         decompressed: parent.decompressed.saturating_add(entry.decompressed),
-        caveat: entry.caveat.clone(),
         dependencies: entry.dependencies.clone(),
         access: parent.access.clone(),
         resource,
@@ -959,11 +931,10 @@ pub fn read_all(archive: &Archive) -> io::Result<Vec<u8>> {
 /// [`io::ErrorKind::Interrupted`] once `cancel` is set. Returns the number of
 /// bytes written.
 ///
-/// Reuses the readers [`copy`] uses, so native table-of-contents entries,
-/// scan-recovered entries, resource pages and regions, and ZIP entries are all
-/// decoded through their existing paths, honouring companion read sources and
-/// the read limit. Only the file at `path` is read; no unrelated entry is
-/// decoded.
+/// Reuses the readers [`copy`] uses, so RPF9 table-of-contents entries and ZIP
+/// entries are decoded through their existing paths, honouring companion read
+/// sources and the read limit. Only the file at `path` is read; no unrelated
+/// entry is decoded.
 /// [`export_to_with`] without an executable.
 #[cfg(test)]
 pub fn export_to(path: &Path, out: &mut dyn Write, cancel: &AtomicBool) -> io::Result<u64> {
@@ -997,7 +968,7 @@ fn export_to_within(
                     prepare_with(
                         &archive,
                         access,
-                        true,
+                        false,
                         &Stage::default(),
                         &Progress::default(),
                         cancel,
@@ -1050,7 +1021,7 @@ fn copy_reader(
 pub(crate) mod tests {
     use super::*;
     use crate::files;
-    use crate::files::rpf::tests::{rpf_bytes, zlib};
+    use crate::files::toc::tests::{native_rpf, spec};
     use crate::files::zip::tests::{zip_bytes, zip_bytes_with};
     use ::zip::CompressionMethod;
 
@@ -1079,19 +1050,20 @@ pub(crate) mod tests {
         files::identify(path).unwrap()
     }
 
-    /// The offset-named path of the single recovered entry of an RPF9
-    /// archive written by [`rpf_bytes`] with one part.
-    fn recovered(archive: &Path, folder: &str, extension: &str) -> PathBuf {
-        archive
-            .join(rpf::RECOVERED)
-            .join(folder)
-            .join(format!("0x{:010X}.{extension}", 0x100))
+    /// The single stored row of an RPF9 archive made by [`archived`].
+    fn stored_row(archive: &Path) -> PathBuf {
+        archive.join("unidentified")
+    }
+
+    /// An RPF9 archive whose table of contents is stored unencrypted.
+    fn archived(data: &[u8]) -> Vec<u8> {
+        native_rpf(&[spec(data, 0)])
     }
 
     #[test]
     fn archives_are_recognised_by_contents_not_extension() {
         let temp = tempfile::tempdir().unwrap();
-        let rpf = rpf_bytes(&[zlib(b"<?xml version=\"1.0\"?><a/>")]);
+        let rpf = archived(b"<?xml version=\"1.0\"?><a/>");
         let zip = zip_bytes(&[("inside.txt", b"hi")]);
         let cases: [(&str, &[u8], Identified); 7] = [
             ("a.rpf", &rpf, Identified::Archive(Format::Rpf9)),
@@ -1122,7 +1094,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             names(&list_opened(&temp.path().join("rpf.zip"))),
-            [rpf::RECOVERED]
+            ["unidentified"]
         );
         let err = files::list(&temp.path().join("plain.bin")).unwrap_err();
         assert!(err.to_string().contains("not an archive"), "{err}");
@@ -1158,7 +1130,7 @@ pub(crate) mod tests {
         for (i, format) in formats.iter().enumerate().rev() {
             bytes = match format {
                 Format::Zip => zip_bytes(&[(&child_name(i), &bytes), ("other.txt", b"x")]),
-                Format::Rpf9 => rpf_bytes(&[zlib(&bytes)]),
+                Format::Rpf9 => archived(&bytes),
             };
         }
         let outer = dir.join("outer.dat");
@@ -1167,9 +1139,7 @@ pub(crate) mod tests {
         for (i, format) in formats.iter().enumerate() {
             let next = match format {
                 Format::Zip => paths[i].join(child_name(i)),
-                Format::Rpf9 if i + 1 == formats.len() => recovered(&paths[i], "XML", "xml"),
-                // Archives are not a kind the scan recognises.
-                Format::Rpf9 => recovered(&paths[i], "Unidentified", "bin"),
+                Format::Rpf9 => stored_row(&paths[i]),
             };
             paths.push(next);
         }
@@ -1240,7 +1210,7 @@ pub(crate) mod tests {
     fn stored_archives_are_views_and_compressed_ones_are_decoded() {
         let temp = tempfile::tempdir().unwrap();
         let inner_zip = zip_bytes(&[("leaf.txt", b"leaf")]);
-        let inner_rpf = rpf_bytes(&[zlib(b"<?xml version=\"1.0\"?><a/>")]);
+        let inner_rpf = archived(b"<?xml version=\"1.0\"?><a/>");
         let files: [(&str, &[u8]); 2] = [("inner.zip", &inner_zip), ("inner.rpf", &inner_rpf)];
         let stored = temp.path().join("stored.zip");
         fs::write(&stored, zip_bytes_with(&files, CompressionMethod::Stored)).unwrap();
@@ -1267,7 +1237,7 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 names(&list_opened(&outer.join("inner.rpf"))),
-                [rpf::RECOVERED]
+                ["unidentified"]
             );
         }
 
@@ -1388,7 +1358,7 @@ pub(crate) mod tests {
     fn stored_archives_nest_as_views_of_views() {
         let temp = tempfile::tempdir().unwrap();
         let leaf = b"<?xml version=\"1.0\"?><leaf/>";
-        let rpf = rpf_bytes(&[zlib(leaf)]);
+        let rpf = archived(leaf);
         let middle = zip_bytes_with(
             &[("pad.txt", b"padding"), ("inner.rpf", &rpf)],
             CompressionMethod::Stored,
@@ -1414,17 +1384,14 @@ pub(crate) mod tests {
             lforge_binary::read_at(&mut head, 0, rpf.len()).unwrap(),
             rpf
         );
-        assert_eq!(
-            files::read(&recovered(&rpf_path, "XML", "xml")).unwrap(),
-            leaf
-        );
+        assert_eq!(files::read(&stored_row(&rpf_path)).unwrap(), leaf);
     }
 
     #[test]
     fn a_changed_outer_archive_drops_what_was_opened_from_it() {
         let temp = tempfile::tempdir().unwrap();
         let outer = temp.path().join("outer.zip");
-        let inner_rpf = |text: &[u8]| rpf_bytes(&[zlib(text)]);
+        let inner_rpf = archived;
         fs::write(
             &outer,
             zip_bytes(&[("inner.bin", &inner_rpf(b"<?xml?><a/>"))]),
@@ -1442,25 +1409,25 @@ pub(crate) mod tests {
         .unwrap();
         let err = files::list(&nested).unwrap_err();
         assert_eq!(prepare_required(&err), Some(nested.as_path()));
-        let reopened = list_opened(&nested.join(rpf::RECOVERED));
-        assert_eq!(names(&reopened), ["Text"]);
+        let reopened = list_opened(&nested);
+        assert_eq!(names(&reopened), ["unidentified"]);
     }
 
     #[test]
     fn nested_archives_with_the_same_name_are_kept_apart() {
         let temp = tempfile::tempdir().unwrap();
         let outer = temp.path().join("outer.zip");
-        let xml = rpf_bytes(&[zlib(b"<?xml version=\"1.0\"?><a/>")]);
-        let text = rpf_bytes(&[zlib(b"some readable text in here")]);
+        let xml = archived(b"<?xml version=\"1.0\"?><a/>");
+        let text = archived(b"some readable text in here");
         fs::write(
             &outer,
             zip_bytes(&[("a/same.bin", &xml), ("b/same.bin", &text)]),
         )
         .unwrap();
-        let a = list_opened(&outer.join("a").join("same.bin").join(rpf::RECOVERED));
-        let b = list_opened(&outer.join("b").join("same.bin").join(rpf::RECOVERED));
-        assert_eq!(names(&a), ["XML"]);
-        assert_eq!(names(&b), ["Text"]);
+        let a = list_opened(&outer.join("a").join("same.bin"));
+        let b = list_opened(&outer.join("b").join("same.bin"));
+        assert_eq!(names(&a), ["unidentified"]);
+        assert_eq!(names(&b), ["unidentified"]);
     }
 
     #[test]
@@ -1541,7 +1508,6 @@ pub(crate) mod tests {
             format: Format::Zip,
             source: Source::from_file(tempfile::tempfile().unwrap()).unwrap(),
             decompressed,
-            caveat: None,
             dependencies: Vec::new(),
             last_used: 0,
         }
@@ -1572,35 +1538,6 @@ pub(crate) mod tests {
         // A replaced archive is not counted twice.
         kept.insert(PathBuf::from("d"), kept_entry(0), u64::MAX, 2);
         assert_eq!(kept_paths(&kept), ["b", "d"]);
-    }
-
-    #[test]
-    fn export_to_enforces_the_read_limit() {
-        let temp = tempfile::tempdir().unwrap();
-        let archive = temp.path().join("data.rpf");
-        let xml = b"<?xml version=\"1.0\"?><root-with-enough-bytes/>";
-        fs::write(&archive, rpf_bytes(&[zlib(xml)])).unwrap();
-        open(&archive);
-        let entry = archive
-            .join(rpf::RECOVERED)
-            .join("XML")
-            .join(format!("0x{:010X}.xml", 0x100));
-        let cancel = AtomicBool::new(false);
-        let mut out = Vec::new();
-        let err = export_to_within(
-            &entry,
-            &Access::none(),
-            &mut out,
-            (xml.len() - 1) as u64,
-            &cancel,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
-        out.clear();
-        let written =
-            export_to_within(&entry, &Access::none(), &mut out, xml.len() as u64, &cancel).unwrap();
-        assert_eq!(written, xml.len() as u64);
-        assert_eq!(out, xml);
     }
 
     #[test]

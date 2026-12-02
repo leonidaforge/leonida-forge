@@ -14,11 +14,16 @@
 //! the archive offset of their first stream. Bytes outside all recovered
 //! streams that are not zero padding are reported as [`Region`] values.
 
+// The content-recovery implementation is retained for the research record but
+// is not reachable from archive access and has no consumers.
+#[allow(dead_code)]
 mod cache;
 pub mod metadata;
 pub mod names;
+#[allow(dead_code)]
 mod reconstruct;
 pub mod resource;
+#[allow(dead_code)]
 mod scan;
 
 use std::fmt;
@@ -27,8 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use crate::Status;
 use crate::resource::{Layout, Page, Segment, Storage};
-pub use cache::{CacheKey, Origin, file_location, file_version, load, open, store};
-pub use scan::scan;
 
 pub const MAGIC: [u8; 4] = *b"9FPR";
 pub const HEADER_LEN: usize = 0x40;

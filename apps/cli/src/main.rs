@@ -20,8 +20,7 @@ use std::process::ExitCode;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use lforge_core::BuildInfo;
 
-/// Exit codes shared by every command. A recovery-based success still exits 0;
-/// it reports its mode instead of failing.
+/// Exit codes shared by every command.
 pub const EXIT_FAILURE: u8 = 1;
 pub const EXIT_PARTIAL: u8 = 3;
 pub const EXIT_UNRESOLVED: u8 = 4;
@@ -33,11 +32,11 @@ pub const EXIT_UNSUPPORTED: u8 = 5;
     version,
     about = "Open, navigate, search, inspect and extract GTA VI archives",
     after_help = "Exit codes:\n  \
-        0  success, including a successful recovery-based operation\n  \
+        0  success\n  \
         1  the operation failed\n  \
         2  invalid usage\n  \
         3  partial completion: some entries were written and some failed\n  \
-        4  a requested entry could not be resolved in the selected access mode\n  \
+        4  a requested entry could not be resolved in the selected archive\n  \
         5  the content is recognised but not supported"
 )]
 struct Cli {

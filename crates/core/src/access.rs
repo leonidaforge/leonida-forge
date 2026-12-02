@@ -1,24 +1,15 @@
 //! Unified archive access.
 //!
-//! Every public archive operation goes through one strategy:
-//!
-//! 1. When an executable is supplied, the native table of contents is
-//!    resolved and authenticated first.
-//! 2. When no executable is supplied, native resolution is not attempted.
-//! 3. When native resolution fails, or no executable was supplied, entries are
-//!    recovered by scanning the data area for zlib streams.
-//!
-//! The two sources are different kinds of evidence. A recovered entry was
-//! never in the archive's table of contents as far as this build can tell, so
-//! [`Archive::mode`], [`ArchiveEntry::provenance`] and
-//! [`ArchiveEntry::completeness`] keep that distinction explicit. Nothing here
-//! treats a successful decompression as authenticity.
+//! Every archive operation reads the archive's own table of contents. An
+//! unencrypted table is decoded directly. A table the engine processes before
+//! reading one is authenticated and decoded with a local executable; without
+//! one, the operation fails with an actionable error. No entry is inferred
+//! from payload data.
 //!
 //! An [`Archive`] holds everything one command needs about one archive: the
-//! bytes, the access mode, the native table when it authenticated, the
-//! recovery index when it did not, and the reason for a fallback. The
-//! executable is resolved once by the caller into an [`ExecutableContext`] and
-//! shared through nested traversal; it is opened read only and never executed.
+//! bytes, the decoded native table and its authentication. The executable is
+//! resolved once by the caller into an [`ExecutableContext`] and shared
+//! through nested traversal; it is opened read only and never executed.
 
 use std::fmt;
 use std::fs;
@@ -28,6 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_binary::Source;
 use lforge_binary::pe::ExecutableView;
+use lforge_rage9::rpf;
 use lforge_rage9::rpf::metadata::provider::RecognizedSource;
 use lforge_rage9::rpf::metadata::transform::Algorithm;
 use lforge_rage9::rpf::metadata::verify::{
@@ -37,7 +29,6 @@ use lforge_rage9::rpf::metadata::{
     Companion, CompanionStatus, Entry as NativeEntry, Error, Metadata, Payload, Stored,
 };
 use lforge_rage9::rpf::names::{Builtin, Key, Lut, MountPrefix, Resolver, StringTable, Types};
-use lforge_rage9::rpf::{self, Index, Origin, Progress};
 
 use crate::resource::{EntryId, ResourcePath};
 
@@ -45,105 +36,17 @@ use crate::resource::{EntryId, ResourcePath};
 pub const MAX_METADATA: u64 = 256 * 1024 * 1024;
 /// Bytes copied per step while spooling a nested archive.
 const COPY_BUFFER: usize = 1024 * 1024;
+
 /// A chunk stored with this method is a zlib stream, so the entry is not
 /// contiguous.
 const ZLIB_METHOD: u8 = 3;
-
-/// How the entries of one archive were obtained.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// The archive's own, authenticated table of contents.
-    Native,
-    /// Entries recovered by scanning the data area.
-    Recovery,
-}
-
-impl Mode {
-    /// `native` or `recovery`, for machine-readable output.
-    pub fn code(self) -> &'static str {
-        match self {
-            Mode::Native => "native",
-            Mode::Recovery => "recovery",
-        }
-    }
-
-    /// The access mode as a person reads it.
-    pub fn text(self) -> &'static str {
-        match self {
-            Mode::Native => "Native TOC",
-            Mode::Recovery => "Recovery",
-        }
-    }
-
-    pub fn is_native(self) -> bool {
-        self == Mode::Native
-    }
-}
-
-/// Why native table-of-contents access was not used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FallbackKind {
-    /// The caller supplied no executable, so native access was not attempted.
-    NoExecutable,
-    /// The executable could not be opened or read.
-    ExecutableUnusable,
-    /// The executable did not authenticate the stored metadata.
-    Authentication,
-    /// The stored metadata does not parse or validate.
-    MalformedMetadata,
-}
-
-impl FallbackKind {
-    pub fn code(self) -> &'static str {
-        match self {
-            FallbackKind::NoExecutable => "no_executable",
-            FallbackKind::ExecutableUnusable => "executable_unusable",
-            FallbackKind::Authentication => "authentication_failed",
-            FallbackKind::MalformedMetadata => "native_metadata_failed",
-        }
-    }
-
-    /// One sentence, for a person.
-    pub fn text(self) -> &'static str {
-        match self {
-            FallbackKind::NoExecutable => "No executable supplied",
-            FallbackKind::ExecutableUnusable => "Executable cannot be used",
-            FallbackKind::Authentication => "Native TOC authentication failed",
-            FallbackKind::MalformedMetadata => "Native TOC parsing or validation failed",
-        }
-    }
-}
-
-/// Why an archive is read through recovery.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fallback {
-    pub kind: FallbackKind,
-    /// The specific failure, as the decoder reported it.
-    pub reason: String,
-}
-
-impl Fallback {
-    fn no_executable() -> Self {
-        Self {
-            kind: FallbackKind::NoExecutable,
-            reason: "no executable was supplied, so the table of contents was not read".to_string(),
-        }
-    }
-
-    fn of(kind: FallbackKind, reason: impl Into<String>) -> Self {
-        Self {
-            kind,
-            reason: reason.into(),
-        }
-    }
-}
 
 /// Why an archive could not be accessed at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessError {
     /// The archive could not be opened or is not a readable RPF9 archive.
     Archive(String),
-    /// The supplied executable cannot be used, so nothing was attempted.
+    /// The supplied executable cannot be used for a table that needs one.
     Executable(String),
 }
 
@@ -387,8 +290,8 @@ pub struct ContentsState {
     /// `None` when the storage is supported but decoding was not attempted.
     pub readable: Option<bool>,
     /// `stored`, `validated`, `transform_available`, `transform_key_missing`,
-    /// `unsupported_transform`, `unsupported_compression`, `alternate_source`,
-    /// `malformed` or, for recovered entries, `recovered`.
+    /// `unsupported_transform`, `unsupported_compression`, `alternate_source`
+    /// or `malformed`.
     pub state: &'static str,
     pub reason: Option<String>,
 }
@@ -892,68 +795,61 @@ pub fn open_metadata_at(
     })
 }
 
-/// Why native access failed, so recovery can report the exact cause.
-struct NativeFailure {
-    kind: FallbackKind,
-    reason: String,
-}
-
-impl NativeFailure {
-    fn malformed(reason: impl Into<String>) -> Self {
-        Self {
-            kind: FallbackKind::MalformedMetadata,
-            reason: reason.into(),
-        }
-    }
-
-    fn authentication(reason: impl Into<String>) -> Self {
-        Self {
-            kind: FallbackKind::Authentication,
-            reason: reason.into(),
-        }
-    }
-}
-
-/// Resolves the native table of contents with an already opened executable.
+/// Reads the archive's own table of contents.
+///
+/// An unprocessed table is decoded as stored. A processed table requires the
+/// executable that authenticates and decodes it; without one the failure says
+/// so, and no entry is guessed.
 fn open_native(
     source: &Source,
     label: &str,
-    executable: &ExecutableContext,
+    executable: Option<&ExecutableContext>,
+    executable_error: Option<&str>,
     cancel: &AtomicBool,
-) -> Result<Opened, NativeFailure> {
-    let mut probe_source = source.clone();
-    rpf::read_header(&mut probe_source)
-        .map_err(|err| NativeFailure::malformed(format!("{label}: {err}")))?;
+) -> Result<Opened, AccessError> {
+    let mut source = source.clone();
+    rpf::read_header(&mut source).map_err(|err| AccessError::Archive(format!("{label}: {err}")))?;
     let probe = Stored::probe(&mut source.clone())
-        .map_err(|err| NativeFailure::malformed(format!("{label}: {err}")))?;
+        .map_err(|err| AccessError::Archive(format!("{label}: {err}")))?;
     if probe.processing.is_none() {
         let metadata = Stored::read(&mut source.clone(), MAX_METADATA)
             .and_then(Stored::decode)
-            .map_err(|err| NativeFailure::malformed(format!("{label}: {err}")))?;
+            .map_err(|err| AccessError::Archive(format!("{label}: {err}")))?;
         return Ok(Opened {
-            source: source.clone(),
+            source,
             metadata,
             authentication: Authentication::NotApplicable,
             stream: None,
         });
     }
+    let Some(executable) = executable else {
+        if let Some(reason) = executable_error {
+            return Err(AccessError::Executable(reason.to_string()));
+        }
+        let reason = probe
+            .unsupported()
+            .unwrap_or_else(|| "the metadata is processed".to_string());
+        return Err(AccessError::Executable(format!(
+            "the table of contents of {label} is processed and requires --exe: {reason}"
+        )));
+    };
     let open = open_authenticated(&mut source.clone(), executable.view(), cancel)
-        .map_err(|err| NativeFailure::authentication(format!("{label}: {err}")))?;
+        .map_err(|err| AccessError::Executable(format!("{label}: {err}")))?;
     let report = open.report.clone();
     let Some(authenticated) = open.authenticated else {
-        return Err(NativeFailure::authentication(format!(
-            "{label}: {} (stage {})",
+        return Err(AccessError::Executable(format!(
+            "the table of contents of {label} is not authenticated: {} (stage {})",
             report.outcome, report.stage
         )));
     };
     if report.outcome != VerifyOutcome::MetadataDecodedAuthenticated {
-        return Err(NativeFailure::authentication(format!(
-            "{label}: {} (stage {})",
+        return Err(AccessError::Executable(format!(
+            "the table of contents of {label} is not authenticated: {} (stage {})",
             report.outcome, report.stage
         )));
     }
     Ok(Opened {
-        source: source.clone(),
+        source,
         metadata: authenticated.into_metadata(),
         authentication: Authentication::Authenticated(report),
         stream: open.source,
@@ -1002,123 +898,27 @@ impl Alternates {
     }
 }
 
-/// Which archive of the traversal an entry came from, and how it was found.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Provenance {
-    /// A row of the archive's authenticated table of contents.
-    Native,
-    /// A stream group recovered by scanning the data area.
-    Recovered,
-}
-
-impl Provenance {
-    pub fn code(self) -> &'static str {
-        match self {
-            Provenance::Native => "native",
-            Provenance::Recovered => "recovered",
-        }
-    }
-
-    /// Whether the entry's identity came from an authenticated table.
-    pub fn authenticated(self) -> bool {
-        self == Provenance::Native
-    }
-}
-
-/// How much of a recovered entry the scan established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Completeness {
-    /// A whole file: its end was found.
-    Complete,
-    /// A file whose end was not found.
-    Partial,
-    /// A file start, or a fragment that may be a whole file.
-    Unverified,
-}
-
-impl Completeness {
-    pub fn code(self) -> &'static str {
-        match self {
-            Completeness::Complete => "complete",
-            Completeness::Partial => "partial",
-            Completeness::Unverified => "unverified",
-        }
-    }
-}
-
-impl From<lforge_rage9::Status> for Completeness {
-    fn from(status: lforge_rage9::Status) -> Self {
-        match status {
-            lforge_rage9::Status::Complete => Completeness::Complete,
-            lforge_rage9::Status::Partial => Completeness::Partial,
-            lforge_rage9::Status::Unverified => Completeness::Unverified,
-        }
-    }
-}
-
-/// Where the bytes one read produced came from.
-///
-/// A native entry whose stored bytes cannot be decoded through its own storage
-/// is re-decoded from the stored range its table of contents declares. The
-/// identity of the entry does not change: its name, its row and its position
-/// still come from the authenticated table, while [`PayloadSource::Recovered`]
-/// records that the bytes came from the data area instead.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PayloadSource {
-    /// Decoded through the native table of contents.
-    Native,
-    /// Re-decoded from the archive data after the native read failed.
-    /// `native_failure` is why the native read did not produce the bytes.
-    Recovered { native_failure: String },
-}
-
-impl PayloadSource {
-    pub fn code(&self) -> &'static str {
-        match self {
-            PayloadSource::Native => "native",
-            PayloadSource::Recovered { .. } => "recovered",
-        }
-    }
-
-    /// Why the native read failed, when it did.
-    pub fn native_failure(&self) -> Option<&str> {
-        match self {
-            PayloadSource::Native => None,
-            PayloadSource::Recovered { native_failure } => Some(native_failure),
-        }
-    }
-}
-
 /// What one entry read produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WrittenContent {
     pub bytes: u64,
-    pub payload: PayloadSource,
 }
 
-/// One entry of an archive, whichever mode found it.
+/// One row of an archive's table of contents.
 #[derive(Debug, Clone)]
 pub struct ArchiveEntry {
-    pub provenance: Provenance,
     /// The canonical identity component of this entry.
     pub id: EntryId,
     pub type_id: Option<u8>,
     /// The confirmed extension for the type, when this build has one.
     pub extension: Option<String>,
-    /// The recovered content kind, when the entry was recovered.
-    pub kind: Option<&'static str>,
     pub key: Option<Key>,
     pub logical_size: Option<u64>,
     pub stored_size: Option<u64>,
     pub readability: ContentsState,
-    /// Set for a recovered entry whose bytes are not a whole file.
-    pub completeness: Option<Completeness>,
     /// The native row index. Diagnostic metadata only.
     pub row: Option<u32>,
-    /// The archive offset of a recovered entry. Its stable address.
-    pub offset: Option<u64>,
-    native: Option<NativeEntry>,
-    recovered: Option<rpf::Entry>,
+    native: NativeEntry,
 }
 
 impl ArchiveEntry {
@@ -1144,7 +944,7 @@ impl ArchiveEntry {
     }
 }
 
-/// One opened archive and how its entries were obtained.
+/// One opened archive, with its own table of contents.
 pub struct Archive {
     source: Source,
     /// The file on disk whose bytes this archive is read from.
@@ -1152,31 +952,20 @@ pub struct Archive {
     label: String,
     /// The canonical path of this archive itself, without an entry.
     pub path: ResourcePath,
-    mode: Mode,
-    native: Option<Opened>,
-    recovery: Option<Index>,
-    recovery_origin: Option<Origin>,
-    fallback: Option<Fallback>,
-    alternates: Option<Alternates>,
+    native: Opened,
+    alternates: Alternates,
 }
 
 /// Everything one access needs besides the archive itself.
 pub struct AccessOptions<'a> {
     pub executable: Option<&'a ExecutableContext>,
-    /// Why a supplied executable could not be opened. When set, no native
-    /// access is attempted and the fallback reports this failure.
+    /// Why a supplied executable could not be opened.
     pub executable_error: Option<&'a str>,
-    /// Where a recovery index may be cached. `None` disables the cache.
-    pub cache_dir: Option<&'a Path>,
-    pub progress: &'a Progress,
     pub cancel: &'a AtomicBool,
-    /// Skip the recovery scan. Used by a caller that only needs the access
-    /// mode, never the entries.
-    pub lazy_recovery: bool,
 }
 
 impl Archive {
-    /// Opens a file on disk with the shared access strategy. `path` is the
+    /// Opens a file on disk and reads its own table of contents. `path` is the
     /// canonical path of the archive, normally rooted at the file the caller
     /// named.
     pub fn open_file(
@@ -1193,7 +982,6 @@ impl Archive {
             file.display().to_string(),
             path,
             options,
-            Some(file),
         )
     }
 
@@ -1203,108 +991,25 @@ impl Archive {
         label: String,
         path: ResourcePath,
         options: &AccessOptions<'_>,
-        cache_file: Option<&Path>,
     ) -> Result<Self, AccessError> {
         if options.cancel.load(Ordering::Relaxed) {
             return Err(AccessError::Archive("cancelled".to_string()));
         }
-        if let Some(reason) = options.executable_error {
-            return Self::recover(
-                source,
-                origin,
-                label,
-                path,
-                options,
-                cache_file,
-                Some(Fallback::of(FallbackKind::ExecutableUnusable, reason)),
-            );
-        }
-        match options.executable {
-            Some(executable) => match open_native(&source, &label, executable, options.cancel) {
-                Ok(opened) => {
-                    let alternates = Alternates::resolve(&origin, &opened.metadata);
-                    Ok(Self {
-                        source,
-                        origin,
-                        label,
-                        path,
-                        mode: Mode::Native,
-                        native: Some(opened),
-                        recovery: None,
-                        recovery_origin: None,
-                        fallback: None,
-                        alternates: Some(alternates),
-                    })
-                }
-                Err(failure) => {
-                    let fallback = Fallback::of(failure.kind, failure.reason);
-                    Self::recover(
-                        source,
-                        origin,
-                        label,
-                        path,
-                        options,
-                        cache_file,
-                        Some(fallback),
-                    )
-                }
-            },
-            None => Self::recover(
-                source,
-                origin,
-                label,
-                path,
-                options,
-                cache_file,
-                Some(Fallback::no_executable()),
-            ),
-        }
-    }
-
-    fn recover(
-        source: Source,
-        origin: PathBuf,
-        label: String,
-        path: ResourcePath,
-        options: &AccessOptions<'_>,
-        cache_file: Option<&Path>,
-        fallback: Option<Fallback>,
-    ) -> Result<Self, AccessError> {
-        if options.lazy_recovery {
-            // The caller only needs the access mode. A scan is not spent on a
-            // report that does not enumerate entries.
-            return Ok(Self {
-                source,
-                origin,
-                label,
-                path,
-                mode: Mode::Recovery,
-                native: None,
-                recovery: None,
-                recovery_origin: None,
-                fallback,
-                alternates: None,
-            });
-        };
-        let indexed = match (cache_file, options.cache_dir) {
-            (Some(file), Some(dir)) => rpf::open(file, Some(dir), options.progress, options.cancel),
-            _ => rpf::scan(source.clone(), options.progress, options.cancel)
-                .map(|index| (index, Origin::Scan)),
-        };
-        let (index, origin_kind) = indexed.map_err(|err| {
-            AccessError::Archive(format!("cannot read the archive data of {label}: {err}"))
-        })?;
+        let opened = open_native(
+            &source,
+            &label,
+            options.executable,
+            options.executable_error,
+            options.cancel,
+        )?;
+        let alternates = Alternates::resolve(&origin, &opened.metadata);
         Ok(Self {
             source,
             origin,
             label,
             path,
-            mode: Mode::Recovery,
-            native: None,
-            recovery: Some(index),
-            recovery_origin: Some(origin_kind),
-            fallback,
-            alternates: None,
+            native: opened,
+            alternates,
         })
     }
 
@@ -1318,39 +1023,21 @@ impl Archive {
         &self.label
     }
 
-    pub fn mode(&self) -> Mode {
-        self.mode
+    /// The decoded native table.
+    pub fn native(&self) -> &Opened {
+        &self.native
     }
 
-    pub fn fallback(&self) -> Option<&Fallback> {
-        self.fallback.as_ref()
-    }
-
-    /// The authenticated native table, when native access succeeded.
-    pub fn native(&self) -> Option<&Opened> {
-        self.native.as_ref()
-    }
-
-    pub fn authentication(&self) -> Option<&Authentication> {
-        self.native.as_ref().map(|opened| &opened.authentication)
-    }
-
-    /// The recovery index, when recovery was used.
-    pub fn recovery(&self) -> Option<&Index> {
-        self.recovery.as_ref()
-    }
-
-    /// Whether the cached index supplied the recovery result.
-    pub fn recovery_cached(&self) -> bool {
-        self.recovery_origin == Some(Origin::Cache)
+    pub fn authentication(&self) -> &Authentication {
+        &self.native.authentication
     }
 
     pub fn source(&self) -> &Source {
         &self.source
     }
 
-    pub fn alternates(&self) -> Option<&Alternates> {
-        self.alternates.as_ref()
+    pub fn alternates(&self) -> &Alternates {
+        &self.alternates
     }
 
     /// The type IDs and the extension this build establishes for them.
@@ -1363,23 +1050,11 @@ impl Archive {
         crate::registry::native_extension(type_id).map(|native| native.extension.to_string())
     }
 
-    /// Every entry of this archive, in a deterministic order: native rows in
-    /// row order, recovered entries in archive offset order.
-    ///
-    /// Native entries are named with the local tables and the built-in LUTs.
-    /// Recovered entries have no name and no type; their label is an explicit
-    /// recovery identifier and their completeness is kept separate.
+    /// Every row of this archive, in row order, named with the local tables
+    /// and the built-in LUTs.
     pub fn entries(&self, names: &NameTables) -> Vec<ArchiveEntry> {
-        match (&self.native, &self.recovery) {
-            (Some(opened), _) => self.native_entries(opened, names),
-            (None, Some(index)) => self.recovered_entries(index),
-            (None, None) => Vec::new(),
-        }
-    }
-
-    fn native_entries(&self, opened: &Opened, names: &NameTables) -> Vec<ArchiveEntry> {
         let types = Types::default();
-        let entries: Vec<NativeEntry> = opened.metadata.entries().collect();
+        let entries: Vec<NativeEntry> = self.native.metadata.entries().collect();
         let resolved = Resolver::new(&names.table, &types, MountPrefix::EMPTY).resolve(&entries);
         let by_row: std::collections::HashMap<u32, usize> = resolved
             .rows
@@ -1400,7 +1075,6 @@ impl Archive {
             })
             .collect();
         crate::resource::assign_occurrences(&mut ids);
-        let alternates = self.alternates.as_ref();
         entries
             .into_iter()
             .zip(ids)
@@ -1409,16 +1083,14 @@ impl Archive {
                 let readability = contents_state(
                     &entry,
                     &self.source,
-                    alternates.map_or(&[][..], |alternates| alternates.sources()),
-                    opened.stream.as_ref(),
+                    self.alternates.sources(),
+                    self.native.stream.as_ref(),
                 );
                 let extension = type_id.and_then(|type_id| self.extension(type_id, &types));
                 ArchiveEntry {
-                    provenance: Provenance::Native,
                     id,
                     type_id,
                     extension,
-                    kind: None,
                     key: crate::resource::stored_key(&entry, &types),
                     logical_size: entry
                         .location
@@ -1431,42 +1103,8 @@ impl Archive {
                         .ok()
                         .and_then(|l| l.map(|l| l.stored_len)),
                     readability,
-                    completeness: None,
                     row: Some(entry.row),
-                    offset: None,
-                    native: Some(entry),
-                    recovered: None,
-                }
-            })
-            .collect()
-    }
-
-    fn recovered_entries(&self, index: &Index) -> Vec<ArchiveEntry> {
-        index
-            .entries
-            .iter()
-            .map(|entry| {
-                let extension = entry.kind.extension();
-                let id = EntryId::recovered(entry.offset, extension);
-                ArchiveEntry {
-                    provenance: Provenance::Recovered,
-                    id,
-                    type_id: None,
-                    extension: Some(extension.to_string()),
-                    kind: Some(entry.kind.name()),
-                    key: None,
-                    logical_size: Some(entry.len),
-                    stored_size: Some(entry.stored_len),
-                    readability: ContentsState {
-                        readable: Some(true),
-                        state: "recovered",
-                        reason: None,
-                    },
-                    completeness: Some(entry.status.into()),
-                    row: None,
-                    offset: Some(entry.offset),
-                    native: None,
-                    recovered: Some(entry.clone()),
+                    native: entry,
                 }
             })
             .collect()
@@ -1484,13 +1122,10 @@ impl Archive {
 
     /// Writes the decoded bytes of `entry` to `writer`, within `max_bytes`.
     ///
-    /// A native entry is decoded through its storage and, where the executable
-    /// supplied a key state, through the payload transform. When that read
-    /// fails, the entry's own stored range is decoded through the recovery
-    /// path; the entry keeps its native identity, and the returned
-    /// [`PayloadSource`] says where the bytes came from. A recovered entry is
-    /// re-decoded from the archive data and must reproduce the size the index
-    /// recorded. No path claims authenticity.
+    /// The entry is decoded through the storage its table of contents
+    /// declares and, where the executable supplied a key state, through the
+    /// payload transform. A storage or transform this build cannot decode
+    /// fails explicitly.
     pub fn write_entry(
         &self,
         entry: &ArchiveEntry,
@@ -1498,126 +1133,29 @@ impl Archive {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<WrittenContent, String> {
-        match (&entry.native, &entry.recovered) {
-            (Some(native), _) => {
-                let opened = self
-                    .native
-                    .as_ref()
-                    .ok_or_else(|| "the native table is no longer open".to_string())?;
-                let alternates = self.alternates.as_ref();
-                let sources = alternates.map_or(&[][..], |alternates| alternates.sources());
-                let transformed = matches!(native.payload_transform, Ok(true));
-                let mut payload = match native.payload(&self.source, sources) {
-                    Ok(payload) => payload,
-                    Err(err) if transformed => match opened.stream.as_ref() {
-                        Some(stream) => transformed_payload(
-                            native,
-                            &self.source,
-                            alternates.ok_or_else(|| {
-                                "the payload transform requires the archive's companion records"
-                                    .to_string()
-                            })?,
-                            stream,
-                        )?,
-                        None => {
-                            return Err(format!(
-                                "the entry cannot be read: {err}; the payload transform requires the executable that authenticated the table of contents"
-                            ));
-                        }
-                    },
-                    // The table of contents says where this entry lies. Decode
-                    // that exact range through the recovery path; when it does
-                    // not produce the declared length, the native failure stands.
-                    Err(err) => {
-                        let failure = err.to_string();
-                        return match self.entry_recovery(native, writer, max_bytes, cancel)? {
-                            Some(bytes) => Ok(WrittenContent {
-                                bytes,
-                                payload: PayloadSource::Recovered {
-                                    native_failure: failure,
-                                },
-                            }),
-                            None => Err(failure),
-                        };
-                    }
-                };
-                if payload.len() > max_bytes {
+        let native = &entry.native;
+        let transformed = matches!(native.payload_transform, Ok(true));
+        let mut payload = match native.payload(&self.source, self.alternates.sources()) {
+            Ok(payload) => payload,
+            Err(err) if transformed => match self.native.stream.as_ref() {
+                Some(stream) => {
+                    transformed_payload(native, &self.source, &self.alternates, stream)?
+                }
+                None => {
                     return Err(format!(
-                        "the entry holds {} bytes, more than the {max_bytes} byte output limit",
-                        payload.len()
+                        "the entry cannot be read: {err}; the payload transform requires the executable that authenticated the table of contents"
                     ));
                 }
-                copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent {
-                    bytes,
-                    payload: PayloadSource::Native,
-                })
-            }
-            (None, Some(recovered)) => {
-                let index = self
-                    .recovery
-                    .as_ref()
-                    .ok_or_else(|| "the recovery index is no longer open".to_string())?;
-                let before = recovered.len;
-                let written = rpf::read_entry(
-                    self.source.clone(),
-                    index,
-                    recovered,
-                    max_bytes,
-                    writer,
-                    cancel,
-                )
-                .map_err(|err| err.to_string())?;
-                if written != before {
-                    return Err(format!(
-                        "the recovered entry decoded to {written} bytes, not the {before} the index recorded"
-                    ));
-                }
-                Ok(WrittenContent {
-                    bytes: written,
-                    payload: PayloadSource::Recovered {
-                        native_failure: String::new(),
-                    },
-                })
-            }
-            (None, None) => Err("the entry has no readable contents".to_string()),
-        }
-    }
-
-    /// Decodes a native entry from the stored range its table of contents
-    /// declares, when the native read path could not.
-    ///
-    /// The correspondence is exact, not approximate: the streams must start
-    /// where the declaration puts them and must inflate to exactly the logical
-    /// length it declares. An entry read through an alternate source is not
-    /// attempted, because that source's offsets do not address this archive.
-    /// `Ok(None)` means no stream matching the declaration was found.
-    fn entry_recovery(
-        &self,
-        native: &NativeEntry,
-        writer: &mut dyn Write,
-        max_bytes: u64,
-        cancel: &AtomicBool,
-    ) -> Result<Option<u64>, String> {
-        if !matches!(native.read_source, Ok(None)) {
-            return Ok(None);
-        }
-        let Ok(Some(location)) = native.location else {
-            return Ok(None);
+            },
+            Err(err) => return Err(err.to_string()),
         };
-        if location.logical_len > max_bytes {
-            return Ok(None);
+        if payload.len() > max_bytes {
+            return Err(format!(
+                "the entry holds {} bytes, more than the {max_bytes} byte output limit",
+                payload.len()
+            ));
         }
-        rpf::read_streams_from(
-            self.source.clone(),
-            self.source.len(),
-            location.payload_offset,
-            location.stored_len,
-            location.logical_len,
-            max_bytes,
-            writer,
-            cancel,
-        )
-        .map_err(|err| err.to_string())
+        copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent { bytes })
     }
 
     /// Writes the entry's bytes as stored, when the storage keeps them
@@ -1630,18 +1168,9 @@ impl Archive {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
-        let Some(native) = &entry.native else {
-            return Err(
-                "a recovered entry has no stored representation separate from its decoded bytes"
-                    .to_string(),
-            );
-        };
-        let sources = self
-            .alternates
-            .as_ref()
-            .map_or(&[][..], |alternates| alternates.sources());
+        let native = &entry.native;
         let view = native
-            .raw_source(&self.source, sources)
+            .raw_source(&self.source, self.alternates.sources())
             .map_err(|err| err.to_string())?;
         if view.len() > max_bytes {
             return Err(format!(
@@ -1670,10 +1199,8 @@ impl Archive {
         Ok(written)
     }
 
-    /// Opens an entry that holds another archive. The child archive gets the
-    /// same access strategy as this one, but its own mode, because a failure
-    /// to resolve one table of contents never forces another archive into
-    /// recovery.
+    /// Opens an entry that holds another archive. The child archive reads its
+    /// own table of contents with the same executable context.
     pub fn open_child(
         &self,
         entry: &ArchiveEntry,
@@ -1683,50 +1210,14 @@ impl Archive {
         let failed = NestedError::Failed;
         let path = self.nested_path(entry);
         let label = path.archive_display();
-        let (source, spooled) = match (&entry.native, &entry.recovered) {
-            (Some(native), _) => {
-                let opened = self
-                    .native
-                    .as_ref()
-                    .ok_or_else(|| failed("the native table is no longer open".to_string()))?;
-                let alternates = self.alternates.as_ref();
-                let sources = alternates.map_or(&[][..], |alternates| alternates.sources());
-                nested_source(native, opened, sources, limits, options.cancel)?
-            }
-            (None, Some(recovered)) => {
-                let index = self
-                    .recovery
-                    .as_ref()
-                    .ok_or_else(|| failed("the recovery index is no longer open".to_string()))?;
-                let size = recovered.len;
-                if size > limits.max_nested_bytes {
-                    return Err(failed(format!(
-                        "the entry stores an archive of {size} bytes, over the nested-archive limit"
-                    )));
-                }
-                if limits.spooled.saturating_add(size) > limits.max_spool_bytes {
-                    return Err(NestedError::SpoolBudget { size });
-                }
-                let mut buffer = Vec::new();
-                rpf::read_entry(
-                    self.source.clone(),
-                    index,
-                    recovered,
-                    limits.max_nested_bytes,
-                    &mut buffer,
-                    options.cancel,
-                )
-                .map_err(|err| failed(err.to_string()))?;
-                let file = tempfile::tempfile()
-                    .map_err(|err| failed(format!("cannot create temporary storage: {err}")))?;
-                let mut file = file;
-                file.write_all(&buffer)
-                    .map_err(|err| failed(format!("cannot write temporary storage: {err}")))?;
-                (source_from_file(file).map_err(failed)?, size)
-            }
-            (None, None) => return Err(failed("the entry has no readable contents".to_string())),
-        };
-        let archive = Archive::open_source(source, self.origin.clone(), label, path, options, None)
+        let (source, spooled) = nested_source(
+            &entry.native,
+            &self.native,
+            self.alternates.sources(),
+            limits,
+            options.cancel,
+        )?;
+        let archive = Archive::open_source(source, self.origin.clone(), label, path, options)
             .map_err(|err| failed(err.to_string()))?;
         Ok((archive, spooled))
     }
@@ -1786,13 +1277,7 @@ pub enum ResolveError {
     /// The root file itself could not be opened.
     Root(String),
     /// A component named no entry of the archive at that level.
-    Missing {
-        archive: String,
-        component: String,
-        /// The access mode used at that level, so the report can say whether
-        /// recovery may simply not have found it.
-        mode: Mode,
-    },
+    Missing { archive: String, component: String },
     /// A component matched more than one entry.
     Ambiguous {
         archive: String,
@@ -1809,18 +1294,8 @@ impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ResolveError::Root(reason) => write!(f, "{reason}"),
-            ResolveError::Missing {
-                archive,
-                component,
-                mode,
-            } => {
-                write!(f, "'{component}' is not an entry of {archive}")?;
-                if !mode.is_native() {
-                    f.write_str(
-                        "; this archive is read through recovery, which cannot find every original entry",
-                    )?;
-                }
-                Ok(())
+            ResolveError::Missing { archive, component } => {
+                write!(f, "'{component}' is not an entry of {archive}")
             }
             ResolveError::Ambiguous {
                 archive,
@@ -1897,7 +1372,6 @@ pub fn resolve_path(
                 return Err(ResolveError::Missing {
                     archive: archive.path.archive_display(),
                     component: component.clone(),
-                    mode: archive.mode(),
                 });
             }
             1 => found.into_iter().next().expect("one entry"),
@@ -1919,7 +1393,7 @@ pub fn resolve_path(
             last = Some(entry);
             break;
         }
-        if !entry.is_archive_type() && entry.kind.is_none() {
+        if !entry.is_archive_type() {
             return Err(ResolveError::NotAnArchive {
                 archive: archive.path.archive_display(),
                 component: component.clone(),
@@ -1947,18 +1421,13 @@ pub fn canonical_root(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-/// The extension the engine declares for a type, or the recovered kind's.
+/// The extension the engine declares for a type.
 pub fn entry_extension(entry: &ArchiveEntry) -> Option<&str> {
     entry.extension.as_deref()
 }
 
 /// Why an entry has no confirmed key, for a report.
 pub fn entry_limitation(entry: &ArchiveEntry) -> Option<&'static str> {
-    if entry.provenance == Provenance::Recovered {
-        return Some(
-            "recovered from the archive data; the original name, path and metadata are unknown",
-        );
-    }
     entry.id.limitation()
 }
 
@@ -1969,11 +1438,9 @@ mod tests {
 
     fn entry(id: EntryId) -> ArchiveEntry {
         ArchiveEntry {
-            provenance: Provenance::Native,
             id,
             type_id: None,
             extension: None,
-            kind: None,
             key: None,
             logical_size: None,
             stored_size: None,
@@ -1982,11 +1449,19 @@ mod tests {
                 state: "stored",
                 reason: None,
             },
-            completeness: None,
             row: None,
-            offset: None,
-            native: None,
-            recovered: None,
+            native: NativeEntry {
+                row: 0,
+                location: Ok(None),
+                name_hash: Ok(None),
+                name_key: Ok(None),
+                chunks: Ok(None),
+                payload_transform: Ok(false),
+                payload_cipher: Ok(None),
+                payload_range: Ok(None),
+                read_source: Ok(None),
+                payload_end: None,
+            },
         }
     }
 

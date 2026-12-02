@@ -2,7 +2,7 @@
 //!
 //! Metadata that the engine reads as stored is used directly. Metadata that the
 //! engine processes first is used only after it authenticated against a local
-//! executable (see [`super::rpf`]), or recovered by scanning instead.
+//! executable (see [`super::rpf`]).
 //!
 //! The table holds hashes of entry names, not names. Each entry has a
 //! canonical resource path: the archive hierarchy, then a verified
@@ -52,21 +52,13 @@ const ROW_NOTE: &str = "Listed from the archive's table of contents. The path is
 /// Why the stored table of contents cannot be read as it is.
 #[derive(Debug, Clone)]
 /// The two cases are kept apart on purpose: one is solved by a compatible
-/// executable, the other only by scanning or not at all.
+/// executable, the other needs a different archive or build.
 pub enum Unreadable {
     /// The engine processes the metadata before reading it. A local executable
     /// can authenticate and decode it.
     Processed(Arc<str>),
     /// The stored metadata is not usable, whatever executable is supplied.
     Malformed(Arc<str>),
-}
-
-impl Unreadable {
-    pub fn reason(&self) -> &Arc<str> {
-        match self {
-            Unreadable::Processed(reason) | Unreadable::Malformed(reason) => reason,
-        }
-    }
 }
 
 /// How the listed table of contents was obtained.

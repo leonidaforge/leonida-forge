@@ -394,7 +394,7 @@ fn lists_entries_from_the_table_of_contents() {
         assert!(files::read(&path.join(alias)).is_err(), "{alias}");
     }
     assert!(files::list(&entries[1].path).is_err());
-    assert!(files::list(&path.join("Recovered Entries")).is_err());
+    assert!(files::list(&path.join("no-such-folder")).is_err());
 }
 
 #[test]
@@ -944,7 +944,7 @@ fn unsafe_names_are_not_used_for_folders() {
 }
 
 #[test]
-fn unusable_tables_fall_back_to_recovery() {
+fn unusable_tables_are_not_listed() {
     let temp = tempfile::tempdir().unwrap();
     // Encrypted, as in real archives.
     let encrypted = temp.path().join("encrypted.rpf");
@@ -959,25 +959,12 @@ fn unusable_tables_fall_back_to_recovery() {
     let malformed = temp.path().join("malformed.rpf");
     fs::write(&malformed, broken).unwrap();
 
-    for (path, reason) in [
-        (
-            &encrypted,
-            "The table of contents is processed before use: it is encrypted: the static pass \
-             decrypts it with cipher type 16",
-        ),
-        (&malformed, "The table of contents could not be read:"),
-    ] {
-        assert!(prepare_required(&files::list(path).unwrap_err()).is_some());
-        assert_eq!(names_of(&list_opened(path)), [files::rpf::RECOVERED]);
-        let note = files::describe(path).unwrap();
-        assert!(note.starts_with(reason), "{note}");
-        assert!(note.contains("recovered from zlib streams"), "{note}");
-    }
-    assert!(
-        files::describe(&malformed)
-            .unwrap()
-            .contains("primary area ends inside the header")
-    );
+    let err = files::list(&encrypted).unwrap_err();
+    assert!(prepare_required(&err).is_some(), "{err}");
+    let err = files::list(&malformed).unwrap_err();
+    assert!(prepare_required(&err).is_some(), "{err}");
+    assert!(files::describe(&encrypted).is_none());
+    assert!(files::describe(&malformed).is_none());
 }
 
 #[test]
@@ -1020,7 +1007,8 @@ fn raw_entries_open_as_nested_archives() {
         files::read(&row(1).join("unidentified")).unwrap(),
         b"deep leaf"
     );
-    assert_eq!(names_of(&list_opened(&row(2))), [files::rpf::RECOVERED]);
+    let err = files::list(&row(2)).unwrap_err();
+    assert!(prepare_required(&err).is_some(), "{err}");
     // Recognised by content, then listed as an archive.
     let listed = files::list(&path).unwrap();
     assert_eq!(listed[0].kind, EntryKind::Archive);
@@ -1060,11 +1048,10 @@ fn encrypted_tables_are_never_read_in_full() {
     let path = temp.path().join("encrypted.rpf");
     fs::write(&path, rpf_bytes(&[zlib(b"<?xml version=\"1.0\"?><a/>")])).unwrap();
     let before = full_reads();
-    // Listing before the scan, preparing, listing and describing.
+    // Listing and describing a processed table never read it in full.
     assert!(prepare_required(&files::list(&path).unwrap_err()).is_some());
     assert!(prepare_required(&files::list(&path).unwrap_err()).is_some());
-    assert_eq!(names_of(&list_opened(&path)), [files::rpf::RECOVERED]);
-    assert!(files::describe(&path).unwrap().contains("encrypted"));
+    assert!(files::describe(&path).is_none());
     // A changed archive is probed again, still without a full read.
     fs::write(
         &path,
@@ -1108,23 +1095,22 @@ fn passes_other_than_decryption_are_named_as_such() {
     archive_pass[0x40..0x42].copy_from_slice(&1u16.to_le_bytes());
     let before = full_reads();
     for (name, bytes, expected) in [
-        (
-            "no_op.rpf",
-            no_op,
-            "the static pass processes it with cipher type 0, a no-op cipher",
-        ),
+        ("no_op.rpf", no_op, "cipher type 0, a no-op cipher"),
         (
             "archive_pass.rpf",
             archive_pass,
-            "the archive pass processes it with cipher type 0, a no-op cipher",
+            "cipher type 0, a no-op cipher",
         ),
     ] {
         let path = temp.path().join(name);
         fs::write(&path, bytes).unwrap();
-        list_opened(&path);
-        let note = files::describe(&path).unwrap();
-        assert!(note.contains(expected), "{note}");
-        assert!(!note.contains("encrypted"), "{note}");
+        let err =
+            archive::prepare(&path, &Progress::default(), &AtomicBool::new(false)).unwrap_err();
+        let (_, reason) = archive::executable_required(&err).unwrap();
+        assert!(reason.contains(expected), "{reason}");
+        assert!(!reason.contains("encrypted"), "{reason}");
+        assert!(files::list(&path).is_err());
+        assert!(files::describe(&path).is_none());
     }
     assert_eq!(full_reads(), before);
 }

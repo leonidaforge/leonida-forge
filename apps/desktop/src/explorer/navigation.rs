@@ -310,16 +310,16 @@ mod tests {
     #[test]
     fn navigates_into_and_out_of_archives() {
         let workspace = workspace();
-        let inside = p(r"D:\Games\GTA VI\data.rpf\Recovered Entries\XML");
+        let inside = p(r"D:\Games\GTA VI\data.rpf\data\xml");
         let labels: Vec<_> = workspace
             .breadcrumbs(&inside)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
-        assert_eq!(labels, ["GTA VI", "data.rpf", "Recovered Entries", "XML"]);
+        assert_eq!(labels, ["GTA VI", "data.rpf", "data", "xml"]);
         assert_eq!(
             workspace.parent_within_root(&inside),
-            Some(p(r"D:\Games\GTA VI\data.rpf\Recovered Entries"))
+            Some(p(r"D:\Games\GTA VI\data.rpf\data"))
         );
         assert_eq!(
             workspace.ancestors_within_root(&inside)[1],
@@ -346,10 +346,10 @@ mod tests {
     fn navigates_through_nested_archives() {
         let workspace = workspace();
         let rpf = p(r"D:\Games\GTA VI\data.rpf");
-        let folder = rpf.join(r"Recovered Entries\Unidentified");
-        let zip = folder.join("0x0000001000.bin");
+        let folder = rpf.join("data");
+        let zip = folder.join("vehicles.bin");
         let inner_rpf = zip.join(r"cars\vehicles.rpf");
-        let inside = inner_rpf.join(r"Recovered Entries\XML");
+        let inside = inner_rpf.join("xml");
 
         let labels: Vec<_> = workspace
             .breadcrumbs(&inside)
@@ -361,13 +361,11 @@ mod tests {
             [
                 "GTA VI",
                 "data.rpf",
-                "Recovered Entries",
-                "Unidentified",
-                "0x0000001000.bin",
+                "data",
+                "vehicles.bin",
                 "cars",
                 "vehicles.rpf",
-                "Recovered Entries",
-                "XML"
+                "xml"
             ]
         );
         // Up from an archive leads to the folder that holds it, inside its

@@ -8,7 +8,9 @@
 //! `lforge archive info|ls|search|inspect|extract` are.
 //!
 //! The table of contents is the only source of entries. Nothing here scans a
-//! data area to guess what an archive holds.
+//! data area to guess what an archive holds. `archive inspect` owns the
+//! documented raw, sampling, block and verification options; the diagnostic
+//! report keeps them only as hidden compatibility switches for its own schema.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -80,24 +82,24 @@ pub enum Command {
         #[arg(long, value_name = "INDEX", conflicts_with = "row")]
         zip: Option<usize>,
         /// Inspect the bytes as stored instead of the decoded payload
-        #[arg(long)]
+        #[arg(long, hide = true)]
         raw: bool,
         /// The executable to recognize the metadata key provider in. Required
         /// only for encrypted metadata
         #[arg(long = "exe", value_name = "PATH")]
         executable: Option<PathBuf>,
-        /// Records and entries included in the report
-        #[arg(long, default_value_t = crate::inspect::DEFAULT_SAMPLE)]
+        /// Records and entries included in the diagnostic report
+        #[arg(long, hide = true, default_value_t = crate::inspect::DEFAULT_SAMPLE)]
         sample: usize,
         /// Read every block's storage class instead of the first sample
-        #[arg(long)]
+        #[arg(long, hide = true)]
         blocks: bool,
         /// List every block's storage class and no records, so a large
         /// document can be examined block by block
         #[arg(long = "block-table", requires = "metadata_output")]
         block_table: bool,
         /// Decode every decodable block and report what fails
-        #[arg(long)]
+        #[arg(long, hide = true)]
         verify: bool,
         /// A local name table used to name metadata structure and field
         /// hashes. Repeatable. Defaults to `<archive>.names.txt` when it

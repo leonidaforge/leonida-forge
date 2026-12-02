@@ -25,15 +25,13 @@ const LIST_COLUMN_GAP: f32 = 4.;
 const NOTE_HEIGHT: f32 = 44.;
 const PROGRESS_WIDTH: f32 = 280.;
 const INDEXING_NOTE: &str = "Archives stored in other archives are decompressed to a temporary \
-     file first. RPF9 entries are recovered by scanning the archive data, without names or \
-     folders. The result is kept until the archive changes.";
+     file first. The result is kept until the archive changes.";
 const AUTHENTICATING_NOTE: &str = "The archive's table of contents is processed before use. It is \
      read only when the signature verifies against the selected executable. This can take a \
      moment on a large executable.";
 const NEEDS_EXECUTABLE_NOTE: &str = "Selecting a compatible local game executable lets the \
      archive's own table of contents be read and authenticated, with entry names as hashes, sizes \
-     and types. Recovering by scanning reads the archive data instead and lists entries by kind \
-     and offset. The two are never mixed.";
+     and types.";
 const IMAGE_ICON_COLOR: u32 = 0x7fb4ff;
 const DETAILS_NAME_MIN_WIDTH: f32 = 110.;
 
@@ -299,14 +297,14 @@ impl Explorer {
             Some(Listing::Indexing(archive)) => {
                 return self.render_indexing(archive.clone(), cx).into_any_element();
             }
-            Some(Listing::NeedsExecutable { archive, reason }) => {
+            Some(Listing::NeedsExecutable { reason, .. }) => {
                 return self
-                    .render_needs_executable(archive.clone(), reason.clone(), false, cx)
+                    .render_needs_executable(reason.clone(), false, cx)
                     .into_any_element();
             }
-            Some(Listing::AuthenticationFailed { archive, message }) => {
+            Some(Listing::AuthenticationFailed { message, .. }) => {
                 return self
-                    .render_needs_executable(archive.clone(), message.clone(), true, cx)
+                    .render_needs_executable(message.clone(), true, cx)
                     .into_any_element();
             }
             Some(Listing::Failed(err)) => {
@@ -420,23 +418,21 @@ impl Explorer {
         }
     }
 
-    /// Shown while an archive is decompressed, authenticated or scanned before
-    /// its contents can be listed.
+    /// Shown while an archive is decompressed or authenticated before its
+    /// contents can be listed.
     fn render_indexing(&self, archive: PathBuf, cx: &Context<Self>) -> impl IntoElement {
         let state = self.indexing_state(&archive);
         let running = state.is_some();
         let (fraction, stage, cancelling) = state.unwrap_or((None, Stage::OPENING, false));
         let headline = match stage {
             Stage::VERIFYING => "Authenticating the table of contents…",
-            Stage::SCANNING => "Recovering entries by scanning…",
             _ => match fraction {
-                Some(_) => "Indexing archive…",
+                Some(_) => "Reading archive…",
                 None => "Opening archive…",
             },
         };
         let note = match stage {
             Stage::VERIFYING => AUTHENTICATING_NOTE,
-            Stage::SCANNING => INDEXING_NOTE,
             _ => INDEXING_NOTE,
         };
         div()
@@ -484,12 +480,10 @@ impl Explorer {
     }
 
     /// Shown when an archive's stored metadata needs an executable, or did not
-    /// authenticate with the selected one. The user either selects an
-    /// executable or chooses to scan the archive data. Native entries are
-    /// never listed unauthenticated.
+    /// authenticate with the selected one. The user selects a compatible
+    /// executable. Entries are never listed unauthenticated.
     fn render_needs_executable(
         &self,
-        archive: PathBuf,
         message: String,
         failed: bool,
         cx: &Context<Self>,
@@ -544,23 +538,12 @@ impl Explorer {
                     .child(NEEDS_EXECUTABLE_NOTE),
             )
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(
-                        ui::button("choose-executable", "Select Game Executable…").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.choose_executable(cx)
-                            }),
-                        ),
-                    )
-                    .child(ui::button("scan-instead", "Recover by Scanning").on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.scan_instead(archive.clone(), cx)
-                        }),
-                    )),
+                ui::button("choose-executable", "Select Game Executable…").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.choose_executable(cx)
+                    },
+                )),
             )
     }
 

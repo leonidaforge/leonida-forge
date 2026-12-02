@@ -53,9 +53,6 @@ pub enum Locator {
     Row(u32),
     /// A ZIP central-directory index.
     Zip(usize),
-    /// The archive offset of the first stream of a recovered entry. Stable
-    /// across independent scans of unchanged bytes.
-    Recovered(u64),
 }
 
 impl Locator {
@@ -64,7 +61,6 @@ impl Locator {
         match self {
             Locator::Row(row) => format!("row:{row}"),
             Locator::Zip(index) => format!("zip:{index}"),
-            Locator::Recovered(offset) => format!("recovered:0x{offset:010X}"),
         }
     }
 
@@ -73,7 +69,6 @@ impl Locator {
         match self {
             Locator::Row(row) => format!("row {row}"),
             Locator::Zip(index) => format!("zip entry {index}"),
-            Locator::Recovered(offset) => format!("recovered entry at 0x{offset:010X}"),
         }
     }
 }
@@ -142,21 +137,6 @@ impl EntryId {
             _ => None,
         };
         Self::new(key, type_id, name)
-    }
-
-    /// An entry recovered by scanning the data area. It has no stored key and
-    /// no original name, so its label is an explicit recovery identifier
-    /// derived from the archive offset, and its identity is that offset.
-    pub fn recovered(offset: u64, extension: &str) -> Self {
-        Self {
-            key: None,
-            type_id: None,
-            name: Some(format!("recovered-0x{offset:010X}.{extension}")),
-            ambiguous: Vec::new(),
-            locator: Some(Locator::Recovered(offset)),
-            duplicate: 1,
-            duplicates: 1,
-        }
     }
 
     /// A native RPF9 row with its resolution.
@@ -701,13 +681,6 @@ mod tests {
         assign_occurrences(&mut entries);
         assert_eq!(entries[0].display(), "X.xml~1");
         assert_eq!(entries[1].display(), "x.xml~2");
-    }
-
-    #[test]
-    fn a_recovered_entry_is_addressed_by_its_archive_offset() {
-        let entry = EntryId::recovered(0xB000, "xml");
-        assert_eq!(entry.display(), "recovered-0x000000B000.xml");
-        assert_eq!(entry.identity(), "recovered:0x000000B000");
     }
 
     #[test]

@@ -78,12 +78,10 @@ enum Listing {
     /// The archive's stored metadata needs processing, and no executable that
     /// can authenticate it is selected.
     NeedsExecutable {
-        archive: PathBuf,
         reason: String,
     },
     /// The stored metadata did not authenticate with the selected executable.
     AuthenticationFailed {
-        archive: PathBuf,
         message: String,
     },
     Loaded(Arc<Vec<Entry>>),
@@ -97,7 +95,7 @@ enum Loaded {
     Failed(String),
 }
 
-/// A background scan of one archive.
+/// Background preparation of one archive.
 struct IndexJob {
     progress: Arc<Progress>,
     stage: Arc<files::archive::Stage>,
@@ -529,7 +527,7 @@ impl Explorer {
                         Listing::Loaded(Arc::new(entries))
                     }
                     Loaded::NeedsIndex(archive) => {
-                        this.start_indexing(archive.clone(), false, cx);
+                        this.start_indexing(archive.clone(), cx);
                         Listing::Indexing(archive)
                     }
                     Loaded::Failed(err) => Listing::Failed(err),
@@ -544,10 +542,9 @@ impl Explorer {
     }
 
     /// Opens an archive in the background: decompresses it from the archive
-    /// it is stored in, authenticates its table of contents where possible and
-    /// scans it, as needed. Listings waiting for it are loaded again when the
-    /// scan ends.
-    fn start_indexing(&mut self, archive: PathBuf, allow_scan: bool, cx: &mut Context<Self>) {
+    /// it is stored in and authenticates its table of contents where needed.
+    /// Listings waiting for it are loaded again when preparation ends.
+    fn start_indexing(&mut self, archive: PathBuf, cx: &mut Context<Self>) {
         if self.indexing.contains_key(&archive) {
             return;
         }
@@ -563,9 +560,7 @@ impl Explorer {
                 cancel.clone(),
             );
             async move {
-                files::archive::prepare_with(
-                    &archive, &access, allow_scan, &stage, &progress, &cancel,
-                )
+                files::archive::prepare_with(&archive, &access, false, &stage, &progress, &cancel)
             }
         });
         let work = cx.spawn({
@@ -623,26 +618,21 @@ impl Explorer {
                 }
             }
             Err(err) => {
-                let listing =
-                    if let Some((archive, reason)) = files::archive::executable_required(&err) {
-                        Listing::NeedsExecutable {
-                            archive: archive.to_path_buf(),
-                            reason: reason.to_string(),
-                        }
-                    } else if let Some((archive, message)) =
-                        files::archive::authentication_failure(&err)
-                    {
-                        Listing::AuthenticationFailed {
-                            archive: archive.to_path_buf(),
-                            message: message.to_string(),
-                        }
-                    } else if err.kind() == io::ErrorKind::Interrupted {
-                        Listing::Failed(
-                            "Opening the archive was cancelled. Press F5 to open it.".to_string(),
-                        )
-                    } else {
-                        Listing::Failed(format!("The archive could not be opened: {err}"))
-                    };
+                let listing = if let Some((_, reason)) = files::archive::executable_required(&err) {
+                    Listing::NeedsExecutable {
+                        reason: reason.to_string(),
+                    }
+                } else if let Some((_, message)) = files::archive::authentication_failure(&err) {
+                    Listing::AuthenticationFailed {
+                        message: message.to_string(),
+                    }
+                } else if err.kind() == io::ErrorKind::Interrupted {
+                    Listing::Failed(
+                        "Opening the archive was cancelled. Press F5 to open it.".to_string(),
+                    )
+                } else {
+                    Listing::Failed(format!("The archive could not be opened: {err}"))
+                };
                 for dir in waiting {
                     self.listings.insert(dir, listing.clone());
                 }
@@ -774,8 +764,8 @@ impl Explorer {
                     // path stays out of the log.
                     Err(err) => ExecutableState::Failed(err.to_string()),
                 };
-                // Listings read before this selection may have been recovered
-                // instead; they are listed again with the new context.
+                // Listings that waited for an executable are read again with
+                // the new context.
                 this.refresh(cx);
                 cx.notify();
             })
@@ -784,8 +774,8 @@ impl Explorer {
         .detach();
     }
 
-    /// Lists again the folders that wait for an executable, so an archive that
-    /// was listed from recovered data is re-read with the new context.
+    /// Lists again the folders that wait for an executable, so the archive is
+    /// read with the new context.
     fn reload_waiting_listings(&mut self, cx: &mut Context<Self>) {
         let dirs: Vec<PathBuf> = self
             .listings
@@ -839,24 +829,6 @@ impl Explorer {
         self.executable = ExecutableState::Unset;
         self.schedule_save(cx);
         self.reload_waiting_listings(cx);
-        cx.notify();
-    }
-
-    /// Recovers the archive's entries by scanning its own data, instead of
-    /// authenticating its table of contents. The user chooses this when no
-    /// executable matches. Recovered entries are kept apart from native ones.
-    fn scan_instead(&mut self, archive: PathBuf, cx: &mut Context<Self>) {
-        for listing in self.listings.values_mut() {
-            let waiting = match listing {
-                Listing::NeedsExecutable { archive: a, .. }
-                | Listing::AuthenticationFailed { archive: a, .. } => *a == archive,
-                _ => false,
-            };
-            if waiting {
-                *listing = Listing::Indexing(archive.clone());
-            }
-        }
-        self.start_indexing(archive, true, cx);
         cx.notify();
     }
 
@@ -1344,11 +1316,10 @@ impl Explorer {
         };
         let source = entry.path.clone();
         let label = entry.name.clone();
-        let caveat = export_caveat(entry);
         let dir = initial_export_dir(&source);
-        // Generated names for recovered and native RPF9 entries; a ZIP entry's
-        // own name otherwise. Only a suggestion: the dialog returns the
-        // destination, and no entry name is joined to a path.
+        // Generated names for RPF9 entries; a ZIP entry's own name otherwise.
+        // Only a suggestion: the dialog returns the destination, and no entry
+        // name is joined to a path.
         let prompt = cx.prompt_for_new_path(&dir, Some(entry.name.as_str()));
         cx.spawn(async move |this, cx| {
             let dest = match prompt.await {
@@ -1372,7 +1343,7 @@ impl Explorer {
                 }
             };
             this.update(cx, |this, cx| {
-                this.run_export(generation, source, label, caveat, dest, cx)
+                this.run_export(generation, source, label, dest, cx)
             })
             .ok();
         })
@@ -1388,7 +1359,6 @@ impl Explorer {
         generation: u64,
         source: PathBuf,
         label: String,
-        caveat: Option<String>,
         dest: PathBuf,
         cx: &mut Context<Self>,
     ) {
@@ -1411,7 +1381,7 @@ impl Explorer {
                     })
                     .await;
                 this.update(cx, |this, cx| {
-                    this.finish_export(generation, &dest, caveat.as_deref(), result, cx)
+                    this.finish_export(generation, &dest, result, cx)
                 })
                 .ok();
             }
@@ -1430,14 +1400,13 @@ impl Explorer {
         &mut self,
         generation: u64,
         dest: &Path,
-        caveat: Option<&str>,
         result: io::Result<u64>,
         cx: &mut Context<Self>,
     ) {
         if self.export.as_ref().map(|export| export.generation) != Some(generation) {
             return;
         }
-        match export_outcome(result, caveat, dest) {
+        match export_outcome(result, dest) {
             ExportOutcome::Cancelled => self.export = None,
             ExportOutcome::Done(message) => {
                 if let Some(export) = &mut self.export {
@@ -2135,8 +2104,7 @@ fn window_title(path: &Path) -> String {
 fn stage_label(stage: u8) -> &'static str {
     match stage {
         Stage::VERIFYING => "Authenticating…",
-        Stage::SCANNING => "Scanning…",
-        _ => "Indexing archive…",
+        _ => "Opening archive…",
     }
 }
 
@@ -2149,14 +2117,6 @@ fn initial_export_dir(source: &Path) -> PathBuf {
     on_disk.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
-/// A caveat for the recovery status of `entry`, or `None` when its status is
-/// not in doubt. Reuses the status text shown in the preview, so an exported
-/// partial or unverified entry is not presented as a whole, verified file.
-fn export_caveat(entry: &Entry) -> Option<String> {
-    let (_, status) = entry.details.iter().find(|(label, _)| *label == "Status")?;
-    (!status.starts_with("Complete")).then(|| status.clone())
-}
-
 /// Whether a new export may begin. Only one export runs at a time: a new one
 /// is refused while another is still writing, so a second Save As cannot take
 /// over or cancel an export already in progress. A finished result waiting to
@@ -2167,21 +2127,14 @@ fn can_start_export(current: Option<&ExportState>) -> bool {
 
 /// Builds the result shown when an export ends. The success message is
 /// deliberately neutral: it never implies the saved bytes are a verified or
-/// byte-identical original file. Any recovery caveat is appended.
-fn export_outcome(result: io::Result<u64>, caveat: Option<&str>, dest: &Path) -> ExportOutcome {
+/// byte-identical original file.
+fn export_outcome(result: io::Result<u64>, dest: &Path) -> ExportOutcome {
     let name = window_title(dest);
     match result {
-        Ok(bytes) => {
-            let mut message = format!(
-                "Saved {} bytes to {name}.",
-                files::format_bytes_exact(bytes)
-            );
-            if let Some(caveat) = caveat {
-                message.push('\n');
-                message.push_str(caveat);
-            }
-            ExportOutcome::Done(message)
-        }
+        Ok(bytes) => ExportOutcome::Done(format!(
+            "Saved {} bytes to {name}.",
+            files::format_bytes_exact(bytes)
+        )),
         Err(err) if err.kind() == io::ErrorKind::Interrupted => ExportOutcome::Cancelled,
         Err(err) => ExportOutcome::Failed(format!("Could not save {name}: {err}")),
     }
@@ -2213,9 +2166,7 @@ fn open_image_viewer(path: PathBuf, access: Access, cx: &mut App) {
 }
 
 /// How an entry is recognised as a model. Native type 2 (drawable), type 3
-/// (fragment) and type 4 (drawable dictionary) rows are model resources; a
-/// recovered resource needs a content check first because the recovery tree
-/// also holds texture dictionaries and other resources.
+/// (fragment) and type 4 (drawable dictionary) rows are model resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModelEntryKind {
     Direct,
@@ -2327,18 +2278,6 @@ fn open_dictionary_viewer(path: PathBuf, access: Access, gta_root: Option<PathBu
 mod export_tests {
     use super::*;
 
-    fn file_entry(name: &str, details: Vec<(&'static str, String)>) -> Entry {
-        let mut entry = Entry::new(
-            name.to_string(),
-            PathBuf::from(name),
-            EntryKind::File,
-            Some(10),
-            None,
-        );
-        entry.details = details;
-        entry
-    }
-
     #[test]
     fn details_columns_clamp_to_their_limits() {
         assert_eq!(clamp_details_column(10.), MIN_DETAILS_COLUMN);
@@ -2362,28 +2301,9 @@ mod export_tests {
     }
 
     #[test]
-    fn caveat_is_added_only_for_uncertain_status() {
-        let complete = file_entry("0x0000000100.dds", vec![("Status", "Complete: …".into())]);
-        assert!(export_caveat(&complete).is_none());
-
-        let unverified = file_entry(
-            "0x0000000100.bin",
-            vec![("Status", "Unverified: no known file signature".into())],
-        );
-        assert_eq!(
-            export_caveat(&unverified).as_deref(),
-            Some("Unverified: no known file signature")
-        );
-
-        // A native entry has no recovery status, so no caveat.
-        let native = file_entry("Row 00000", vec![("Offset", "0x100".into())]);
-        assert!(export_caveat(&native).is_none());
-    }
-
-    #[test]
     fn outcome_messages_are_neutral_and_honest() {
         let dest = Path::new("out").join("texture.dds");
-        match export_outcome(Ok(2048), None, &dest) {
+        match export_outcome(Ok(2048), &dest) {
             ExportOutcome::Done(message) => {
                 assert!(
                     message.contains("Saved 2,048 bytes to texture.dds."),
@@ -2393,19 +2313,13 @@ mod export_tests {
             }
             _ => panic!("expected a completed export"),
         }
-        match export_outcome(Ok(2048), Some("Unverified: may be partial"), &dest) {
-            ExportOutcome::Done(message) => {
-                assert!(message.contains("Unverified: may be partial"), "{message}");
-            }
-            _ => panic!("expected a completed export"),
-        }
         let cancelled = io::Error::new(io::ErrorKind::Interrupted, "cancelled");
         assert!(matches!(
-            export_outcome(Err(cancelled), None, &dest),
+            export_outcome(Err(cancelled), &dest),
             ExportOutcome::Cancelled
         ));
         let failed = io::Error::other("disk full");
-        match export_outcome(Err(failed), None, &dest) {
+        match export_outcome(Err(failed), &dest) {
             ExportOutcome::Failed(message) => {
                 assert!(message.contains("Could not save texture.dds"), "{message}");
                 assert!(message.contains("disk full"), "{message}");
@@ -2485,15 +2399,14 @@ mod export_tests {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("pack.rpf");
         std::fs::write(&archive, b"9FPR0000").unwrap();
-        let entry = archive.join("Recovered Entries").join("XML").join("x.xml");
+        let entry = archive.join("data").join("x.xml");
         assert_eq!(initial_export_dir(&entry), temp.path());
     }
 
     #[test]
     fn archive_steps_have_short_labels() {
         assert_eq!(stage_label(Stage::VERIFYING), "Authenticating…");
-        assert_eq!(stage_label(Stage::SCANNING), "Scanning…");
-        assert_eq!(stage_label(Stage::OPENING), "Indexing archive…");
+        assert_eq!(stage_label(Stage::OPENING), "Opening archive…");
     }
 
     fn native_row(name: &str, type_id: u8, size: u64) -> Entry {

@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
-use super::scan::{Window, classify, inflate, scan_from};
+use super::scan::{Window, classify, inflate, scan, scan_from};
 use super::*;
 use crate::resource::PageMapError;
 

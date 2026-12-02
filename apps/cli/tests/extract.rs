@@ -533,11 +533,10 @@ fn does_not_overwrite_without_the_flag() {
 }
 
 #[test]
-fn a_processed_archive_without_an_expendable_executable_falls_back_to_recovery() {
+fn a_processed_archive_without_a_usable_executable_fails() {
     let temp = tempfile::tempdir().unwrap();
     // The table of contents is declared processed, so reading it needs the
-    // key provider. A minimal PE has none: authentication fails, and the
-    // archive is read through recovery instead of failing the command.
+    // key provider. A minimal PE has none, and no entry is inferred instead.
     let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
     let archive = write_archive(
         temp.path(),
@@ -551,33 +550,22 @@ fn a_processed_archive_without_an_expendable_executable_falls_back_to_recovery()
         archive.to_str().unwrap(),
         "--exe",
         exe.to_str().unwrap(),
-        "--no-cache",
         "--json",
     ]);
-    assert!(output.status.success(), "{}", stderr(&output));
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["access"]["mode"], "recovery");
-    assert_eq!(value["access"]["fallback"]["kind"], "authentication_failed");
-    assert_eq!(value["total"], 1);
-    assert_eq!(value["entries"][0]["provenance"], "recovered");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).to_lowercase().contains("authenticat"),
+        "{}",
+        stderr(&output)
+    );
 }
 
 #[test]
-fn extracts_a_recovered_entry() {
+fn extracts_an_unencrypted_entry() {
     let temp = tempfile::tempdir().unwrap();
-    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
-    let archive = write_archive(
-        temp.path(),
-        "recovered.rpf",
-        &assemble(&[spec(&payload)], &[]),
-    );
-    let listing = lforge(&[
-        "archive",
-        "ls",
-        archive.to_str().unwrap(),
-        "--no-cache",
-        "--json",
-    ]);
+    let payload = b"<?xml version=\"1.0\"?><root/>";
+    let archive = write_archive(temp.path(), "plain.rpf", &assemble(&[spec(payload)], &[]));
+    let listing = lforge(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
     assert!(listing.status.success(), "{}", stderr(&listing));
     let value: serde_json::Value = serde_json::from_slice(&listing.stdout).unwrap();
     let canonical = value["entries"][0]["path"].as_str().unwrap().to_string();
@@ -586,7 +574,6 @@ fn extracts_a_recovered_entry() {
         "archive",
         "extract",
         &canonical,
-        "--no-cache",
         "--output",
         out.to_str().unwrap(),
         "--json",
@@ -594,7 +581,6 @@ fn extracts_a_recovered_entry() {
     assert!(output.status.success(), "{}", stderr(&output));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["written"], 1);
-    assert_eq!(report["entries"][0]["provenance"], "recovered");
     assert_eq!(
         std::fs::read(only_file(&out)).unwrap(),
         b"<?xml version=\"1.0\"?><root/>"

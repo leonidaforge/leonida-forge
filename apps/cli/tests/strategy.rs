@@ -54,35 +54,28 @@ fn unauthenticated(dir: &Path) -> PathBuf {
 }
 
 #[test]
-fn an_authentication_failure_falls_back_to_recovery_for_every_operation() {
+fn an_authentication_failure_fails_every_operation() {
     let temp = tempfile::tempdir().unwrap();
     let archive = unauthenticated(temp.path());
     let exe = executable(temp.path());
     let archive_text = archive.to_str().unwrap();
     let exe_text = exe.to_str().unwrap();
 
-    let info = json(&lforge(
-        &["archive", "info", archive_text, "--exe", exe_text, "--json"],
-        temp.path(),
-    ));
-    assert_eq!(info["access"]["mode"], "recovery");
-    assert_eq!(info["access"]["fallback"]["kind"], "authentication_failed");
-    assert_eq!(info["access"]["authenticated"], false);
+    for args in [
+        vec!["archive", "info", archive_text, "--exe", exe_text, "--json"],
+        vec!["archive", "ls", archive_text, "--exe", exe_text, "--json"],
+    ] {
+        let output = lforge(&args, temp.path());
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert!(
+            stderr(&output).to_lowercase().contains("authenticat"),
+            "{}",
+            stderr(&output)
+        );
+    }
 
-    let listing = json(&lforge(
-        &["archive", "ls", archive_text, "--exe", exe_text, "--json"],
-        temp.path(),
-    ));
-    assert_eq!(listing["access"]["mode"], "recovery");
-    assert_eq!(
-        listing["access"]["fallback"]["kind"],
-        "authentication_failed"
-    );
-    assert_eq!(listing["total"], 1);
-
-    // A search across a recovery-based archive cannot claim a complete
-    // enumeration, and says why.
-    let search = json(&lforge(
+    // A search skips an archive it cannot authenticate and says so.
+    let output = lforge(
         &[
             "archive",
             "search",
@@ -92,79 +85,46 @@ fn an_authentication_failure_falls_back_to_recovery_for_every_operation() {
             "--json",
         ],
         temp.path(),
-    ));
-    assert_eq!(search["complete_enumeration"], false);
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["archives"], 0);
     assert!(
-        search["limitations"]
+        document["skipped"]
             .as_array()
-            .is_some_and(|l| !l.is_empty())
+            .is_some_and(|skipped| !skipped.is_empty())
     );
-
-    let entry = listing["entries"][0]["path"].as_str().unwrap().to_string();
-    let inspected = json(&lforge(
-        &["archive", "inspect", &entry, "--exe", exe_text, "--json"],
-        temp.path(),
-    ));
-    assert_eq!(inspected["access"]["mode"], "recovery");
-    assert_eq!(
-        inspected["access"]["fallback"]["kind"],
-        "authentication_failed"
-    );
-    assert_eq!(inspected["entry"]["provenance"], "recovered");
-
-    let out = temp.path().join("out");
-    let extracted = json(&lforge(
-        &[
-            "archive",
-            "extract",
-            &entry,
-            "--exe",
-            exe_text,
-            "--output",
-            out.to_str().unwrap(),
-            "--json",
-        ],
-        temp.path(),
-    ));
-    assert_eq!(extracted["written"], 1);
-    assert_eq!(extracted["entries"][0]["provenance"], "recovered");
 }
 
 #[test]
-fn malformed_metadata_falls_back_to_recovery() {
+fn malformed_metadata_fails() {
     let temp = tempfile::tempdir().unwrap();
     let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
     let mut bytes = assemble(&[spec(&payload)], &[]);
-    // A compact-index width the format does not define. The data area is
-    // still a valid set of streams, so recovery succeeds.
+    // A compact-index width the format does not define.
     bytes[0x2C] = 3;
     let archive = write_archive(temp.path(), "malformed.rpf", &bytes);
     let exe = executable(temp.path());
-    let document = json(&lforge(
+    let output = lforge(
         &[
             "archive",
             "ls",
             archive.to_str().unwrap(),
             "--exe",
             exe.to_str().unwrap(),
-            "--no-cache",
             "--json",
         ],
         temp.path(),
-    ));
-    assert_eq!(document["access"]["mode"], "recovery");
-    assert_eq!(
-        document["access"]["fallback"]["kind"],
-        "native_metadata_failed"
     );
-    assert_eq!(document["total"], 1);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "{}", stdout(&output));
 }
 
 #[test]
-fn an_authentication_failure_whose_recovery_also_fails_is_a_failure() {
+fn a_truncated_archive_is_a_failure() {
     let temp = tempfile::tempdir().unwrap();
-    // The header declares a metadata area past the end of the file, so neither
-    // the native table nor a recovery scan can read the archive.
+    // The header declares a metadata area past the end of the file, so the
+    // table of contents cannot be read.
     let mut bytes = vec![0u8; 0x40];
     bytes[..4].copy_from_slice(b"9FPR");
     bytes[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
@@ -177,7 +137,6 @@ fn an_authentication_failure_whose_recovery_also_fails_is_a_failure() {
             archive.to_str().unwrap(),
             "--exe",
             exe.to_str().unwrap(),
-            "--no-cache",
             "--json",
         ],
         temp.path(),
@@ -187,66 +146,12 @@ fn an_authentication_failure_whose_recovery_also_fails_is_a_failure() {
 }
 
 #[test]
-fn a_recovery_that_finds_nothing_is_not_a_failure() {
+fn archive_information_reports_the_table_without_a_cache() {
     let temp = tempfile::tempdir().unwrap();
-    // A valid header whose data area holds no zlib stream.
-    let mut bytes = vec![0u8; 0x40];
-    bytes[..4].copy_from_slice(b"9FPR");
-    bytes[4..8].copy_from_slice(&0x40u32.to_le_bytes());
-    bytes.extend_from_slice(&[0x99; 64]);
-    let archive = write_archive(temp.path(), "opaque.rpf", &bytes);
-    let document = json(&lforge(
-        &[
-            "archive",
-            "ls",
-            archive.to_str().unwrap(),
-            "--no-cache",
-            "--json",
-        ],
-        temp.path(),
-    ));
-    assert_eq!(document["total"], 0);
-    assert_eq!(document["access"]["mode"], "recovery");
-    assert_eq!(document["access"]["fallback"]["kind"], "no_executable");
-    // Zero entries with a recovery mode is not an empty archive.
-    assert!(document["access"]["limitations"].as_array().is_some());
-}
-
-#[test]
-fn archive_information_does_not_scan_the_data_area() {
-    let temp = tempfile::tempdir().unwrap();
-    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
-    let archive = write_archive(
-        temp.path(),
-        "recovered.rpf",
-        &assemble(&[spec(&payload)], &[]),
-    );
-    // Recovery is the mode, but no entry is enumerated, so no scan runs and
-    // nothing is cached.
+    let payload = b"<?xml version=\"1.0\"?><root/>";
+    let archive = write_archive(temp.path(), "plain.rpf", &assemble(&[spec(payload)], &[]));
     let output = lforge(
         &["archive", "info", archive.to_str().unwrap(), "--json"],
-        temp.path(),
-    );
-    let document = json(&output);
-    assert_eq!(document["access"]["mode"], "recovery");
-    assert!(document.get("entries").is_none(), "{document}");
-    assert!(
-        !temp.path().join("Leonida Forge").exists(),
-        "an archive-level report must not leave an index behind"
-    );
-
-    // The same file with an executable is native and cheap for the same
-    // reason: the native path never scans either.
-    let exe = executable(temp.path());
-    let output = lforge(
-        &[
-            "archive",
-            "info",
-            archive.to_str().unwrap(),
-            "--exe",
-            exe.to_str().unwrap(),
-            "--json",
-        ],
         temp.path(),
     );
     let document = json(&output);
@@ -271,7 +176,7 @@ fn unsupported_mode(dir: &Path) -> (PathBuf, usize) {
 }
 
 #[test]
-fn an_entry_whose_declared_range_decodes_is_read_through_recovery() {
+fn an_unsupported_mode_is_reported_without_a_substitute() {
     let temp = tempfile::tempdir().unwrap();
     let (archive, len) = unsupported_mode(temp.path());
     let archive_text = archive.to_str().unwrap();
@@ -288,13 +193,12 @@ fn an_entry_whose_declared_range_decodes_is_read_through_recovery() {
         ],
         temp.path(),
     ));
-    // The table of contents is native and authenticated; only the payload
-    // needed the data area.
+    // The table of contents is native and authenticated. The payload's
+    // unsupported mode is reported; no data-area range is substituted.
     assert_eq!(listing["access"]["mode"], "native");
     let entry = listing["entries"][0]["path"].as_str().unwrap().to_string();
-    assert_eq!(listing["entries"][0]["provenance"], "native");
 
-    let inspected = json(&lforge(
+    let inspected = lforge(
         &[
             "archive",
             "inspect",
@@ -304,43 +208,19 @@ fn an_entry_whose_declared_range_decodes_is_read_through_recovery() {
             "--json",
         ],
         temp.path(),
-    ));
-    assert_eq!(inspected["entry"]["provenance"], "native");
-    assert_eq!(inspected["payload"]["source"], "recovered");
-    assert!(
-        inspected["payload"]["native_failure"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("compression mode 2")),
-        "{inspected}"
     );
-    assert_eq!(inspected["bytes"], len);
-
-    let out = temp.path().join("out");
-    let extracted = json(&lforge(
-        &[
-            "archive",
-            "extract",
-            &entry,
-            "--exe",
-            exe.to_str().unwrap(),
-            "--output",
-            out.to_str().unwrap(),
-            "--json",
-        ],
-        temp.path(),
-    ));
-    assert_eq!(extracted["entries"][0]["payload"]["source"], "recovered");
-    let files: Vec<_> = std::fs::read_dir(&out).unwrap().collect();
-    assert_eq!(files.len(), 1);
-    let written = std::fs::read(files[0].as_ref().unwrap().path()).unwrap();
-    assert_eq!(written, b"<?xml version=\"1.0\"?><settlement/>");
+    assert_eq!(inspected.status.code(), Some(5), "{}", stderr(&inspected));
+    let reason = stderr(&inspected);
+    assert!(reason.contains("compression mode 2"), "{reason}");
+    assert!(!reason.contains("recovered"), "{reason}");
+    assert_eq!(listing["entries"][0]["size"]["logical"], len as u64);
 }
 
 #[test]
-fn an_entry_whose_declared_range_does_not_decode_keeps_the_native_failure() {
+fn a_stored_payload_that_does_not_decode_keeps_the_native_failure() {
     let temp = tempfile::tempdir().unwrap();
-    // The same unsupported mode, but the stored bytes are not a zlib stream,
-    // so no recovered payload may stand in for the entry.
+    // The same unsupported mode, and no data-area range may stand in for the
+    // entry.
     let mut entry = spec(b"plain stored bytes, not a stream");
     entry.mode = 2;
     let archive = write_archive(temp.path(), "plain.rpf", &assemble(&[entry], &[]));
@@ -424,7 +304,6 @@ fn the_exit_codes_distinguish_what_happened() {
     assert!(empty.status.success(), "{}", stderr(&empty));
     let document: Value = serde_json::from_slice(&empty.stdout).unwrap();
     assert_eq!(document["matched"], 0);
-    assert_eq!(document["complete_enumeration"], true);
 
     // A listing stopped by its own budget is not a failure either.
     let bounded = lforge(
@@ -492,10 +371,9 @@ fn the_exit_codes_distinguish_what_happened() {
 }
 
 #[test]
-fn a_recovered_payload_must_decode_to_the_declared_length() {
+fn an_unsupported_payload_is_never_decoded_as_a_candidate() {
     let temp = tempfile::tempdir().unwrap();
-    // A valid stream, but the entry declares more bytes than it inflates to.
-    // A nearby or merely plausible candidate is not accepted.
+    // The mode is unsupported, whatever the stored bytes happen to inflate to.
     let payload = zlib(b"<?xml version=\"1.0\"?><short/>");
     let mut entry = spec(&payload);
     entry.mode = 2;
@@ -575,7 +453,6 @@ fn a_recursive_inspection_enters_nested_archives_and_bounds_itself() {
     let below = entries[1]["path"].as_str().unwrap();
     assert!(below.starts_with(&format!("{root}!")), "{below} vs {root}");
     assert_eq!(entries[1]["inspection"]["bytes"], 27);
-    assert_eq!(entries[1]["inspection"]["payload"]["source"], "native");
 
     // The budget stops the walk instead of holding every report.
     let bounded = json(&lforge(
@@ -597,15 +474,15 @@ fn a_recursive_inspection_enters_nested_archives_and_bounds_itself() {
 }
 
 #[test]
-fn a_recursive_inspection_without_an_executable_reports_the_recovery_mode() {
+fn a_recursive_inspection_without_an_executable_reads_an_unprocessed_table() {
     let temp = tempfile::tempdir().unwrap();
     let archive = write_archive(
         temp.path(),
-        "recovered.rpf",
+        "plain.rpf",
         &assemble(
             &[
-                spec(&zlib(b"<?xml version=\"1.0\"?><one/>")),
-                spec(&zlib(b"<?xml version=\"1.0\"?><two/>")),
+                spec(b"<?xml version=\"1.0\"?><one/>"),
+                spec(b"<?xml version=\"1.0\"?><two/>"),
             ],
             &[],
         ),
@@ -618,22 +495,12 @@ fn a_recursive_inspection_without_an_executable_reports_the_recovery_mode() {
             "--recursive",
             "--limit",
             "0",
-            "--no-cache",
             "--json",
         ],
         temp.path(),
     ));
-    assert_eq!(inspected["access"]["mode"], "recovery");
+    assert_eq!(inspected["access"]["mode"], "native");
     assert_eq!(inspected["inspected"], 2);
-    assert!(
-        inspected["limitations"]
-            .as_array()
-            .is_some_and(|l| !l.is_empty())
-    );
-    for entry in inspected["entries"].as_array().unwrap() {
-        assert_eq!(entry["provenance"], "recovered");
-        assert_eq!(entry["inspection"]["payload"]["source"], "recovered");
-    }
 }
 
 #[test]

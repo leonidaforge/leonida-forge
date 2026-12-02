@@ -1,14 +1,13 @@
 //! `archive ls` and `archive search` against synthetic archives.
 //!
-//! Native access is exercised with a minimal PE fixture, because the shared
-//! strategy reads the table of contents only when an executable is supplied.
-//! Recovery access is exercised without one. No game file is used.
+//! Native access is exercised with a minimal PE fixture and with unprocessed
+//! tables. No game file is used.
 
 mod common;
 
 use std::fs;
 
-use common::{Spec, assemble, lforge, minimal_pe, spec, write_archive, zlib};
+use common::{Spec, assemble, lforge, minimal_pe, spec, write_archive};
 use lforge_rage9::rpf::names::{hash64, joaat};
 use serde_json::Value;
 
@@ -47,7 +46,7 @@ fn json(output: &std::process::Output) -> Value {
 }
 
 #[test]
-fn lists_native_entries_with_names_and_provenance() {
+fn lists_native_entries_with_names_and_keys() {
     let temp = tempfile::tempdir().unwrap();
     let path = archive(temp.path());
     let exe = executable(temp.path());
@@ -59,15 +58,13 @@ fn lists_native_entries_with_names_and_provenance() {
         exe.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(value["schema"], "leonida-forge.archive-list/2");
+    assert_eq!(value["schema"], "leonida-forge.archive-list/3");
     assert_eq!(value["access"]["mode"], "native");
     assert_eq!(value["access"]["authenticated"], false);
     assert_eq!(value["total"], 3);
     assert_eq!(value["returned"], 3);
     assert_eq!(value["truncated"], false);
     let entries = value["entries"].as_array().unwrap();
-    assert_eq!(entries[0]["provenance"], "native");
-    assert_eq!(entries[0]["authenticated"], true);
     assert_eq!(entries[0]["type_id"], 0);
     assert_eq!(entries[0]["extension"], "rpf");
     assert_eq!(entries[0]["name"], "packs/item.rpf");
@@ -139,40 +136,6 @@ fn the_executable_may_follow_the_subcommand() {
 }
 
 #[test]
-fn lists_recovered_entries_without_an_executable() {
-    let temp = tempfile::tempdir().unwrap();
-    // Recovery finds zlib streams; the payload is one, so it is found.
-    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
-    let path = write_archive(
-        temp.path(),
-        "recovered.rpf",
-        &assemble(&[spec(&payload)], &[]),
-    );
-    let value = json(&lforge(&[
-        "archive",
-        "ls",
-        path.to_str().unwrap(),
-        "--no-cache",
-        "--json",
-    ]));
-    assert_eq!(value["access"]["mode"], "recovery");
-    assert_eq!(value["access"]["fallback"]["kind"], "no_executable");
-    assert_eq!(value["total"], 1);
-    let entry = &value["entries"][0];
-    assert_eq!(entry["provenance"], "recovered");
-    assert_eq!(entry["authenticated"], false);
-    assert_eq!(entry["extension"], "xml");
-    assert_eq!(entry["completeness"], "complete");
-    assert!(
-        entry["path"].as_str().unwrap().contains("!recovered-0x"),
-        "{}",
-        entry["path"]
-    );
-    // A recovery result never claims a complete inventory.
-    assert!(value["access"]["limitations"].as_array().is_some());
-}
-
-#[test]
 fn a_canonical_path_from_ls_is_accepted_by_info_inspect_and_extract() {
     let temp = tempfile::tempdir().unwrap();
     let path = archive(temp.path());
@@ -196,7 +159,7 @@ fn a_canonical_path_from_ls_is_accepted_by_info_inspect_and_extract() {
         "--json",
     ]));
     assert_eq!(info["entry"]["path"], canonical.as_str());
-    assert_eq!(info["entry"]["provenance"], "native");
+
     assert_eq!(info["entry"]["name"], "packs/item.rpf");
 
     let inspect = json(&lforge(&[
@@ -261,30 +224,7 @@ fn searches_by_name_hash_type_extension_and_readability() {
     assert_eq!(by_path["matched"], 1);
 
     let all = search(&[]);
-    assert_eq!(all["complete_enumeration"], true);
-}
-
-#[test]
-fn a_recovery_search_reports_incomplete_enumeration() {
-    let temp = tempfile::tempdir().unwrap();
-    let payload = zlib(b"<?xml version=\"1.0\"?><root/>");
-    let path = write_archive(
-        temp.path(),
-        "recovered.rpf",
-        &assemble(&[spec(&payload)], &[]),
-    );
-    let value = json(&lforge(&[
-        "archive",
-        "search",
-        path.to_str().unwrap(),
-        "--no-cache",
-        "--json",
-    ]));
-    assert_eq!(value["archives"], 1);
-    assert_eq!(value["complete_enumeration"], false);
-    assert_eq!(value["matched"], 1);
-    assert!(value["limitations"].as_array().is_some());
-    assert_eq!(value["entries"][0]["provenance"], "recovered");
+    assert_eq!(all["matched"], 3);
 }
 
 #[test]
