@@ -1,15 +1,16 @@
-//! Automatic differential check against real archives.
+//! Opt-in differential check against real archives.
 //!
-//! The test runs only when `LF_TEST_ARCHIVE` and `LF_TEST_EXECUTABLE` name a
-//! readable archive and the executable that authenticates its table of
-//! contents. Ordinary tests therefore never depend on the game installation.
+//! The test reads a local GTA VI installation, so it is ignored by default and
+//! cannot pass silently: an explicit run without the inputs panics with the
+//! names it needs. Ordinary workspace tests therefore never depend on the game
+//! installation and report this test as ignored, not as passed.
 //!
 //! Invocation:
 //!
 //! ```text
 //! $env:LF_TEST_ARCHIVE = '<game>\common.rpf'
 //! $env:LF_TEST_EXECUTABLE = '<game>\game_scarlett_master.exe'
-//! cargo test -p lforge-core --test resolver_real_archive
+//! cargo test -p lforge-core --test resolver_real_archive -- --ignored
 //! ```
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -103,16 +104,28 @@ fn assert_same_counts(left: HashMap<Summary, usize>, right: HashMap<Summary, usi
     }
 }
 
+/// Reads a required file argument. A run without it fails instead of passing.
+fn required(name: &str) -> PathBuf {
+    let value = std::env::var_os(name).unwrap_or_else(|| {
+        panic!(
+            "{name} is not set; this test reads a local GTA VI installation and is ignored by \
+             default. Run it explicitly with `-- --ignored` and set {name}."
+        )
+    });
+    let path = PathBuf::from(value);
+    assert!(
+        path.is_file(),
+        "{name} does not name a file: {}",
+        path.display()
+    );
+    path
+}
+
 #[test]
+#[ignore = "reads a local GTA VI installation; set LF_TEST_ARCHIVE and LF_TEST_EXECUTABLE"]
 fn a_real_archive_matches_the_merged_resolver() {
-    let (Some(archive), Some(executable)) = (
-        std::env::var_os("LF_TEST_ARCHIVE"),
-        std::env::var_os("LF_TEST_EXECUTABLE"),
-    ) else {
-        return;
-    };
-    let archive = PathBuf::from(archive);
-    let executable = PathBuf::from(executable);
+    let archive = required("LF_TEST_ARCHIVE");
+    let executable = required("LF_TEST_EXECUTABLE");
     let opened = open_metadata(&archive, 256 << 20, Some(&executable))
         .unwrap_or_else(|err| panic!("{}: {err}", archive.display()));
     let entries: Vec<_> = opened.metadata.entries().collect();
