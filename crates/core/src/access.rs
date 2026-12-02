@@ -206,6 +206,24 @@ fn read_bounded(path: &Path) -> Result<(Vec<u8>, bool), String> {
 /// The local entries stay separate from the built-in ones; resolution queries
 /// the built-in index instead of building a merged table.
 pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables, String> {
+    load_name_tables_mode(archive, files, false)
+}
+
+/// Reads the local tables and also accepts metadata name files. This is for
+/// the debug name commands; regular archive and desktop paths reject a
+/// metadata name file rather than validating and ignoring it.
+pub fn load_name_tables_with_schema(
+    archive: &Path,
+    files: &[PathBuf],
+) -> Result<NameTables, String> {
+    load_name_tables_mode(archive, files, true)
+}
+
+fn load_name_tables_mode(
+    archive: &Path,
+    files: &[PathBuf],
+    allow_schema: bool,
+) -> Result<NameTables, String> {
     let (paths, sidecar) = if files.is_empty() {
         let path = sidecar_path(archive);
         if path.is_file() {
@@ -222,6 +240,12 @@ pub fn load_name_tables(archive: &Path, files: &[PathBuf]) -> Result<NameTables,
     for path in paths {
         let (bytes, truncated) = read_bounded(&path)?;
         if lforge_rage9::schema::catalog::is_catalog(&bytes) {
+            if !allow_schema {
+                return Err(format!(
+                    "{} is a metadata name file; only the debug name commands read it",
+                    path.display()
+                ));
+            }
             if truncated {
                 return Err(format!(
                     "{} is larger than the metadata name file limit",
@@ -1534,14 +1558,29 @@ mod tests {
         )
         .expect("the name file");
         // `files` is explicit, so the archive path is only a label.
-        let tables =
-            load_name_tables(std::path::Path::new("none.rpf"), &[path]).expect("a name file");
+        let tables = load_name_tables_with_schema(std::path::Path::new("none.rpf"), &[path])
+            .expect("a name file");
         // The built-in LUTs still merge in; the local part stays empty.
         assert_eq!(tables.local, 0);
         assert_eq!(tables.schema.len(), 1);
         assert_eq!(tables.schema[0].1.len(), 1);
         assert_eq!(tables.sources[0].kind, "schema_names");
         assert_eq!(tables.sources[0].namespace, Some("metadata32"));
+    }
+
+    #[test]
+    fn a_metadata_name_file_is_refused_on_regular_paths() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("schema-names.txt");
+        std::fs::write(
+            &path,
+            "# leonida-forge-schema-names: 1\n# domain: metadata32\n\
+             0x0C928991\tPosition\tdictionary\n",
+        )
+        .expect("the name file");
+        let error = load_name_tables(std::path::Path::new("none.rpf"), &[path])
+            .expect_err("a metadata name file is not a regular name table");
+        assert!(error.contains("only the debug name commands"), "{error}");
     }
 
     #[test]

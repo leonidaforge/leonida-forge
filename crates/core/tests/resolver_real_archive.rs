@@ -17,8 +17,8 @@ use std::path::PathBuf;
 
 use lforge_core::access::open_metadata;
 use lforge_rage9::rpf::names::{
-    Builtin, CandidateResult, CandidateSource, Key, MountPrefix, Resolver, StringTable,
-    TableEntry, Types, Use,
+    Builtin, CandidateResult, CandidateSource, Key, MountPrefix, Resolver, StringTable, TableEntry,
+    Types, Use,
 };
 
 /// The candidate fields the indexed contract promises. `Debug` of the outcome

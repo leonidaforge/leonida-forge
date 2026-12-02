@@ -90,7 +90,7 @@ pub struct Selection {
 /// Where the inspected bytes came from, as the document reports it.
 struct Context {
     source: Value,
-    provenance: Value,
+    location: Value,
 }
 
 fn path_string(path: &Path) -> String {
@@ -111,7 +111,7 @@ pub fn archive(
     // Metadata names come from the archive's table or the ones given. A
     // metadata name file declares its own hash domain, so it is merged into
     // the metadata catalog instead of the archive name table.
-    let tables = crate::native::load_name_tables(file, &options.names)?;
+    let tables = crate::native::load_name_tables_with_schema(file, &options.names)?;
     let mut catalog = tables.catalog();
     for (_, schema) in &tables.schema {
         catalog.merge(schema.clone());
@@ -186,13 +186,8 @@ fn archive_report(
                 "the bytes of the nested archive itself; its rows need --row",
                 None,
             );
-            let provenance = resolved.provenance_json(json!({ "kind": "none" }), representation);
-            emit(
-                &mut source_file,
-                len,
-                Context { source, provenance },
-                options,
-            )
+            let location = resolved.location_json(json!({ "kind": "none" }), representation);
+            emit(&mut source_file, len, Context { source, location }, options)
         }
         (None, Some(row)) => {
             if resolved.format != Format::Rpf9 {
@@ -274,24 +269,24 @@ fn inspect_row(
         return match stored_bytes(&entry, &opened.source, &alternates) {
             Ok(mut stored) => {
                 let len = stored.source.len();
-                let provenance = resolved.provenance_json(
+                let location = resolved.location_json(
                     selection,
                     representation("stored", false, &stored.note, None),
                 );
                 emit(
                     &mut stored.source,
                     len,
-                    Context { source, provenance },
+                    Context { source, location },
                     options,
                 )
             }
             Err(err) => {
                 let note = "the stored bytes of the row cannot be read";
-                let provenance = resolved.provenance_json(
+                let location = resolved.location_json(
                     selection,
                     representation("stored", false, note, Some(err.clone())),
                 );
-                emit_failure(source, provenance, "decoding", err, options)
+                emit_failure(source, location, "decoding", err, options)
             }
         };
     }
@@ -303,9 +298,9 @@ fn inspect_row(
                 write_texture(&mut payload, len, descriptor, &resolved.path, options)?;
             }
             let note = "decoded through the existing RPF9 row decoder";
-            let provenance =
-                resolved.provenance_json(selection, representation("logical", true, note, None));
-            emit_payload(payload, len, Context { source, provenance }, options)
+            let location =
+                resolved.location_json(selection, representation("logical", true, note, None));
+            emit_payload(payload, len, Context { source, location }, options)
         }
         Err(err) if matches!(entry.payload_transform, Ok(true)) && opened.stream.is_some() => {
             let stream = opened.stream.as_ref().expect("checked");
@@ -313,13 +308,13 @@ fn inspect_row(
                 Ok(payload) => {
                     let len = payload.len();
                     let note = "decoded through the verified payload transform";
-                    let provenance = resolved
-                        .provenance_json(selection, representation("logical", true, note, None));
-                    emit_payload(payload, len, Context { source, provenance }, options)
+                    let location = resolved
+                        .location_json(selection, representation("logical", true, note, None));
+                    emit_payload(payload, len, Context { source, location }, options)
                 }
                 Err(reason) => {
                     let message = format!("{err} ({reason})");
-                    let provenance = resolved.provenance_json(
+                    let location = resolved.location_json(
                         selection,
                         representation(
                             "logical",
@@ -328,7 +323,7 @@ fn inspect_row(
                             Some(message.clone()),
                         ),
                     );
-                    emit_failure(source, provenance, "decoding", message, options)
+                    emit_failure(source, location, "decoding", message, options)
                 }
             }
         }
@@ -342,11 +337,11 @@ fn inspect_row(
                 Some(descriptor) => format!("{err} ({descriptor})"),
                 None => err.to_string(),
             };
-            let provenance = resolved.provenance_json(
+            let location = resolved.location_json(
                 selection,
                 representation("logical", false, note, Some(message.clone())),
             );
-            emit_failure(source, provenance, "decoding", message, options)
+            emit_failure(source, location, "decoding", message, options)
         }
     }
 }
@@ -509,9 +504,9 @@ fn inspect_zip(
             .map_err(|err| format!("ZIP entry {index} is out of range: {err}"))?;
         let len = stored.len();
         let note = "the bytes as stored in the ZIP entry, before decompression";
-        let provenance =
-            resolved.provenance_json(selection, representation("stored", false, note, None));
-        emit(&mut stored, len, Context { source, provenance }, options)
+        let location =
+            resolved.location_json(selection, representation("stored", false, note, None));
+        emit(&mut stored, len, Context { source, location }, options)
     } else {
         let len = entry.uncompressed_size;
         if len > nested::MAX_ARCHIVE_BYTES {
@@ -539,9 +534,9 @@ fn inspect_zip(
         let mut stored = Source::from_file(file)
             .map_err(|err| format!("cannot reopen the temporary file: {err}"))?;
         let note = "decompressed through the ZIP reader; its CRC-32 was checked";
-        let provenance =
-            resolved.provenance_json(selection, representation("logical", true, note, None));
-        let result = emit(&mut stored, len, Context { source, provenance }, options);
+        let location =
+            resolved.location_json(selection, representation("logical", true, note, None));
+        let result = emit(&mut stored, len, Context { source, location }, options);
         // The temporary file is removed once the report is written.
         drop(temp_path);
         result
@@ -597,7 +592,7 @@ fn write_texture(
 /// Writes the decoded metadata document of one native row.
 ///
 /// The document keeps every stored hash, so a name the table resolves is an
-/// addition, never a replacement. The provenance names the archive, the row
+/// addition, never a replacement. The source block names the archive, the row
 /// and the row's stored keys, so a decoded document can be traced back to the
 /// bytes it came from.
 fn write_metadata(
@@ -704,7 +699,7 @@ fn write_metadata(
         ),
         ("namesIndexed", names.len().to_string()),
     ];
-    let provenance = json!({
+    let location = json!({
         "archive": path_string(origin),
         // An entered archive is decompressed into temporary storage, and that
         // path names nothing a reader could open, so it is never recorded. The
@@ -737,7 +732,7 @@ fn write_metadata(
         }
         let export = json!({
             "schema": document.schema(),
-            "source": provenance,
+            "source": location,
             "document": document.document_json(names, sample),
         });
         let text = serde_json::to_vec_pretty(&export)
@@ -764,7 +759,7 @@ fn write_metadata(
 
 fn emit_failure(
     source: Value,
-    provenance: Value,
+    location: Value,
     stage: &'static str,
     message: String,
     options: &Options,
@@ -773,7 +768,7 @@ fn emit_failure(
         "schema": SCHEMA,
         "tool": tool_json(),
         "source": source,
-        "provenance": provenance,
+        "location": location,
         "size": Value::Null,
         "signature": Value::Null,
         "format": Value::Null,
@@ -821,7 +816,7 @@ fn emit<R: Read + Seek>(
     document.insert("schema".into(), json!(SCHEMA));
     document.insert("tool".into(), tool_json());
     document.insert("source".into(), context.source);
-    document.insert("provenance".into(), context.provenance);
+    document.insert("location".into(), context.location);
     document.insert("size".into(), json!(len));
     document.insert(
         "signature".into(),
@@ -912,8 +907,8 @@ fn print_text(document: &Value) {
             (None, None) => {}
         }
     }
-    if let Some(provenance) = map.get("provenance").and_then(Value::as_object) {
-        if let Some(chain) = provenance.get("chain").and_then(Value::as_array)
+    if let Some(location) = map.get("location").and_then(Value::as_object) {
+        if let Some(chain) = location.get("chain").and_then(Value::as_array)
             && !chain.is_empty()
         {
             let path = chain
@@ -932,7 +927,7 @@ fn print_text(document: &Value) {
                 .join(", ");
             println!("entered:     {path}");
         }
-        if let Some(representation) = provenance.get("representation").and_then(Value::as_object) {
+        if let Some(representation) = location.get("representation").and_then(Value::as_object) {
             let kind = representation
                 .get("kind")
                 .and_then(Value::as_str)

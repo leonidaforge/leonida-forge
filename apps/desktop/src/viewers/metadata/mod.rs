@@ -683,7 +683,7 @@ fn identity(path: &Path, resource: Option<&ResourcePath>) -> String {
 }
 
 /// What the status bar says about naming: how many hashes have a candidate,
-/// and how many of those are ambiguous or independently established.
+/// and how many of those are ambiguous.
 fn named_line(names: &Catalog) -> String {
     let counts = names.status_counts();
     let ambiguous = counts

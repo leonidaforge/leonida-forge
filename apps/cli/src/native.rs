@@ -8,6 +8,6 @@
 pub use lforge_core::access::{
     Alternates, Authentication, ContentsState, NameTableSource, NameTables, NestedError,
     NestedLimits, Opened, RawState, ScanLimits, collect_archives, contents_state, load_name_tables,
-    open_metadata, open_metadata_at, open_metadata_cancellable, open_nested, raw_state,
-    transformed_payload,
+    load_name_tables_with_schema, open_metadata, open_metadata_at, open_metadata_cancellable,
+    open_nested, raw_state, transformed_payload,
 };

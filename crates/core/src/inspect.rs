@@ -22,10 +22,10 @@ use lforge_rage9::schema::Catalog;
 use lforge_rage9::{adat, edup, kb2, psin};
 use serde_json::{Map, Value, json};
 
-/// The schema of an inspection document. Version 2 adds `provenance`,
-/// `representation` and `failure_stage`; every version 1 field keeps its
-/// meaning.
-pub const SCHEMA: &str = "leonida-forge.format-inspection/2";
+/// The schema of an inspection document. Version 3 names the source trace
+/// `location`; version 2 added `representation` and `failure_stage`. Every
+/// earlier field keeps its meaning.
+pub const SCHEMA: &str = "leonida-forge.format-inspection/3";
 
 /// Bytes read to recognise a format. The metadata resource tag sits at `+0x10`.
 pub const SIGNATURE_LEN: usize = 0x14;

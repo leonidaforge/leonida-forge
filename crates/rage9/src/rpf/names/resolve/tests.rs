@@ -567,8 +567,7 @@ fn a_layered_resolution_matches_the_merged_table_on_every_contract() {
         layered
             .candidates
             .iter()
-            .any(|candidate| candidate.source == CandidateSource::Local
-                && !candidate.verified),
+            .any(|candidate| candidate.source == CandidateSource::Local && !candidate.verified),
         "an unconfirmed local mapping stays reported"
     );
     assert!(

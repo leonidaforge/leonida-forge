@@ -465,7 +465,7 @@ fn archive_inspect_names_the_payload_transform_descriptor() {
     assert!(failure.contains("cipher type 0x11"), "{failure}");
     assert!(failure.contains("algorithm 0x11"), "{failure}");
     assert!(failure.contains("key id 0x1000002E"), "{failure}");
-    let representation = &document["provenance"]["representation"];
+    let representation = &document["location"]["representation"];
     assert_eq!(representation["decoded"], false);
     assert!(
         representation["note"]

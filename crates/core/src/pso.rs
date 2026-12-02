@@ -510,8 +510,8 @@ fn elements_of(bytes: &[u8], width: u32) -> impl Iterator<Item = &[u8]> {
     bytes.chunks_exact(width).take(8)
 }
 
-/// One candidate text as a document of its own: the spelling, the sources that
-/// offered it and whether any source independently established it.
+/// One candidate text as a document of its own: only the spelling the hash
+/// reproduces.
 pub(crate) fn candidate_json(candidate: &Candidate) -> Json {
     json!({ "name": candidate.text })
 }

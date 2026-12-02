@@ -1,5 +1,5 @@
 //! Nested archive traversal: content-based recognition, explicit selectors,
-//! provenance and the logical-versus-stored distinction. All fixtures are
+//! location and the logical-versus-stored distinction. All fixtures are
 //! synthetic.
 
 mod common;
@@ -93,9 +93,9 @@ fn an_rpf9_inside_an_rpf9_is_traversed_by_row_index() {
     let document = inspect(&path, &["--enter", "row:0", "--row", "0"]);
     assert_eq!(document["format"]["id"], "rbf0");
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 1);
-    assert_eq!(document["provenance"]["depth"], 1);
-    assert_eq!(document["provenance"]["root"]["format"], "RPF9");
-    let chain = document["provenance"]["chain"].as_array().unwrap();
+    assert_eq!(document["location"]["depth"], 1);
+    assert_eq!(document["location"]["root"]["format"], "RPF9");
+    let chain = document["location"]["chain"].as_array().unwrap();
     assert_eq!(chain.len(), 1);
     assert_eq!(chain[0]["selector"], "row:0");
     assert_eq!(chain[0]["format"], "RPF9");
@@ -115,10 +115,10 @@ fn a_zip_inside_an_rpf9_is_traversed_by_entry_index() {
     let document = inspect(&path, &["--enter", "row:0", "--zip", "0"]);
     assert_eq!(document["format"]["id"], "rbf0");
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 2);
-    assert_eq!(document["provenance"]["chain"][0]["format"], "ZIP");
-    assert_eq!(document["provenance"]["selection"]["kind"], "zip");
-    assert_eq!(document["provenance"]["selection"]["index"], 0);
-    assert_eq!(document["provenance"]["representation"]["kind"], "logical");
+    assert_eq!(document["location"]["chain"][0]["format"], "ZIP");
+    assert_eq!(document["location"]["selection"]["kind"], "zip");
+    assert_eq!(document["location"]["selection"]["index"], 0);
+    assert_eq!(document["location"]["representation"]["kind"], "logical");
 }
 
 #[test]
@@ -131,9 +131,9 @@ fn an_rpf9_inside_a_zip_is_traversed_by_row_index() {
     let document = inspect(&path, &["--enter", "zip:0", "--row", "0"]);
     assert_eq!(document["format"]["id"], "rbf0");
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 3);
-    assert_eq!(document["provenance"]["root"]["format"], "ZIP");
-    assert_eq!(document["provenance"]["chain"][0]["selector"], "zip:0");
-    assert_eq!(document["provenance"]["chain"][0]["format"], "RPF9");
+    assert_eq!(document["location"]["root"]["format"], "ZIP");
+    assert_eq!(document["location"]["chain"][0]["selector"], "zip:0");
+    assert_eq!(document["location"]["chain"][0]["format"], "RPF9");
     assert_eq!(document["source"]["entered"][0], "zip:0");
 }
 
@@ -147,8 +147,8 @@ fn a_zip_inside_a_zip_is_traversed_by_entry_index() {
     let document = inspect(&path, &["--enter", "zip:0", "--zip", "0"]);
     assert_eq!(document["format"]["id"], "rbf0");
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 4);
-    assert_eq!(document["provenance"]["chain"][0]["format"], "ZIP");
-    assert_eq!(document["provenance"]["selection"]["kind"], "zip");
+    assert_eq!(document["location"]["chain"][0]["format"], "ZIP");
+    assert_eq!(document["location"]["selection"]["kind"], "zip");
 }
 
 #[test]
@@ -163,9 +163,9 @@ fn entries_with_the_same_name_keep_their_identity() {
     let second = inspect(&path, &["--zip", "1"]);
     assert_eq!(first["structure"]["body"]["strings"]["bytes"], 5);
     assert_eq!(second["structure"]["body"]["strings"]["bytes"], 6);
-    assert!(first["provenance"]["chain"].as_array().unwrap().is_empty());
-    assert_eq!(first["provenance"]["selection"]["index"], 0);
-    assert_eq!(second["provenance"]["selection"]["index"], 1);
+    assert!(first["location"]["chain"].as_array().unwrap().is_empty());
+    assert_eq!(first["location"]["selection"]["index"], 0);
+    assert_eq!(second["location"]["selection"]["index"], 1);
 }
 
 #[test]
@@ -178,7 +178,7 @@ fn a_nested_archive_is_selected_by_index_not_by_name() {
 
     let document = inspect(&path, &["--enter", "zip:1", "--row", "0"]);
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 8);
-    assert_eq!(document["provenance"]["chain"][0]["selector_index"], 1);
+    assert_eq!(document["location"]["chain"][0]["selector_index"], 1);
 }
 
 #[test]
@@ -429,18 +429,18 @@ fn a_payload_transform_is_reported_as_an_unsupported_decode() {
     assert!(!output.status.success());
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["failure_stage"], "decoding");
-    assert_eq!(document["provenance"]["representation"]["kind"], "logical");
+    assert_eq!(document["location"]["representation"]["kind"], "logical");
     assert_eq!(
-        document["provenance"]["representation"]["decoded"],
+        document["location"]["representation"]["decoded"],
         serde_json::json!(false)
     );
     assert!(
-        document["provenance"]["representation"]["error"]
+        document["location"]["representation"]["error"]
             .as_str()
             .unwrap()
             .contains("payload transform"),
         "{}",
-        document["provenance"]["representation"]["error"]
+        document["location"]["representation"]["error"]
     );
 }
 
@@ -612,7 +612,7 @@ fn duplicate_zip_names_stay_selectable_as_nested_archives() {
 
     let document = inspect(&path, &["--enter", "zip:1", "--row", "0"]);
     assert_eq!(document["structure"]["body"]["strings"]["bytes"], 23);
-    assert_eq!(document["provenance"]["chain"][0]["selector"], "zip:1");
+    assert_eq!(document["location"]["chain"][0]["selector"], "zip:1");
 
     let refused = lforge(&[
         "debug",
@@ -642,11 +642,11 @@ fn duplicate_entries_read_each_stored_range() {
     let second = inspect(&path, &["--zip", "1"]);
     assert_eq!(first["size"], 11);
     assert_eq!(second["size"], 12);
-    assert_eq!(first["provenance"]["selection"]["index"], 0);
-    assert_eq!(second["provenance"]["selection"]["index"], 1);
+    assert_eq!(first["location"]["selection"]["index"], 0);
+    assert_eq!(second["location"]["selection"]["index"], 1);
     assert_ne!(
-        first["provenance"]["selection"],
-        second["provenance"]["selection"]
+        first["location"]["selection"],
+        second["location"]["selection"]
     );
 }
 

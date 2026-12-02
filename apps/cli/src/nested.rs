@@ -165,8 +165,8 @@ impl Resolved {
             .unwrap_or_else(|| ResourcePath::root(crate::rows::table_name(&self.root)))
     }
 
-    /// The provenance block of an inspection document.
-    pub fn provenance_json(&self, selection: Value, representation: Value) -> Value {
+    /// The location block of an inspection document.
+    pub fn location_json(&self, selection: Value, representation: Value) -> Value {
         let chain: Vec<Value> = self
             .chain
             .iter()
