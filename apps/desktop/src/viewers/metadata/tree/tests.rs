@@ -341,7 +341,7 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
 /// the cost a window pays per keystroke can be measured without a window.
 /// Set `LF_TEST_METADATA_BLOB` to a stored payload.
 #[test]
-#[ignore]
+#[ignore = "requires LF_TEST_METADATA_BLOB, a stored payload to measure"]
 fn profile_large_document_filter() {
     let Ok(path) = std::env::var("LF_TEST_METADATA_BLOB") else {
         return;
@@ -1121,7 +1121,7 @@ fn an_unresolved_field_shows_the_hash_and_no_name() {
 /// run `cargo test -p lforge-desktop rows_carry_the_name_state -- --ignored
 /// --nocapture`.
 #[test]
-#[ignore]
+#[ignore = "requires LF_TEST_METADATA_FILE (and optionally LF_TEST_SCHEMA_NAMES)"]
 fn rows_carry_the_name_state_of_a_real_document() {
     let path = std::env::var("LF_TEST_METADATA_FILE")
         .expect("set LF_TEST_METADATA_FILE to a decoded metadata payload");
