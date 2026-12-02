@@ -153,7 +153,7 @@ fn a_real_archive_matches_the_merged_resolver() {
             continue;
         }
         local.add(TableEntry {
-            name: name.text.clone(),
+            name: name.text.clone().into(),
             uses: Use::FILENAME,
             declared: None,
         });
@@ -164,7 +164,7 @@ fn a_real_archive_matches_the_merged_resolver() {
     }
     for number in 0..2_000 {
         local.add(TableEntry {
-            name: format!("not/in/the/archive/{number}.rpf"),
+            name: format!("not/in/the/archive/{number}.rpf").into(),
             uses: Use::FILENAME,
             declared: None,
         });

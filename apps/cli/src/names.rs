@@ -1833,10 +1833,7 @@ fn read_lut(path: &Path) -> Result<Lut, String> {
 fn bundled_lut(file: &str, lut_dir: Option<&Path>) -> Result<Lut, String> {
     match lut_dir {
         Some(dir) => read_lut(&dir.join(file)),
-        None => lforge_rage9::rpf::names::builtin::embedded()
-            .find(|(name, _)| *name == file)
-            .map(|(_, bytes)| Lut::parse(bytes).map_err(|err| err.to_string()))
-            .unwrap_or_else(|| Err(format!("no bundled table named {file}"))),
+        None => lforge_rage9::rpf::names::builtin::bundled(file),
     }
 }
 

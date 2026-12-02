@@ -44,6 +44,19 @@ impl Use {
         self.0 == 0
     }
 
+    /// The bit set, as stored in the generated built-in table. The encoding is
+    /// part of that format and MUST NOT change.
+    #[allow(dead_code)] // the writer is compiled into build.rs
+    pub(crate) fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// [`Use::bits`] in reverse. Only the three defined bits are accepted; an
+    /// empty set is a valid record that states no use.
+    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+        (bits & !0b111 == 0).then_some(Self(bits))
+    }
+
     /// Whether this set includes `other`.
     pub fn includes(self, other: Use) -> bool {
         self.0 & other.0 == other.0

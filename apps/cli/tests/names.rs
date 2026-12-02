@@ -362,3 +362,50 @@ fn scans_xml_references_into_corroborated_rows_deterministically() {
         std::fs::read(&second).unwrap()
     );
 }
+
+/// The built-in table is a 1.1-million-entry index. A command that never
+/// resolves a name must not build it. The check is deterministic: the binary
+/// prints one trace line when the table is initialized, and the line is only
+/// compiled into a debug-assertions build, which is what the tests run.
+#[cfg(debug_assertions)]
+#[test]
+fn a_command_without_names_does_not_initialize_the_builtin_table() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lforge"))
+        .args(["info"])
+        .env("LF_TRACE_BUILTIN_LUT", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("builtin-lut: initialized"),
+        "info initialized the built-in table:\n{stderr}"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_command_that_names_rows_initializes_the_builtin_table_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = write_archive(
+        temp.path(),
+        "plain.rpf",
+        &assemble(&[spec(b"stored as it is")], &[]),
+    );
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lforge"))
+        .args(["archive", "ls", archive.to_str().unwrap(), "--json"])
+        .env("LF_TRACE_BUILTIN_LUT", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr.matches("builtin-lut: initialized").count(),
+        1,
+        "the built-in table is loaded once per process:\n{stderr}"
+    );
+}

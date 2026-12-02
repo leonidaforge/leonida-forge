@@ -1,10 +1,15 @@
 //! The name mappings the application carries.
 //!
-//! One LUT per hashing algorithm is embedded in the binary. A file with the
-//! same name beside the executable is read as well and merged after the
-//! embedded records, so a newer table can be dropped in without rebuilding.
-//! Nothing is read from beside an archive: the file there is a
-//! `<archive>.names.txt` table of candidate paths.
+//! The three canonical LUT files are parsed at build time and written to one
+//! versioned binary artifact. The runtime reads that artifact instead of
+//! parsing 73 MB of text on first use; the text files remain the source of
+//! truth and are never generated. See [`super::builtin_format`] for the
+//! layout.
+//!
+//! A LUT file with the same name beside the executable is read as well and
+//! merged after the embedded records, so a newer table can be dropped in
+//! without rebuilding. Nothing is read from beside an archive: the file there
+//! is a `<archive>.names.txt` table of candidate paths.
 //!
 //! The files are named for their algorithm, not for an archive format. Two
 //! namespaces share a file only when they share a hash function, because the
@@ -14,33 +19,19 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use super::Class;
+use super::builtin_format;
 use super::lut::{Lut, LutError};
 use super::table::{IndexedTable, StringTable};
 
-const HASH64_FILE: &str = Class::Hash64.lut_file();
-const KEY32_FILE: &str = Class::Key32.lut_file();
-const METADATA32_FILE: &str = Class::Metadata32.lut_file();
-
-/// The file names the application reads beside the executable.
-pub const FILES: [&str; 3] = [HASH64_FILE, KEY32_FILE, METADATA32_FILE];
-
-const EMBEDDED: [(&str, &[u8]); 3] = [
-    (
-        HASH64_FILE,
-        include_bytes!("../../../data/murmur3-x64-128.lut"),
-    ),
-    (KEY32_FILE, include_bytes!("../../../data/joaat.lut")),
-    (
-        METADATA32_FILE,
-        include_bytes!("../../../data/joaat-case-sensitive.lut"),
-    ),
+/// The LUT files the application carries, in report order.
+pub const FILES: [&str; 3] = [
+    Class::Hash64.lut_file(),
+    Class::Key32.lut_file(),
+    Class::Metadata32.lut_file(),
 ];
 
-/// The LUTs embedded in the binary, with their file names and bytes. No file
-/// beside the executable is read.
-pub fn embedded() -> impl Iterator<Item = (&'static str, &'static [u8])> {
-    EMBEDDED.into_iter()
-}
+/// The generated records, written by `build.rs` from [`FILES`].
+const EMBEDDED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/builtin.lutbin"));
 
 /// One LUT and what became of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,12 +60,24 @@ pub struct Builtin {
 
 impl Builtin {
     /// The embedded tables, then the files of the same names in `dir`.
+    ///
+    /// A malformed generated artifact panics. It is compiled into the
+    /// executable, so it cannot be replaced at runtime; continuing with an
+    /// empty table would hide a build defect and silently leave every name
+    /// unresolved.
     pub fn load(dir: Option<&Path>) -> Self {
-        let mut table = StringTable::default();
-        let mut sources = Vec::new();
-        for (file, bytes) in EMBEDDED {
-            Self::add(&mut table, &mut sources, file, None, Lut::parse(bytes));
-        }
+        let decoded = builtin_format::decode_table(EMBEDDED).unwrap_or_else(|err| {
+            panic!("the built-in name table is not readable: {err}");
+        });
+        debug_assert_eq!(
+            builtin_format::payload_hash(EMBEDDED),
+            Some(builtin_format::hash_bytes(
+                &EMBEDDED[builtin_format::HEADER_LEN..]
+            )),
+            "the built-in name table does not match its payload hash"
+        );
+        let mut table = decoded.table;
+        let mut sources: Vec<Source> = decoded.sources.into_iter().map(Source::from_info).collect();
         if let Some(dir) = dir {
             for file in FILES {
                 let path = dir.join(file);
@@ -108,7 +111,14 @@ impl Builtin {
     /// [`Builtin::load`].
     pub fn shared() -> &'static Builtin {
         static SHARED: OnceLock<Builtin> = OnceLock::new();
-        SHARED.get_or_init(Self::beside_executable)
+        SHARED.get_or_init(|| {
+            let builtin = Self::beside_executable();
+            #[cfg(debug_assertions)]
+            if std::env::var_os("LF_TRACE_BUILTIN_LUT").is_some() {
+                eprintln!("builtin-lut: initialized");
+            }
+            builtin
+        })
     }
 
     pub fn table(&self) -> &StringTable {
@@ -164,6 +174,36 @@ impl Builtin {
         };
         sources.push(source);
     }
+}
+
+impl Source {
+    /// The embedded source, from the facts the artifact stored.
+    fn from_info(info: builtin_format::SourceInfo) -> Self {
+        Self {
+            file: FILES
+                .get(info.file_index)
+                .copied()
+                .unwrap_or("unknown built-in table"),
+            path: None,
+            entries: info.entries,
+            verified: info.verified,
+            added: info.added,
+            problem: None,
+        }
+    }
+}
+
+/// One canonical LUT, as the application carries it.
+///
+/// This rebuilds the parsed table for the `debug names audit` command. The
+/// runtime resolves names from the merged table instead; it never rebuilds a
+/// whole LUT.
+pub fn bundled(file: &str) -> Result<Lut, String> {
+    let index = FILES
+        .iter()
+        .position(|name| *name == file)
+        .ok_or_else(|| format!("no bundled table named {file}"))?;
+    builtin_format::decode_source(EMBEDDED, index).map_err(|err| err.to_string())
 }
 
 /// The directory of the running executable, the one searched for LUT files.

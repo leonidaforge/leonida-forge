@@ -39,9 +39,9 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::Path;
 
-use super::resolve::verifies;
 use super::table::{MAX_ENTRIES, MAX_LINE, checked_name};
 use super::uses::Use;
+use super::verify::verifies;
 use super::{Class, Key, hash64, joaat};
 
 /// The format version written when every record is a filename name.
@@ -843,6 +843,33 @@ impl Lut {
         })
     }
 
+    /// Rebuilds a table from records the built-in generator stored.
+    ///
+    /// The records are the parsed records of one source, so the result is the
+    /// same table [`Lut::parse`] returned for that file. It exists for the
+    /// `debug names audit` command, which reports on the tables the
+    /// application carries; resolution does not use it.
+    pub(crate) fn from_parts(
+        namespace: Class,
+        entries: Vec<LutEntry>,
+        strings: Vec<LutString>,
+        unnamed: Vec<Key>,
+        stems: bool,
+        duplicates: usize,
+    ) -> Self {
+        let mut table = Self {
+            namespace,
+            entries,
+            strings,
+            unnamed,
+            stems,
+            duplicates,
+            rejected: 0,
+        };
+        table.sort();
+        table
+    }
+
     pub fn namespace(&self) -> Class {
         self.namespace
     }
@@ -1040,8 +1067,11 @@ fn invalid(line: usize, message: &str) -> LutError {
 }
 
 #[cfg(test)]
+#[path = "lut/tests.rs"]
 mod tests;
 #[cfg(test)]
+#[path = "lut/unresolved_tests.rs"]
 mod unresolved_tests;
 #[cfg(test)]
+#[path = "lut/v6_tests.rs"]
 mod v6_tests;

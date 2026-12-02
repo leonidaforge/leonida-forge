@@ -279,19 +279,19 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
     // One key, two records: the filename one wins even though the unclassified
     // one is listed first.
     table.add(TableEntry {
-        name: "unclassified".to_string(),
+        name: "unclassified".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(hash)),
     });
     table.add(TableEntry {
-        name: "a/b".to_string(),
+        name: "a/b".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
     });
     // The other key is named only by an unclassified record, which the fallback
     // pass still applies.
     table.add(TableEntry {
-        name: "other".to_string(),
+        name: "other".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(other)),
     });
@@ -605,18 +605,18 @@ fn a_built_in_duplicate_only_contributes_its_uses() {
     let hash = hash64(b"a/b");
     let mut local = StringTable::default();
     local.add(TableEntry {
-        name: "unclassified".to_string(),
+        name: "unclassified".into(),
         uses: Use::UNKNOWN,
         declared: Some(Key::Hash64(hash)),
     });
     let mut builtin = StringTable::default();
     builtin.add(TableEntry {
-        name: "unclassified".to_string(),
+        name: "unclassified".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
     });
     builtin.add(TableEntry {
-        name: "winner".to_string(),
+        name: "winner".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
     });
@@ -664,18 +664,18 @@ fn layered_work_does_not_scale_with_the_builtin_table() {
     let mut builtin = StringTable::default();
     for number in 0..50_000u64 {
         builtin.add(TableEntry {
-            name: format!("unrelated/{number}.rpf"),
+            name: format!("unrelated/{number}.rpf").into(),
             uses: Use::FILENAME,
             declared: Some(Key::Hash64(number.wrapping_mul(2))),
         });
     }
     builtin.add(TableEntry {
-        name: "present".to_string(),
+        name: "present".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
     });
     builtin.add(TableEntry {
-        name: "present.too".to_string(),
+        name: "present.too".into(),
         uses: Use::FILENAME,
         declared: Some(Key::Hash64(hash)),
     });

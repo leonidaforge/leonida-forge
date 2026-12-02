@@ -16,6 +16,7 @@
 //! working unchanged. A line that contains a tab is always a mapping, so a
 //! path with a tab cannot be written.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
@@ -37,9 +38,13 @@ pub const MAX_LINE: usize = 4096;
 pub const MAX_ENTRIES: usize = 4 << 20;
 
 /// One parsed line.
+///
+/// The name is borrowed when the entry comes from the generated built-in
+/// table, whose text lives in the read-only data of the executable, and owned
+/// when it is read from a file. Both spellings behave the same.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableEntry {
-    pub name: String,
+    pub name: Cow<'static, str>,
     /// What the name is used for. A table line that states nothing is a name.
     pub uses: Use,
     /// The key the name is claimed for. `None` for a candidate path, which is
@@ -48,14 +53,31 @@ pub struct TableEntry {
 }
 
 /// A parsed table and what was not accepted.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// `seen` is the position index [`StringTable::position`] and duplicate
+/// detection use. A table built from the generated built-in records is already
+/// unique, so the index is not retained unless a caller adds an entry.
+#[derive(Debug, Clone, Default)]
 pub struct StringTable {
     entries: Vec<TableEntry>,
-    seen: HashMap<(String, Option<Key>), usize>,
+    seen: Option<HashMap<(String, Option<Key>), usize>>,
     skipped: usize,
     duplicates: usize,
     truncated: bool,
 }
+
+impl PartialEq for StringTable {
+    /// The position index is derived from `entries`; two tables with the same
+    /// entries are the same table whether or not either kept the index.
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+            && self.skipped == other.skipped
+            && self.duplicates == other.duplicates
+            && self.truncated == other.truncated
+    }
+}
+
+impl Eq for StringTable {}
 
 /// A table together with an index of the entries that declare a key.
 ///
@@ -153,6 +175,7 @@ impl StringTable {
     pub fn parse(bytes: &[u8], truncated: bool) -> Self {
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         let mut table = Self {
+            seen: Some(HashMap::new()),
             truncated,
             ..Self::default()
         };
@@ -182,6 +205,36 @@ impl StringTable {
         table
     }
 
+    /// Builds a table that is already unique, without the position index.
+    ///
+    /// The generated built-in table uses this: its records are deduplicated
+    /// before they are written, so keeping a second copy of every name in a
+    /// hash map would only spend memory. [`StringTable::add`] builds the index
+    /// if an entry is added later.
+    pub(crate) fn from_records(entries: Vec<TableEntry>) -> Self {
+        Self {
+            entries,
+            ..Self::default()
+        }
+    }
+
+    /// Builds the position index if it is not built yet.
+    ///
+    /// A table read from a file already has it. A table built from the
+    /// generated built-in records does not have it; [`StringTable::add`]
+    /// builds it before inserting. A caller that needs [`StringTable::position`]
+    /// on such a table MUST call this first.
+    pub fn enable_positions(&mut self) {
+        if self.seen.is_some() {
+            return;
+        }
+        let mut seen = HashMap::with_capacity(self.entries.len());
+        for (index, entry) in self.entries.iter().enumerate() {
+            seen.insert((entry.name.as_ref().to_string(), entry.declared), index);
+        }
+        self.seen = Some(seen);
+    }
+
     /// Adds one entry. Returns `false` when the name is already present for the
     /// same key or the entry limit is reached. A repeat states an additional
     /// use, which is merged; duplicates and truncation are counted.
@@ -190,13 +243,18 @@ impl StringTable {
             self.truncated = true;
             return false;
         }
-        let key = (entry.name.clone(), entry.declared);
-        if let Some(&index) = self.seen.get(&key) {
+        self.enable_positions();
+        let key = (entry.name.as_ref().to_string(), entry.declared);
+        let seen = self.seen.as_ref().expect("positions were built above");
+        if let Some(&index) = seen.get(&key) {
             self.entries[index].uses = self.entries[index].uses.union(entry.uses);
             self.duplicates += 1;
             return false;
         }
-        self.seen.insert(key, self.entries.len());
+        self.seen
+            .as_mut()
+            .expect("positions were built above")
+            .insert(key, self.entries.len());
         self.entries.push(entry);
         true
     }
@@ -224,7 +282,7 @@ impl StringTable {
         let mut added = 0;
         for entry in lut.entries() {
             if self.add(TableEntry {
-                name: entry.name.clone(),
+                name: Cow::Owned(entry.name.clone()),
                 uses: entry.uses,
                 declared: Some(entry.hash),
             }) {
@@ -233,7 +291,7 @@ impl StringTable {
         }
         for string in lut.strings() {
             if self.add(TableEntry {
-                name: string.text.clone(),
+                name: Cow::Owned(string.text.clone()),
                 uses: string.uses,
                 declared: Some(string.hash),
             }) {
@@ -252,8 +310,16 @@ impl StringTable {
     ///
     /// A name and key pair is unique in a table: [`StringTable::add`] merges a
     /// repeat into the entry already present and counts it as a duplicate.
+    ///
+    /// A table built from the generated built-in records does not keep the
+    /// position index, because its records are already unique and nothing asks
+    /// a million-entry table for a position. Such a table returns `None` here;
+    /// [`StringTable::enable_positions`] builds the index when a caller needs it.
     pub fn position(&self, name: &str, declared: Option<Key>) -> Option<usize> {
-        self.seen.get(&(name.to_owned(), declared)).copied()
+        self.seen
+            .as_ref()?
+            .get(&(name.to_owned(), declared))
+            .copied()
     }
 
     /// Lines that were not valid entries: malformed, too long, not UTF-8 or
@@ -292,14 +358,14 @@ fn parse_entry(line: &str) -> Option<TableEntry> {
                 return None;
             }
             Some(TableEntry {
-                name: checked_name(name)?,
+                name: Cow::Owned(checked_name(name)?),
                 // A declared line is a name the user asserts for a key.
                 uses: Use::FILENAME,
                 declared: Some(parse_key(key)?),
             })
         }
         None => Some(TableEntry {
-            name: checked_name(line)?,
+            name: Cow::Owned(checked_name(line)?),
             uses: Use::FILENAME,
             declared: None,
         }),
@@ -356,4 +422,5 @@ pub fn normalized(name: &str) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "table/tests.rs"]
 mod tests;

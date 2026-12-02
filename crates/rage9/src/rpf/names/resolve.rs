@@ -18,7 +18,8 @@ use std::collections::HashMap;
 
 use super::table::{IndexedTable, StringTable, TableEntry, normalized};
 use super::uses::Use;
-use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved, hash64, joaat};
+use super::verify::verifies;
+use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved};
 use crate::rpf::metadata::Entry;
 
 /// What a row's stored keys and type say about the hash namespace.
@@ -358,7 +359,7 @@ impl<'a> Resolver<'a> {
                 candidate_results.push(CandidateResult {
                     source: candidate.source,
                     index: candidate.position,
-                    name: entry.name.clone(),
+                    name: entry.name.as_ref().to_string(),
                     verified,
                     outcome,
                 });
@@ -546,26 +547,6 @@ fn strength(name: &Name) -> u8 {
         (true, true) => 2,
         (true, false) => 1,
     }
-}
-
-/// Whether the engine's hashes of the name, or of its stem, reproduce the
-/// declared key. This proves the name is a preimage, not that the archive
-/// named the entry.
-pub(crate) fn verifies(name: &str, declared: Key) -> bool {
-    let bytes = name.as_bytes();
-    // A document identifier is hashed exactly as written, with no stem rule.
-    if let Key::Metadata32(key) = declared {
-        return crate::schema::identifier_hash(bytes) == key;
-    }
-    let stem = match bytes.iter().rposition(|&byte| byte == b'.') {
-        Some(dot) => &bytes[..dot],
-        None => bytes,
-    };
-    [bytes, stem].into_iter().any(|candidate| match declared {
-        Key::Hash64(hash) => hash64(candidate) == hash,
-        Key::Key32(key) => joaat(candidate) == key,
-        Key::Metadata32(_) => false,
-    })
 }
 
 fn classify(names: Vec<Name>) -> Resolution {

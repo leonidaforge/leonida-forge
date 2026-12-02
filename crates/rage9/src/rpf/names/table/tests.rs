@@ -22,17 +22,17 @@ fn parses_candidate_paths_and_mappings() {
         table.entries(),
         [
             TableEntry {
-                name: "packs/inner.rpf".to_string(),
+                name: "packs/inner.rpf".into(),
                 uses: Use::FILENAME,
                 declared: None,
             },
             TableEntry {
-                name: "Sub/Dir/Item.Name".to_string(),
+                name: "Sub/Dir/Item.Name".into(),
                 uses: Use::FILENAME,
                 declared: Some(Key::Hash64(0x3FC6_02FC_F22D_7472)),
             },
             TableEntry {
-                name: "readme.txt".to_string(),
+                name: "readme.txt".into(),
                 uses: Use::FILENAME,
                 declared: Some(Key::Key32(0xB707_6B62)),
             },
