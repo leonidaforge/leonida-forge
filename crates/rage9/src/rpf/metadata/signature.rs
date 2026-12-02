@@ -342,11 +342,52 @@ fn scan_section(
     Ok(())
 }
 
+/// Fixed RSA keys for tests.
+///
+/// An unoptimized build generates a 2048-bit key in seconds, and every test
+/// process that needs a signature paid that once. The components are fixed so
+/// a test is deterministic and pays only the signature it checks.
+#[cfg(test)]
+pub(crate) mod test_key {
+    use std::sync::OnceLock;
+
+    use rsa::{BigUint, RsaPrivateKey};
+
+    const N: &str = "e0e78be261cdff9af4e9076fa6bde8b484db65c9e09508aa5d88ea2e4385a6bf824d962398e9b7c0aa08cb69ee47938f683cfaf14b475109702b02c2baa33465126ec9ecd40d31ab8d61bb41871f95c58e1320741d5ee2726b39c7f64752403c3fcc115e1032b64841059b136d33a5e13ef5b63adf5f268d5f298e45a3b406a60bd8667bedee27f46631416963af72a813d51b90d91f1a67da1a3377d54c23dbf9a2c839b27421e7c997781b61cb68a19f55ab4b008a147659fa926e0841b17c8895a3e5c0aea18d5aba696e2224a0f7cb8e730179e4f243670cdc64dbdf99357da7bf96954b058969d6da8d646e6dde74cdfcbe8a85c0fc76ecfaffde54498b";
+    const E: &str = "10001";
+    const D: &str = "cb6a4187f8a403da9846a7f6211ec4f978eca30ccb36a086ce6086465fc5e342754d4d4d570194b40a5637fcd08a26795f734018bbd87e000656b08185a315419141691aedd41d27a7914c77810a5d4138362e75371759c2d91e82b04a63a73b970c306d1e436fc0bc26a0d31a42cb7685a66132b05374200b811f6ff7175da660c6d066c3f29266f5447b9f478dd4043ecd353828549e6cc168d2ea11dee3bc44f80b59034aa1e7ee62650c3933afc2ff9b847f7527d0eadd711d07f8b45e09a67851221a73adbbc82ad1bc568df795d43860ba282b813ad4c7aa2cf91ae398da3eca54b3fd4688d9a0d6f1046fd9e406b6869807fb87127f607c0c70981019";
+    const P: &str = "e6419631f523cc03c1ab1a786fa2be7c2ab3dd67fe4b9d8807a858761500d6e36755570ae3200e2abe4e2d279e13d03ef60c9b99036315ebcdabc145cb83a8f10b9bbe23682f8e4f085feb0a109fa96541f1de4c1d1bf0bd9bac22ebcbd9549e0a36290516ddc0042e7f11e7b5d7c86878c5271a8f543f0f2a8b06d75c10c157";
+    const Q: &str = "fa0cc84664f22fa3a5c881e7eae27217bf295eecd66f50246fb698e726fab7866880d7ff496a5063d640f26787c12dcf7806d296826f6ceb6479a63c6dd66b322f61254cf608244d0955013f4428192295c801d6d7b6d264d41f11ca6a65a6ad9db1383ac0ac7f4f7a89a6af31dd68c92d0bfa327e036a9f4f97742fc76d94ed";
+
+    const OTHER_N: &str = "c9ba0ecd426fff62fbeb114442ed88d243a7292347f5464313517938596e7cf0c1a2aabab42781b4a4c183090b41eab2bd1674d53187244c00e29267236b47a543cd14142929d47c0352905c6605c4cb0991133f520d6ffd592f3a634642d9f6abcedd055914f2dab1d4fbd08cce36f994c76180382e2d8d4a16072e926fa0add6f6758d34082a7bc5f19a23926999e11e4a08d32216e5b4608ec9cd1353859fd99b6987fe4dc030cf685872cff33991c45da8f16d42e01d6a3f1169b265be8357746d7ac13c035d7169623c2e060bcf5814e35592200e8cf98692c6d4a65c0db13f92e7658674894521e63ee75f63a98889f2ebd5f7bf4442629049388521d9";
+    const OTHER_E: &str = "10001";
+    const OTHER_D: &str = "83015ad5805cfdad09cf5a124ba8b95f5be2363c1c623474211a9b2fb61ca3f532bb7246f7f26430ad82a297800119eb64132e62b9dc7afd04e21f93ed93a11eb9ce7848b386dfe07dc3e3ceadcef743a87dd7d31a7571924595ff44337ffccf4e3a749d21821249668ddbcf4f72288fa3486c90796bbbd77312a52d609a2fed2e46bcaf646a382134bc7abb8a0fa8fa4f5822013be42367770c6404151c34ced2cb9f1275f996f3b56e0203c6fc23d34344ebbfb5ef8742975b52cc45e381c7dc5ea27eaae766f5af0d68e1616b137d39e4ca2740b079887303ba0e708caed7140ed728d8989aa31051efa4985a7af748de1c27eb01cd64a1b61f4f13631281";
+    const OTHER_P: &str = "dbd88bd0ed5fb2da2d46b65cb1ff2f6caa512987c1f14404c22a127d99127482fbff82f2ccef039025d125e9a42fdcdcb2d0a637070a1b6f8419e1b0fb8c1bec983a0c9e70056df8fb513001521dfd1b0faa4656bcfb77d97ba46fc69efeb77d76bb04d69dc76aff8d70b743fddee3feaa6f8e8843f557f7f6e09459f9408851";
+    const OTHER_Q: &str = "eae6b3d8e3658635730738bb2c419dd7201da6b75356cbaa96699b14678d579cf92aa419821d1d601a2f66d4a3cd8be75d534c30b54c53d9e4ee4686c4b8c8a30a600b61901625637677854c017468da8a94896c36e48444149d972d7332d33f16975fce8ec6c5611028c28741f97f9a4aa22da4253211b414d3eb3df5bc2709";
+
+    fn key(n: &str, e: &str, d: &str, p: &str, q: &str) -> RsaPrivateKey {
+        let big =
+            |text: &str| BigUint::parse_bytes(text.as_bytes(), 16).expect("a fixed RSA component");
+        RsaPrivateKey::from_components(big(n), big(e), big(d), vec![big(p), big(q)])
+            .expect("a fixed RSA key")
+    }
+
+    pub(crate) fn private() -> &'static RsaPrivateKey {
+        static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+        KEY.get_or_init(|| key(N, E, D, P, Q))
+    }
+
+    /// A second key, for the test that another key's signature is refused.
+    pub(crate) fn other() -> &'static RsaPrivateKey {
+        static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
+        KEY.get_or_init(|| key(OTHER_N, OTHER_E, OTHER_D, OTHER_P, OTHER_Q))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::OnceLock;
 
-    use rand_core::OsRng;
     use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
     use sha2::{Digest, Sha256};
 
@@ -355,8 +396,7 @@ mod tests {
     const MESSAGE: &[u8] = b"synthetic RPF9 metadata";
 
     fn private() -> &'static RsaPrivateKey {
-        static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-        KEY.get_or_init(|| RsaPrivateKey::new(&mut OsRng, 2048).expect("a synthetic RSA key"))
+        super::test_key::private()
     }
 
     fn public() -> RsaPublicKey {
@@ -370,6 +410,14 @@ mod tests {
     }
 
     fn engine_signature(message: &[u8]) -> Vec<u8> {
+        // The fixed test message is signed by four tests; signing with a
+        // 2048-bit key in an unoptimized build is the expensive part.
+        if message == MESSAGE {
+            static SIGNED: OnceLock<Vec<u8>> = OnceLock::new();
+            return SIGNED
+                .get_or_init(|| sign(&Sha256::digest(Sha256::digest(MESSAGE))))
+                .clone();
+        }
         let message_digest = Sha256::digest(message);
         sign(&Sha256::digest(message_digest))
     }
@@ -420,8 +468,7 @@ mod tests {
 
     #[test]
     fn rejects_a_signature_from_another_key() {
-        let other = RsaPrivateKey::new(&mut OsRng, 2048).expect("a second synthetic RSA key");
-        let other_public = RsaPublicKey::from(&other);
+        let other_public = RsaPublicKey::from(super::test_key::other());
         let signature = engine_signature(MESSAGE);
         assert!(matches!(
             verify_message(&other_public, MESSAGE, &signature),

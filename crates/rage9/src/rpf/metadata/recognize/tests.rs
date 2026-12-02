@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 
 use lforge_binary::Source;
 use lforge_binary::pe::{Error as PeError, ExecutableView};
-use rand_core::OsRng;
 use rsa::pkcs8::EncodePublicKey;
 use rsa::{Pkcs1v15Sign, RsaPrivateKey, RsaPublicKey};
 use sha2::{Digest, Sha256};
@@ -1967,8 +1966,7 @@ const AUTH_B_LEN: usize = 0x200;
 const AUTH_DESCRIPTORS: usize = 0x270;
 
 fn signature_private() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut OsRng, 2048).expect("a synthetic RSA key"))
+    crate::rpf::metadata::signature::test_key::private()
 }
 
 /// The probe image with a public key-table entry for the signature key.
@@ -2011,6 +2009,26 @@ fn authenticated_image() -> ExecutableView {
 /// signature byte after signing; `corrupt_entry` points the column at a value
 /// outside its pool.
 fn authenticated_archive(corrupt_signature: bool, corrupt_entry: bool) -> Vec<u8> {
+    // Several tests build the same signed archive. Signing with a 2048-bit key
+    // in an unoptimized build is the expensive part, so each variant is built
+    // once per process and shared read-only by its clone.
+    macro_rules! cached {
+        ($slot:ident) => {{
+            static $slot: OnceLock<Vec<u8>> = OnceLock::new();
+            $slot
+                .get_or_init(|| build_authenticated_archive(corrupt_signature, corrupt_entry))
+                .clone()
+        }};
+    }
+    match (corrupt_signature, corrupt_entry) {
+        (false, false) => cached!(PLAIN),
+        (true, false) => cached!(BAD_SIGNATURE),
+        (false, true) => cached!(BAD_ENTRY),
+        (true, true) => cached!(BAD_BOTH),
+    }
+}
+
+fn build_authenticated_archive(corrupt_signature: bool, corrupt_entry: bool) -> Vec<u8> {
     let records = [
         a_record(1, 0x00),
         a_record(6, 0x20),
