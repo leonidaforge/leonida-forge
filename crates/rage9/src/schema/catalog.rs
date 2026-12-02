@@ -28,7 +28,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use crate::rpf::names::StringTable;
-use crate::rpf::names::table::checked_name;
+use crate::rpf::names::table::is_checked_name;
 
 use super::hash::identifier_hash;
 use super::inventory::{Category, Inventory};
@@ -379,20 +379,24 @@ impl Catalog {
 
     /// Indexes one text under the hash it reproduces.
     pub fn insert(&mut self, text: &str, source: Source) -> Option<u32> {
-        let checked = checked_name(text)?;
-        let hash = identifier_hash(checked.as_bytes());
-        self.store(hash, &checked, source, None);
+        if !is_checked_name(text) {
+            return None;
+        }
+        let hash = identifier_hash(text.as_bytes());
+        self.store(hash, text, source, None);
         Some(hash)
     }
 
     /// Indexes one text, only when the inventory holds the hash it produces.
     pub fn insert_in(&mut self, inventory: &Inventory, text: &str, source: Source) -> Option<u32> {
-        let checked = checked_name(text)?;
-        let hash = identifier_hash(checked.as_bytes());
+        if !is_checked_name(text) {
+            return None;
+        }
+        let hash = identifier_hash(text.as_bytes());
         if !inventory.contains(hash) {
             return None;
         }
-        self.store(hash, &checked, source, None);
+        self.store(hash, text, source, None);
         Some(hash)
     }
 
@@ -421,10 +425,10 @@ impl Catalog {
         {
             return false;
         }
-        let Some(checked) = checked_name(text) else {
+        if !is_checked_name(text) {
             return false;
-        };
-        self.store(hash, &checked, Source::Adjudicated, Some(basis))
+        }
+        self.store(hash, text, Source::Adjudicated, Some(basis))
     }
 
     /// Adds every candidate `other` holds. Duplicate texts keep both sources.
