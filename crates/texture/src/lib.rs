@@ -181,8 +181,6 @@ pub struct TextureInfo {
     pub width: u32,
     pub height: u32,
     pub format: PixelFormat,
-    /// How the format reading is supported for this container.
-    pub format_basis: &'static str,
     pub flags: u8,
     pub kind: u8,
     pub tile_mode: u8,
@@ -453,18 +451,6 @@ impl Store {
     }
 }
 
-/// How the pixel reading for an RDS5 format id is supported. The store samples
-/// validate formats 28 and 80 as images; the other mappings are size fits or
-/// observations that still need an independent check.
-fn rds5_format_basis(id: u8) -> &'static str {
-    match id {
-        28 | 80 => "validated in the sampled RDS5 store",
-        71 | 72 | 77 | 83 | 98 | 99 => "probable: size fit or image observation",
-        54 => "candidate: no simple-2D sample",
-        _ => "unsupported",
-    }
-}
-
 fn rds5_swizzle(tile_mode: u8) -> Option<swizzle::Swizzle> {
     match tile_mode {
         0 => Some(swizzle::Swizzle::D64k),
@@ -497,7 +483,6 @@ fn info(entry: &rds5::Entry, key: u64, range: Result<DescriptorRange, rds5::Erro
         width: entry.width(),
         height: entry.height(),
         format,
-        format_basis: rds5_format_basis(entry.format_id()),
         flags: entry.flags(),
         kind: entry.kind(),
         tile_mode: entry.tile_mode(),

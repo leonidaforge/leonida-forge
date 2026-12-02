@@ -1,8 +1,9 @@
 //! Resolving stored name hashes to candidate names from a local table.
 //!
 //! A hash is one way: several names can have it and most stored hashes have
-//! no name. A candidate is therefore a suggestion with provenance and a
-//! verification state, never a replacement for the stored key.
+//! no name. A candidate is therefore a suggestion with a declared key or a
+//! candidate path, and whether it reproduces the hash; it never replaces the
+//! stored key.
 //!
 //! A candidate path is tested the way the engine addresses a row: normalized,
 //! split into stem and extension, hashed with the type's class and compared
@@ -15,7 +16,7 @@
 
 use std::collections::HashMap;
 
-use super::table::{IndexedTable, Provenance, StringTable, TableEntry, normalized};
+use super::table::{IndexedTable, StringTable, TableEntry, normalized};
 use super::uses::Use;
 use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved, hash64, joaat};
 use crate::rpf::metadata::Entry;
@@ -60,7 +61,10 @@ impl From<Class> for Namespace {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Name {
     pub text: String,
-    pub provenance: Provenance,
+    /// Whether the table entry declared the key instead of supplying a path
+    /// that is hashed. Resolution uses this only to prefer a matching path
+    /// over a matching declared mapping with the same text.
+    pub declared: bool,
     pub algorithm: Class,
     /// Whether hashing the normalized name reproduces the stored key.
     pub verified: bool,
@@ -170,7 +174,6 @@ pub struct CandidateResult {
     /// Index into the entries of the table `source` names.
     pub index: usize,
     pub name: String,
-    pub provenance: Provenance,
     pub verified: bool,
     pub outcome: CandidateOutcome,
 }
@@ -356,7 +359,6 @@ impl<'a> Resolver<'a> {
                     source: candidate.source,
                     index: candidate.position,
                     name: entry.name.clone(),
-                    provenance: entry.provenance,
                     verified,
                     outcome,
                 });
@@ -471,7 +473,7 @@ impl<'a> Resolver<'a> {
             .collect();
         let name = (!rows.is_empty()).then(|| Name {
             text: String::from_utf8_lossy(name).into_owned(),
-            provenance: Provenance::CandidatePath,
+            declared: false,
             algorithm: class,
             verified: true,
         });
@@ -512,7 +514,7 @@ impl<'a> Resolver<'a> {
         let verified = verifies(name, declared);
         let name = (!rows.is_empty()).then(|| Name {
             text: name.to_string(),
-            provenance: Provenance::UserMapping,
+            declared: true,
             algorithm: class,
             verified,
         });
@@ -539,10 +541,10 @@ fn add_name(names: &mut Vec<Name>, name: Name) {
 }
 
 fn strength(name: &Name) -> u8 {
-    match (name.provenance, name.verified) {
-        (Provenance::CandidatePath, _) => 3,
-        (Provenance::UserMapping, true) => 2,
-        (Provenance::UserMapping, false) => 1,
+    match (name.declared, name.verified) {
+        (false, _) => 3,
+        (true, true) => 2,
+        (true, false) => 1,
     }
 }
 

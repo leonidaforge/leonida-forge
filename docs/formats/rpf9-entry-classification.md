@@ -72,10 +72,10 @@ reported as `validated` by the listing and fails when it is extracted or
 verified. `decoded` means a read returned the payload, which `archive verify`
 and extraction establish.
 
-## Extension provenance
+## Extension precedence
 
 An extension is applied only when something establishes it. The precedence is
-fixed and the provenance is kept:
+fixed:
 
 1. the archive's own resolved name, kept exactly as found;
 2. the engine's native extension for the type id;
@@ -84,10 +84,8 @@ fixed and the provenance is kept:
 
 A native extension and a payload-derived extension are different properties. When
 they disagree, the native extension is what the game would use, and the
-disagreement is reported in `conflict` instead of being dropped. `extension_source`
-is `archive` when the archive's own type table declares the extension and
-`declared` when only the engine registry does. A native extension is applied
-without being verified against the payload; the provenance keeps that visible.
+disagreement is reported in `conflict` instead of being dropped. A native
+extension is applied without being checked against the payload.
 
 ## Two passes
 

@@ -5,7 +5,7 @@
 //! copy of the metadata resource header. [`super`] walks the framing; this
 //! module reads what the sections hold.
 //!
-//! The layout, and the evidence for it:
+//! The layout:
 //!
 //! - The block table is the `LSCH` descriptor table [`super`] already solves,
 //!   read as `(type word, byte length)` pairs. The first block follows the
@@ -137,7 +137,6 @@ pub fn type_width(code: u16, upper: u16) -> Option<u32> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpaqueWidth {
     pub width: u32,
-    pub evidence: WidthEvidence,
 }
 
 /// The stored width of a type code whose value is not interpreted, when the
@@ -174,27 +173,27 @@ pub fn opaque_width(code: u16, upper: u16) -> Option<OpaqueWidth> {
     let _ = upper;
     let family = code & 0xff;
     let group = (code >> 8) as u8;
-    let (width, evidence) = match code {
-        0x14 | 0x0c | 0x4b => (4, WidthEvidence::Population),
-        0x30 | 0x17 | 0x5a => (8, WidthEvidence::Population),
-        0x31 | 0x0d | 0x40 | 0x76 => (16, WidthEvidence::Population),
-        0x35 => (48, WidthEvidence::Population),
-        0x36 => (64, WidthEvidence::Population),
+    let width = match code {
+        0x14 | 0x0c | 0x4b => 4,
+        0x30 | 0x17 | 0x5a => 8,
+        0x31 | 0x0d | 0x40 | 0x76 => 16,
+        0x35 => 48,
+        0x36 => 64,
         _ if group != 0
             && family == 0x4d
             && matches!(group, 0x04 | 0x08 | 0x0e | 0x0f | 0x12 | 0x1d | 0x1e) =>
         {
-            (4, WidthEvidence::Population)
+            4
         }
         _ if group != 0
             && family == 0x4f
             && matches!(group, 0x01 | 0x02 | 0x03 | 0x05 | 0x06 | 0x07 | 0x0f) =>
         {
-            (8, WidthEvidence::Population)
+            8
         }
         _ => return None,
     };
-    Some(OpaqueWidth { width, evidence })
+    Some(OpaqueWidth { width })
 }
 
 /// The byte width of one lane of a bit set type: `0x63` one, `0x64` two,
@@ -229,126 +228,58 @@ pub fn bitset_width(code: u16, upper: u16) -> Option<u32> {
     }
 }
 
-/// The element width a block's type establishes, and how strong that claim is.
+/// The element width a block's type establishes.
 ///
 /// A block's type is not a field's type. The two vocabularies share values but
 /// not meanings — `0x10` is a text pool here and one byte there, `0x16` is a
 /// 64-bit word here and four bytes there — so a pool's width is read from this
 /// table, never from [`type_width`] alone.
 ///
-/// Divisibility is a necessary check, not a proof: a wrong width can divide
-/// every stored block length. Each entry therefore states what its claim rests
-/// on, and the strength is reported beside the width:
-///
-/// - [`WidthEvidence::Verified`]: the element layout was checked on every
-///   element of every block of that type. Only `0x5c` meets that bar: every
-///   stored element is a header whose fields agree with each other, and every
-///   reference it states binds a span inside the block it names.
-/// - [`WidthEvidence::FieldWidth`]: the field type table assigns the same code
-///   this width, and every stored block length divides by it. `0x01` is one
-///   byte here and in the field table; that 2,895 headers of one resource tile
-///   such a pool at a stride of one byte corroborates the width on the
-///   population, but nothing re-checks it per block, and at width 1 the
-///   alignment test cannot fail.
-/// - [`WidthEvidence::Divisor`]: the field table assigns the same code another
-///   width or none, so the width is only the divisor of every stored length.
-///   `0x4d` is 4 here and 8 in a record; `0x31`, `0x17` and `0x42` carry no
-///   field width this table accepts, and `0x4f` takes its 16 and 8 only where
-///   the field table states them, with qualifier `0` read from the divisor.
-///
-/// A block whose length is not a whole number of elements is not read as that
-/// pool. That does not make a wrong entry safe: a wrong width can divide every
-/// stored length and still report the wrong element count, which is why the
-/// evidence is reported beside the width and why a pool whose value is not read
-/// keeps its bytes.
-pub fn pool_element_width(id: u32) -> Option<PoolWidth> {
+/// Divisibility is not proof: a wrong width can divide every stored block
+/// length. A pool whose value is not read keeps its bytes.
+pub fn pool_element_width(id: u32) -> Option<u32> {
     let code = (id & 0xffff) as u16;
     let upper = (id >> 16) as u16;
-    let (width, evidence) = match code {
-        TYPE_BOOL => (1, WidthEvidence::FieldWidth),
-        TYPE_U8 => (1, WidthEvidence::FieldWidth),
-        TYPE_ENUM16 => (2, WidthEvidence::FieldWidth),
-        TYPE_U32 | TYPE_F32 => (4, WidthEvidence::FieldWidth),
-        TYPE_U64 => (8, WidthEvidence::FieldWidth),
-        TYPE_VEC3_12 => (12, WidthEvidence::FieldWidth),
-        TYPE_VEC4 | TYPE_STRING | TYPE_ARRAY => (16, WidthEvidence::FieldWidth),
+    let width = match code {
+        TYPE_BOOL => 1,
+        TYPE_U8 => 1,
+        TYPE_ENUM16 => 2,
+        TYPE_U32 | TYPE_F32 => 4,
+        TYPE_U64 => 8,
+        TYPE_VEC3_12 => 12,
+        TYPE_VEC4 | TYPE_STRING | TYPE_ARRAY => 16,
         // Three components in a 16-byte slot, the same width the field table
         // states for the three-component form.
-        TYPE_VEC3_16 => (16, WidthEvidence::FieldWidth),
+        TYPE_VEC3_16 => 16,
         // Two single-precision floats: 38,291 fields occupy eight bytes and the
         // 578 wider slots are zero past eight.
-        0x30 => (8, WidthEvidence::Population),
+        0x30 => 8,
         // The record form stores 8-byte elements of this code and the pool form
         // stores 4: four of the twelve stored blocks are not divisible by 8.
-        TYPE_HASH64 => (4, WidthEvidence::Divisor),
+        TYPE_HASH64 => 4,
         // The field table states a width only for two qualifiers; the stored
         // pools carry qualifier 0, where only the divisor of their lengths is
-        // evidence.
+        // established.
         TYPE_ID64 => match upper {
-            0x0f => (16, WidthEvidence::FieldWidth),
-            0x05 => (8, WidthEvidence::FieldWidth),
-            0 => (8, WidthEvidence::Divisor),
+            0x0f => 16,
+            0x05 => 8,
+            0 => 8,
             _ => return None,
         },
         // Four single-precision floats. What the four components mean is not
         // established; the 16 bytes are.
-        0x31 => (16, WidthEvidence::Population),
+        0x31 => 16,
         // Not in the field table. 326 blocks in the scanned rows of packs.rpf
         // and one in data.rpf divide by 8 and not by 16 (15,960 bytes is not),
         // and the block examined holds 8-byte values.
-        0x17 => (8, WidthEvidence::Divisor),
+        0x17 => 8,
         // The reference width the record form states, taken as the pool's.
-        0x42 => (8, WidthEvidence::Divisor),
+        0x42 => 8,
         // The array-header layout, verified field by field below.
-        TYPE_ARRAY_LENGTH_FIRST => (16, WidthEvidence::Verified),
+        TYPE_ARRAY_LENGTH_FIRST => 16,
         _ => return None,
     };
-    Some(PoolWidth { width, evidence })
-}
-
-/// A pool's element width and how it was established.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolWidth {
-    pub width: u32,
-    pub evidence: WidthEvidence,
-}
-
-impl PoolWidth {
-    pub fn name(self) -> &'static str {
-        self.evidence.name()
-    }
-}
-
-/// What a pool width rests on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WidthEvidence {
-    /// Array spans tile the pool at this stride, or the element layout was
-    /// checked field by field.
-    Verified,
-    /// The field type table assigns this code the same width.
-    FieldWidth,
-    /// The target block's own type is a pool type this decoder already reads
-    /// at this stride, and the element type states no width of its own.
-    PoolType,
-    /// Only the divisor of every stored block length supports this width.
-    Divisor,
-    /// The width is established by every field of that type in the examined
-    /// population: the dominant extent is that width, and in every field whose
-    /// extent is wider the bytes past it are zero, so the wider slot is the
-    /// value plus padding. This is evidence about storage, not about meaning.
-    Population,
-}
-
-impl WidthEvidence {
-    pub fn name(self) -> &'static str {
-        match self {
-            WidthEvidence::Verified => "verified",
-            WidthEvidence::FieldWidth => "fieldWidth",
-            WidthEvidence::PoolType => "poolType",
-            WidthEvidence::Divisor => "divisor",
-            WidthEvidence::Population => "population",
-        }
-    }
+    Some(width)
 }
 
 /// A block's type and length, and the stride its own type establishes, so a
@@ -527,13 +458,13 @@ pub fn element_pool(
     let code = (id & 0xffff) as u16;
     let upper = (id >> 16) as u16;
     let width = pool_element_width(id).ok_or(PoolRefusal::NoWidth)?;
-    let stride = width.width as usize;
+    let stride = width as usize;
     if stride == 0 {
         return Err(PoolRefusal::NoWidth);
     }
     if !bytes.len().is_multiple_of(stride) {
         return Err(PoolRefusal::NotWholeElements {
-            width: width.width,
+            width,
             len: bytes.len(),
         });
     }
@@ -561,31 +492,27 @@ pub fn element_pool(
             Some(headers) => Content::ArrayHeaders {
                 code,
                 total,
-                evidence: width.evidence,
                 headers,
             },
             None => Content::Words {
                 code,
-                width: width.width,
+                width,
                 total,
-                evidence: width.evidence,
                 bytes: decoded.to_vec(),
             },
         }
-    } else if let Some(entries) = element_scalars(decoded, code, upper, width.width) {
+    } else if let Some(entries) = element_scalars(decoded, code, upper, width) {
         Content::Elements {
             code,
-            width: width.width,
+            width,
             total,
-            evidence: width.evidence,
             entries,
         }
     } else {
         Content::Words {
             code,
-            width: width.width,
+            width,
             total,
-            evidence: width.evidence,
             bytes: decoded.to_vec(),
         }
     };
@@ -686,11 +613,10 @@ fn array_headers(bytes: &[u8]) -> Result<Vec<ArrayHeader>, String> {
     Ok(headers)
 }
 
-/// The width an array's elements are read at, and what the width rests on.
+/// The width an array's elements are read at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ElementStride {
     pub width: u32,
-    pub evidence: WidthEvidence,
     /// Whether the element descriptor's own type states the width. When it
     /// does not, the width is the target block's.
     pub from_descriptor: bool,
@@ -712,26 +638,25 @@ pub struct ElementStride {
 /// - The stride never contradicts the block's own element width, so a value is
 ///   never read across element boundaries.
 /// - A value is read only when the type's own reader consumes exactly the
-///   stride, so a `divisor`-grade width never becomes a scalar claim.
+///   stride, so a width that only divides the block never becomes a scalar
+///   claim.
 ///
 /// A stride is never inferred from `available` divided by `wanted`: that
-/// equation has a solution for every divisor, and a block's length is not
-/// evidence of the element size. A width that leaves the span short is
+/// equation has a solution for every divisor, and a block's length does not
+/// establish the element size. A width that leaves the span short is
 /// returned, so the caller reports a truncation rather than a different layout.
 pub fn element_stride(word: u32, block_id: u32) -> Result<ElementStride, ContainerFault> {
     let code = word as u16;
     let upper = (word >> 16) as u16;
     if let Some(width) = pool_element_width(block_id) {
         return Ok(ElementStride {
-            width: width.width,
-            evidence: width.evidence,
+            width,
             from_descriptor: false,
         });
     }
     if let Some(width) = type_width(code, upper) {
         return Ok(ElementStride {
             width,
-            evidence: WidthEvidence::FieldWidth,
             from_descriptor: true,
         });
     }
@@ -740,14 +665,12 @@ pub fn element_stride(word: u32, block_id: u32) -> Result<ElementStride, Contain
     if let Some(width) = opaque_width(code, upper) {
         return Ok(ElementStride {
             width: width.width,
-            evidence: width.evidence,
             from_descriptor: true,
         });
     }
     if let Some(stride) = PoolKind::of(block_id).and_then(|kind| kind.stride()) {
         return Ok(ElementStride {
             width: stride as u32,
-            evidence: WidthEvidence::PoolType,
             from_descriptor: false,
         });
     }
@@ -765,7 +688,7 @@ pub fn element_stride(word: u32, block_id: u32) -> Result<ElementStride, Contain
 /// than its pool is visible.
 pub fn stride_disagreement(word: u32, block_id: u32) -> Option<(u32, u32)> {
     let stated = type_width(word as u16, (word >> 16) as u16)?;
-    let stored = pool_element_width(block_id)?.width;
+    let stored = pool_element_width(block_id)?;
     (stated != stored).then_some((stated, stored))
 }
 
@@ -856,7 +779,6 @@ fn read_elements(
                     return Ok(ArrayElements::Kept {
                         code,
                         width: stride.width,
-                        evidence: stride.evidence,
                         bytes: body.to_vec(),
                     });
                 }
@@ -867,7 +789,6 @@ fn read_elements(
     Ok(ArrayElements::Kept {
         code,
         width: stride.width,
-        evidence: stride.evidence,
         bytes: body.to_vec(),
     })
 }
@@ -905,10 +826,10 @@ pub fn read_inline_elements(
     let upper = (word >> 16) as u16;
     // The descriptor's own width decides; a type whose width the population
     // establishes but whose value it does not keeps its elements at that width.
-    let (width, evidence) = match type_width(code, upper) {
-        Some(width) => (width, WidthEvidence::FieldWidth),
+    let width = match type_width(code, upper) {
+        Some(width) => width,
         None => match opaque_width(code, upper) {
-            Some(width) => (width.width, width.evidence),
+            Some(width) => width.width,
             None => {
                 return Err(ContainerFault::new(
                     ContainerFaultKind::ElementTypeUndecoded,
@@ -919,7 +840,6 @@ pub fn read_inline_elements(
     };
     let stride = ElementStride {
         width,
-        evidence,
         from_descriptor: true,
     };
     let read = count.min(limit);
@@ -933,7 +853,7 @@ fn block_element_width(id: u32) -> Option<u32> {
     if let Some(kind) = PoolKind::of(id) {
         return kind.stride().map(|width| width as u32);
     }
-    pool_element_width(id).map(|width| width.width)
+    pool_element_width(id)
 }
 
 /// Whether every header states a span that fits inside the block it names.
@@ -1485,7 +1405,6 @@ pub enum ArrayElements {
     Kept {
         code: u16,
         width: u32,
-        evidence: WidthEvidence,
         bytes: Vec<u8>,
     },
     /// A container read to its full extent that holds nothing: its count is
@@ -1668,13 +1587,11 @@ pub enum Value {
     },
     /// A value whose stored width is established but whose meaning is not. The
     /// bytes are kept exactly; nothing is claimed about what they mean.
-    /// `evidence` says what the width rests on.
     Opaque {
         code: u16,
         upper: u16,
         auxiliary: u32,
         width: u32,
-        evidence: WidthEvidence,
         raw: Vec<u8>,
     },
 }
@@ -1762,8 +1679,6 @@ pub enum Content {
     Elements {
         code: u16,
         width: u32,
-        /// What the width claim rests on.
-        evidence: WidthEvidence,
         /// The elements the block holds, and the ones that were decoded.
         total: u32,
         entries: Vec<Scalar>,
@@ -1773,7 +1688,6 @@ pub enum Content {
     Words {
         code: u16,
         width: u32,
-        evidence: WidthEvidence,
         total: u32,
         /// The decoded prefix, `decoded * width` bytes long.
         bytes: Vec<u8>,
@@ -1783,7 +1697,6 @@ pub enum Content {
     /// to validate for the block to be read this way.
     ArrayHeaders {
         code: u16,
-        evidence: WidthEvidence,
         total: u32,
         headers: Vec<ArrayHeader>,
     },
@@ -2900,7 +2813,6 @@ fn read_value(
                     upper: field.upper(),
                     auxiliary: field.auxiliary,
                     width: opaque.width,
-                    evidence: opaque.evidence,
                     raw: bytes.to_vec(),
                 }),
                 None => Ok(unresolved(opaque.width)),

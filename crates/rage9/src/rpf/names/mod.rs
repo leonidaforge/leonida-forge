@@ -2,7 +2,7 @@
 //! [`match_candidates`] finds the rows that candidate paths from outside the
 //! archive address, following the engine's resolver. [`Resolver`] applies a
 //! local [`StringTable`] to rows and reports unresolved, resolved and
-//! ambiguous results with provenance. [`Builtin`] holds the LUT files the
+//! ambiguous results with their table source. [`Builtin`] holds the LUT files the
 //! application carries.
 //!
 //! The engine's extension and type class tables are executable data and are
@@ -41,7 +41,7 @@ pub use resolve::{
     CandidateOutcome, CandidateResult, CandidateSource, Name, Namespace, Resolution, ResolutionSet,
     Resolver, RowNames,
 };
-pub use table::{IndexedTable, Provenance, StringTable, TableEntry};
+pub use table::{IndexedTable, StringTable, TableEntry};
 pub use uses::Use;
 
 /// The type ID of nested archives, extension `rpf`.

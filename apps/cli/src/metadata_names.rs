@@ -23,13 +23,254 @@ use clap::Subcommand;
 use lforge_binary::pe::ExecutableView;
 use lforge_core::metadata::{self, Document};
 use lforge_rage9::odrp::Document as OdrpDocument;
-use lforge_rage9::psin::pso::{ArrayElements, Content, PoolEntry, PoolKind, Record, Value};
+use lforge_rage9::psin::pso::{
+    ArrayElements, Content, Document as PsoDocument, FieldValue, PoolEntry, PoolKind, Record, Value,
+};
 use lforge_rage9::rpf::names::{
     Limits as StringLimits, StringTable, extract_identifiers, extract_strings,
 };
 use lforge_rage9::schema::Source as NameSource;
 use lforge_rage9::schema::{Catalog, Category, Coverage, Inventory, Resource};
 use serde_json::{Value as Json, json};
+
+/// The most distinct values a survey lists per histogram, so one type word
+/// cannot grow a report with the population. The total is always exact; a
+/// histogram that hit the cap says how many distinct values it did not list.
+pub const SURVEY_DISTINCT: usize = 12;
+/// The most bytes of one unresolved value a survey keeps. The full stored
+/// length is stated beside them.
+pub const SURVEY_BYTES: usize = 32;
+/// The most occurrences a survey keeps per type word and category.
+pub const SURVEY_SAMPLES: usize = 4;
+
+/// One unresolved value, bounded, for a population survey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnresolvedSample {
+    pub structure: u32,
+    pub field: u32,
+    pub offset: u32,
+    /// The storage extent the schema gives the field, when it has one.
+    pub extent: Option<u32>,
+    pub auxiliary: u32,
+    /// The bytes the value's storage covers, which `raw` may be a prefix of.
+    pub raw_len: u32,
+    /// At most [`SURVEY_BYTES`] of the stored bytes, in stored order.
+    pub raw: Vec<u8>,
+}
+
+/// What a survey gathered for one complete type word and failure category.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(clippy::struct_field_names)]
+pub struct UnresolvedEvidence {
+    /// Values counted. Exact, whatever the histograms dropped.
+    pub fields: usize,
+    /// The field storage extents, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub extents: BTreeMap<Option<u32>, usize>,
+    /// The auxiliary words, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub auxiliaries: BTreeMap<u32, usize>,
+    /// The owning structures, by count. Bounded to [`SURVEY_DISTINCT`].
+    pub structures: BTreeMap<u32, usize>,
+    /// Distinct values dropped from each histogram, by histogram.
+    pub dropped_extents: usize,
+    pub dropped_auxiliaries: usize,
+    pub dropped_structures: usize,
+    /// For each candidate width, the values whose extent was wider than it and
+    /// whose bytes past it were all zero, and those with a nonzero byte past
+    /// it. A value narrower than its slot is padding only when the tail is
+    /// zero, so this is the tail evidence a narrower width rests on.
+    pub tails: BTreeMap<u32, (usize, usize)>,
+    /// A bounded sample of the occurrences, in walk order.
+    pub samples: Vec<UnresolvedSample>,
+}
+
+impl UnresolvedEvidence {
+    fn note(&mut self, sample: UnresolvedSample) {
+        self.fields += 1;
+        bump(&mut self.extents, sample.extent, &mut self.dropped_extents);
+        bump(
+            &mut self.auxiliaries,
+            sample.auxiliary,
+            &mut self.dropped_auxiliaries,
+        );
+        bump(
+            &mut self.structures,
+            sample.structure,
+            &mut self.dropped_structures,
+        );
+        for width in [1u32, 2, 4, 8, 16] {
+            // The whole value has to be in the sample, or the unsampled part of
+            // its tail could hide a nonzero byte.
+            if sample.raw_len > width && sample.raw_len as usize <= SURVEY_BYTES {
+                let entry = self.tails.entry(width).or_default();
+                if sample.raw[width as usize..].iter().all(|byte| *byte == 0) {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
+        }
+        if self.samples.len() < SURVEY_SAMPLES && !self.samples.contains(&sample) {
+            self.samples.push(sample);
+        }
+    }
+
+    /// Folds another survey of the same type word into this one.
+    pub fn merge(&mut self, other: &UnresolvedEvidence) {
+        self.fields += other.fields;
+        for (extent, count) in &other.extents {
+            bump_many(
+                &mut self.extents,
+                *extent,
+                *count,
+                &mut self.dropped_extents,
+            );
+        }
+        for (auxiliary, count) in &other.auxiliaries {
+            bump_many(
+                &mut self.auxiliaries,
+                *auxiliary,
+                *count,
+                &mut self.dropped_auxiliaries,
+            );
+        }
+        for (structure, count) in &other.structures {
+            bump_many(
+                &mut self.structures,
+                *structure,
+                *count,
+                &mut self.dropped_structures,
+            );
+        }
+        self.dropped_extents += other.dropped_extents;
+        self.dropped_auxiliaries += other.dropped_auxiliaries;
+        self.dropped_structures += other.dropped_structures;
+        for (width, (zero, nonzero)) in &other.tails {
+            let entry = self.tails.entry(*width).or_default();
+            entry.0 += zero;
+            entry.1 += nonzero;
+        }
+        for sample in &other.samples {
+            if self.samples.len() >= SURVEY_SAMPLES {
+                break;
+            }
+            if !self.samples.contains(sample) {
+                self.samples.push(sample.clone());
+            }
+        }
+    }
+}
+
+/// Counts one value into a bounded histogram of the most frequent keys.
+fn bump<K: Ord + Copy>(histogram: &mut BTreeMap<K, usize>, key: K, dropped: &mut usize) {
+    bump_many(histogram, key, 1, dropped);
+}
+
+/// Counts `count` values of one key into a bounded histogram of the most
+/// frequent keys. A key outside the most frequent [`SURVEY_DISTINCT`] is
+/// counted as dropped, so the total stays exact.
+fn bump_many<K: Ord + Copy>(
+    histogram: &mut BTreeMap<K, usize>,
+    key: K,
+    count: usize,
+    dropped: &mut usize,
+) {
+    if count == 0 {
+        return;
+    }
+    if let Some(existing) = histogram.get_mut(&key) {
+        *existing += count;
+        return;
+    }
+    if histogram.len() < SURVEY_DISTINCT {
+        histogram.insert(key, count);
+        return;
+    }
+    // Evict the least frequent key when the new key is more frequent than it.
+    let least = histogram
+        .iter()
+        .min_by_key(|(_, count)| **count)
+        .map(|(key, count)| (*key, *count));
+    match least {
+        Some((victim, victim_count)) if victim_count < count => {
+            histogram.remove(&victim);
+            histogram.insert(key, count);
+            *dropped += 1;
+        }
+        _ => *dropped += 1,
+    }
+}
+
+/// The unresolved values a document's records hold, by complete type word and
+/// by the reason, with bounded evidence for each: the storage extents it was
+/// stored in, its auxiliary words, its owning structures and sample bytes.
+///
+/// The walk follows embedded records and the records an inline array holds, so
+/// a value is counted where it is stored and once. A map's entries are links
+/// into a block, whose records the walk reaches where they are stored.
+pub fn unresolved_fields(
+    document: &PsoDocument,
+) -> BTreeMap<(u32, &'static str), UnresolvedEvidence> {
+    unresolved_in_contents(document.blocks.iter().map(|block| &block.content))
+}
+
+/// The same survey over any sequence of blocks' contents, so the resource form
+/// reports its values by the same rule as the container form.
+pub fn unresolved_in_contents<'a>(
+    contents: impl IntoIterator<Item = &'a Content>,
+) -> BTreeMap<(u32, &'static str), UnresolvedEvidence> {
+    let mut words = BTreeMap::new();
+    for content in contents {
+        if let Content::Records { records, .. } = content {
+            for record in records {
+                survey_record(record, &mut words);
+            }
+        }
+    }
+    words
+}
+
+fn survey_record(record: &Record, words: &mut BTreeMap<(u32, &'static str), UnresolvedEvidence>) {
+    for value in &record.fields {
+        survey_value(value, record.structure, words);
+    }
+}
+
+fn survey_value(
+    field_value: &FieldValue,
+    owner: u32,
+    words: &mut BTreeMap<(u32, &'static str), UnresolvedEvidence>,
+) {
+    match &field_value.value {
+        Value::Unresolved {
+            code,
+            upper,
+            auxiliary,
+            category,
+            raw,
+        } => {
+            let word = (u32::from(*upper) << 16) | u32::from(*code);
+            let sample = UnresolvedSample {
+                structure: owner,
+                field: field_value.field.name,
+                offset: field_value.field.offset,
+                extent: field_value.extent,
+                auxiliary: *auxiliary,
+                raw_len: raw.len() as u32,
+                raw: raw.iter().copied().take(SURVEY_BYTES).collect(),
+            };
+            words.entry((word, *category)).or_default().note(sample);
+        }
+        Value::Structure(inner) => survey_record(inner, words),
+        Value::Array(array) => {
+            if let Ok(ArrayElements::Records { records }) = &array.elements {
+                for inner in records {
+                    survey_record(inner, words);
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 use crate::native::{self, Alternates, Opened, ScanLimits};
 use crate::output;
@@ -469,7 +710,7 @@ struct FormatStorage {
 /// the resources it was seen in, so a reader can open one and look.
 #[derive(Debug, Default)]
 struct FieldEvidence {
-    evidence: lforge_core::pso::UnresolvedEvidence,
+    evidence: UnresolvedEvidence,
     resources: Vec<String>,
 }
 
@@ -515,7 +756,7 @@ impl StorageReport {
                 }
                 format.note_faults(&counts.container_faults, reference);
                 format.note_references(counts.unresolved_references, reference);
-                format.note_fields(lforge_core::pso::unresolved_fields(inner), reference);
+                format.note_fields(unresolved_fields(inner), reference);
                 format.note_opaque(lforge_core::pso::opaque_fields(inner));
                 format.note_kinds(lforge_core::pso::field_kinds(inner));
             }
@@ -528,9 +769,7 @@ impl StorageReport {
                 format.note_faults(&counts.container_faults, reference);
                 format.note_references(counts.unresolved_references as usize, reference);
                 format.note_fields(
-                    lforge_core::pso::unresolved_in_contents(
-                        inner.blocks.iter().map(|block| &block.content),
-                    ),
+                    unresolved_in_contents(inner.blocks.iter().map(|block| &block.content)),
                     reference,
                 );
                 format.note_opaque(lforge_core::pso::opaque_in_contents(
@@ -683,7 +922,7 @@ impl FormatStorage {
     /// structure field has no width and is still read whole.
     fn note_fields(
         &mut self,
-        words: BTreeMap<(u32, &'static str), lforge_core::pso::UnresolvedEvidence>,
+        words: BTreeMap<(u32, &'static str), UnresolvedEvidence>,
         reference: &DocumentRef<'_>,
     ) {
         let example = format!("{}!{}", reference.archive, reference.row);
@@ -706,7 +945,6 @@ impl FormatStorage {
                     .or_insert(lforge_core::pso::OpaqueField {
                         fields: 0,
                         width: field.width,
-                        evidence: field.evidence,
                     });
             entry.fields += field.fields;
         }
@@ -849,7 +1087,6 @@ fn storage_json(storage: &StorageReport) -> Json {
                         "code": format!("0x{:04X}", word & 0xffff),
                         "qualifier": format!("0x{:04X}", word >> 16),
                         "width": field.width,
-                        "widthEvidence": field.evidence.name(),
                         "fields": field.fields,
                     })
                 })

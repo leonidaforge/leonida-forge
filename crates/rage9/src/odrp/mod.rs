@@ -814,7 +814,7 @@ impl Reader<'_> {
             return Some(width);
         }
         if let Some(width) = crate::psin::pso::pool_element_width(id) {
-            return Some(width.width);
+            return Some(width);
         }
         unique(&self.structures, id, |structure| structure.name).map(|structure| structure.size)
     }
@@ -1147,7 +1147,6 @@ impl Reader<'_> {
                                 upper: field.upper(),
                                 auxiliary: field.auxiliary,
                                 width: opaque.width,
-                                evidence: opaque.evidence,
                                 raw: bytes.to_vec(),
                             }),
                             None => Ok(self.unresolved(structure, field, segment, start, extent)),

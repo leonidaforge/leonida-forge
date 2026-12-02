@@ -31,79 +31,6 @@ pub const XML_LIMIT: u64 = 4 * 1024 * 1024;
 /// The type ID of a nested RPF9 archive.
 pub const ARCHIVE_TYPE: u8 = 0;
 
-/// How strongly one claim is supported.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum Confidence {
-    /// The available evidence establishes nothing useful.
-    #[default]
-    Unknown,
-    /// A plausible hypothesis that independent checks do not confirm.
-    Tentative,
-    /// Several observations agree, but required structural evidence is missing.
-    Probable,
-    /// Repeated tests of real data and structural evidence agree.
-    Verified,
-}
-
-impl Confidence {
-    pub fn name(self) -> &'static str {
-        match self {
-            Confidence::Verified => "verified",
-            Confidence::Probable => "probable",
-            Confidence::Tentative => "tentative",
-            Confidence::Unknown => "unknown",
-        }
-    }
-}
-
-/// The separate claims a classification makes.
-///
-/// A verified signature is not a verified format. A verified container shape is
-/// not a verified asset class. Each claim records only what its own evidence
-/// establishes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Claims {
-    /// The bytes matched the format's signature. Says nothing about structure.
-    pub signature: Confidence,
-    /// The payload's own framing was walked and validated from the head, or the
-    /// whole document parsed.
-    pub structure: Confidence,
-    /// The asset class is established, which only the engine's type registry
-    /// can do.
-    pub asset: Confidence,
-}
-
-impl Claims {
-    /// Nothing is claimed.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// A signature was observed and the recogniser walked the framing.
-    pub fn signed_and_parsed() -> Self {
-        Self {
-            signature: Confidence::Verified,
-            structure: Confidence::Verified,
-            asset: Confidence::Unknown,
-        }
-    }
-
-    /// A signature was observed without walking any structure.
-    pub fn signed_only() -> Self {
-        Self {
-            signature: Confidence::Verified,
-            structure: Confidence::Unknown,
-            asset: Confidence::Unknown,
-        }
-    }
-
-    /// The asset class, as far as the registry establishes it.
-    pub fn with_asset(mut self, asset: Confidence) -> Self {
-        self.asset = asset;
-        self
-    }
-}
-
 /// How the payload is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Storage {
@@ -220,54 +147,18 @@ impl ResourceHeader {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Identification {
     /// A supported format.
-    Format { format: FormatInfo, claims: Claims },
+    Format { format: FormatInfo },
     /// Eight zero bytes and a `0x5…`/`0x6…` pointer.
-    Resource {
-        header: ResourceHeader,
-        claims: Claims,
-    },
+    Resource { header: ResourceHeader },
     /// An XML document, with its root element when it was validated.
-    Xml {
-        root: Option<String>,
-        claims: Claims,
-    },
+    Xml { root: Option<String> },
     /// A named signature without an established format.
-    Signature {
-        signature: Signature,
-        claims: Claims,
-    },
+    Signature { signature: Signature },
     /// Nothing identifiable.
     Unrecognised,
 }
 
 impl Identification {
-    /// The same identification with the asset claim set.
-    pub fn with_asset(self, asset: Confidence) -> Self {
-        let set = |mut claims: Claims| {
-            claims.asset = asset;
-            claims
-        };
-        match self {
-            Identification::Format { format, claims } => Identification::Format {
-                format,
-                claims: set(claims),
-            },
-            Identification::Resource { header, claims } => Identification::Resource {
-                header,
-                claims: set(claims),
-            },
-            Identification::Xml { root, claims } => Identification::Xml {
-                root,
-                claims: set(claims),
-            },
-            Identification::Signature { signature, claims } => Identification::Signature {
-                signature,
-                claims: set(claims),
-            },
-            Identification::Unrecognised => Identification::Unrecognised,
-        }
-    }
-
     /// The format id, when a supported format was recognised.
     pub fn format_id(&self) -> Option<&'static str> {
         match self {
@@ -281,14 +172,14 @@ impl Identification {
         match self {
             // A recogniser that walked the payload's own framing established
             // the container; a magic-only match did not.
-            Identification::Format { claims, .. } => match claims.structure {
-                Confidence::Verified => Outcome::Identified,
-                _ => Outcome::PartiallyIdentified,
-            },
+            Identification::Format { format } if format.support == "structural" => {
+                Outcome::Identified
+            }
+            Identification::Format { .. } => Outcome::PartiallyIdentified,
             // A validated document is the whole document; one that only looks
             // like XML was not parsed.
-            Identification::Xml { root: Some(_), .. } => Outcome::Identified,
-            Identification::Xml { root: None, .. } => Outcome::PartiallyIdentified,
+            Identification::Xml { root: Some(_) } => Outcome::Identified,
+            Identification::Xml { root: None } => Outcome::PartiallyIdentified,
             // The container is established; what it holds is not.
             Identification::Resource { .. } => Outcome::PartiallyIdentified,
             Identification::Signature { .. } => Outcome::PartiallyIdentified,
@@ -299,21 +190,11 @@ impl Identification {
     /// The signature, whether or not it is a supported format.
     pub fn signature(&self) -> Signature {
         match self {
-            Identification::Format { format, .. } => Signature::Parsed(format.id),
+            Identification::Format { format } => Signature::Parsed(format.id),
             Identification::Resource { .. } => Signature::Resource,
             Identification::Xml { .. } => Signature::Xml,
-            Identification::Signature { signature, .. } => *signature,
+            Identification::Signature { signature } => *signature,
             Identification::Unrecognised => Signature::Unrecognised,
-        }
-    }
-
-    pub fn claims(&self) -> Claims {
-        match self {
-            Identification::Format { claims, .. }
-            | Identification::Resource { claims, .. }
-            | Identification::Xml { claims, .. }
-            | Identification::Signature { claims, .. } => *claims,
-            Identification::Unrecognised => Claims::none(),
         }
     }
 }
@@ -328,11 +209,8 @@ pub enum Extension {
         extension: &'static str,
         variant: Variant,
     },
-    /// A verified mapping from the payload itself.
-    Content {
-        extension: &'static str,
-        confidence: Confidence,
-    },
+    /// A mapping established from the payload itself.
+    Content { extension: &'static str },
     /// No verified extension.
     Unresolved { reason: &'static str },
 }
@@ -351,22 +229,7 @@ impl Extension {
 
     /// Whether the extension may be applied automatically.
     pub fn verified(&self) -> bool {
-        match self {
-            Extension::Original(_) | Extension::Native { .. } => true,
-            Extension::Content { confidence, .. } => *confidence == Confidence::Verified,
-            Extension::Unresolved { .. } => false,
-        }
-    }
-
-    /// Where the extension came from: `original`, `native`, `payload` or
-    /// `unresolved`.
-    pub fn provenance(&self) -> &'static str {
-        match self {
-            Extension::Original(_) => "original",
-            Extension::Native { .. } => "native",
-            Extension::Content { .. } => "payload",
-            Extension::Unresolved { .. } => "unresolved",
-        }
+        !matches!(self, Extension::Unresolved { .. })
     }
 
     pub fn reason(&self) -> Option<&'static str> {
@@ -587,40 +450,18 @@ pub fn identify_from_head(head: Option<&[u8]>) -> Identification {
         // `structural` means the recogniser walked the payload's own framing
         // from the head. `recognition` means it matched an identifier only, so
         // the structure is not established by the head.
-        let claims = if format.support == "structural" {
-            Claims::signed_and_parsed()
-        } else {
-            Claims {
-                signature: Confidence::Verified,
-                structure: Confidence::Probable,
-                asset: Confidence::Unknown,
-            }
-        };
-        return Identification::Format { format, claims };
+        return Identification::Format { format };
     }
     if let Some(header) = ResourceHeader::parse(head) {
-        return Identification::Resource {
-            header,
-            // The header shape is verified; the page map it points at is not
-            // read, so the structure and the asset class stay unestablished.
-            claims: Claims::signed_only(),
-        };
+        // The header shape was read; the page map it points at was not, so the
+        // contents stay unidentified.
+        return Identification::Resource { header };
     }
     if let Some(signature) = observed_signature(head) {
-        return Identification::Signature {
-            signature,
-            claims: Claims::signed_only(),
-        };
+        return Identification::Signature { signature };
     }
     if looks_like_xml(head) {
-        return Identification::Xml {
-            root: None,
-            claims: Claims {
-                signature: Confidence::Verified,
-                structure: Confidence::Tentative,
-                asset: Confidence::Unknown,
-            },
-        };
+        return Identification::Xml { root: None };
     }
     Identification::Unrecognised
 }
@@ -704,20 +545,14 @@ fn resolve_extension(
         };
     }
     match identification {
-        Identification::Format { format, .. } if format.id == "rpf9" => Extension::Content {
-            extension: "rpf",
-            confidence: Confidence::Verified,
-        },
+        Identification::Format { format } if format.id == "rpf9" => {
+            Extension::Content { extension: "rpf" }
+        }
         Identification::Format { .. } => Extension::Unresolved {
             reason: "the format is recognised but no extension is established",
         },
-        Identification::Xml { claims, .. } if claims.structure == Confidence::Verified => {
-            Extension::Content {
-                extension: "xml",
-                confidence: Confidence::Verified,
-            }
-        }
-        Identification::Xml { .. } => Extension::Unresolved {
+        Identification::Xml { root: Some(_) } => Extension::Content { extension: "xml" },
+        Identification::Xml { root: None } => Extension::Unresolved {
             reason: "the bytes look like XML but the document was not validated",
         },
         Identification::Resource { .. } => Extension::Unresolved {
@@ -740,10 +575,8 @@ fn conflict(
     identification: &Identification,
 ) -> Option<String> {
     let payload_extension = match identification {
-        Identification::Format { format, .. } if format.id == "rpf9" => Some("rpf"),
-        Identification::Xml { claims, .. } if claims.structure == Confidence::Verified => {
-            Some("xml")
-        }
+        Identification::Format { format } if format.id == "rpf9" => Some("rpf"),
+        Identification::Xml { root: Some(_) } => Some("xml"),
         _ => None,
     };
     match (
@@ -841,9 +674,12 @@ pub struct Context<'a> {
     pub transform_failure: Option<&'a str>,
 }
 
-/// What a classification read from the payload.
+/// The bytes a classification read from the payload.
+///
+/// Only a debug probe asks for this record. A regular classification reads the
+/// same bytes but does not keep a copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Evidence {
+pub struct ReadProbe {
     /// The decoded head the identification was made from.
     pub head: Vec<u8>,
     /// The decoded size, when the payload could be opened.
@@ -859,16 +695,25 @@ pub fn classify_entry(
     original_extension: Option<&str>,
     context: &Context<'_>,
 ) -> Classification {
-    classify_entry_with_evidence(entry, original_extension, context).0
+    classify_entry_probe(entry, original_extension, context, false).0
 }
 
-/// [`classify_entry`], with the bytes the classification was made from, so a
-/// caller can record the evidence rather than ask for the payload again.
-pub fn classify_entry_with_evidence(
+/// [`classify_entry`], with the bytes the classification read, for a debug
+/// consumer that records them instead of opening the payload again.
+pub fn classify_entry_with_probe(
     entry: &Entry,
     original_extension: Option<&str>,
     context: &Context<'_>,
-) -> (Classification, Evidence) {
+) -> (Classification, ReadProbe) {
+    classify_entry_probe(entry, original_extension, context, true)
+}
+
+fn classify_entry_probe(
+    entry: &Entry,
+    original_extension: Option<&str>,
+    context: &Context<'_>,
+    keep_probe: bool,
+) -> (Classification, ReadProbe) {
     let storage = storage_of(entry);
     let entry_type = entry.type_id();
     let transformed = matches!(entry.payload_transform, Ok(true));
@@ -883,13 +728,17 @@ pub fn classify_entry_with_evidence(
                     state,
                     Identification::Unrecognised,
                 ),
-                Evidence::default(),
+                ReadProbe::default(),
             );
         }
     };
-    let mut evidence = Evidence {
-        payload_len: Some(payload.len()),
-        ..Evidence::default()
+    let mut probe = if keep_probe {
+        ReadProbe {
+            payload_len: Some(payload.len()),
+            ..ReadProbe::default()
+        }
+    } else {
+        ReadProbe::default()
     };
     let mut bytes = vec![0u8; HEAD_LEN.min(usize::try_from(payload.len()).unwrap_or(0))];
     let mut read = 0;
@@ -906,13 +755,15 @@ pub fn classify_entry_with_evidence(
                         PayloadState::Undecodable(err.to_string()),
                         Identification::Unrecognised,
                     ),
-                    evidence,
+                    probe,
                 );
             }
         }
     }
     bytes.truncate(read);
-    evidence.head = bytes.clone();
+    if keep_probe {
+        probe.head = bytes.clone();
+    }
     let mut identification = identify_from_head(Some(&bytes));
     if matches!(identification, Identification::Xml { .. }) && payload.len() <= XML_LIMIT {
         let mut document = bytes;
@@ -927,24 +778,12 @@ pub fn classify_entry_with_evidence(
             }
         }
         document.truncate(filled);
-        evidence.document_bytes = Some(filled as u64);
+        if keep_probe {
+            probe.document_bytes = Some(filled as u64);
+        }
         identification = match validate_xml(&document) {
-            Some(root) => Identification::Xml {
-                root: Some(root),
-                claims: Claims {
-                    signature: Confidence::Verified,
-                    structure: Confidence::Verified,
-                    asset: Confidence::Unknown,
-                },
-            },
-            None => Identification::Xml {
-                root: None,
-                claims: Claims {
-                    signature: Confidence::Verified,
-                    structure: Confidence::Tentative,
-                    asset: Confidence::Unknown,
-                },
-            },
+            Some(root) => Identification::Xml { root: Some(root) },
+            None => Identification::Xml { root: None },
         };
     }
     (
@@ -955,7 +794,7 @@ pub fn classify_entry_with_evidence(
             PayloadState::Decoded,
             identification,
         ),
-        evidence,
+        probe,
     )
 }
 
@@ -1104,7 +943,6 @@ mod tests {
             PayloadState::Decoded,
             Identification::Xml {
                 root: Some("root".to_string()),
-                claims: Claims::signed_and_parsed(),
             },
         );
         assert_eq!(validated.outcome(), Outcome::Identified);
@@ -1130,11 +968,7 @@ mod tests {
             assert_eq!(classification.format_id(), Some(id), "{id}");
             // Every one of these recognisers walks the payload's own framing
             // from the head, so the structure is established by the head alone.
-            let claims = classification.identification.claims();
-            assert_eq!(claims.signature, Confidence::Verified, "{id} signature");
-            assert_eq!(claims.structure, Confidence::Verified, "{id} structure");
-            // Type 255 is not registered, so no asset class is claimed.
-            assert_eq!(claims.asset, Confidence::Unknown, "{id} asset");
+            assert_eq!(classification.outcome(), Outcome::Identified, "{id}");
             assert!(matches!(
                 classification.capability,
                 Capability::Structural(_)
@@ -1150,13 +984,11 @@ mod tests {
     }
 
     #[test]
-    fn a_format_recognised_by_its_identifier_alone_has_an_unverified_structure() {
+    fn a_format_recognised_by_its_identifier_alone_is_partially_identified() {
         // The archive recogniser matches the magic only; the structure is
-        // verified when a caller opens the archive.
+        // established when a caller opens the archive.
         let classification = run(Some(0), None, b"9FPR\x10\x12\0\0");
-        let claims = classification.identification.claims();
-        assert_eq!(claims.signature, Confidence::Verified);
-        assert_eq!(claims.structure, Confidence::Probable);
+        assert_eq!(classification.outcome(), Outcome::PartiallyIdentified);
     }
 
     #[test]
@@ -1170,14 +1002,9 @@ mod tests {
                 variant: Variant::Path
             }
         );
-        assert_eq!(classification.extension.provenance(), "native");
         // The registry declares the asset class for the type; it does not
-        // verify the contents of this entry.
+        // establish the contents of this entry.
         assert_eq!(classification.declared_asset(), Some("rpf"));
-        assert_eq!(
-            classification.identification.claims().asset,
-            Confidence::Unknown
-        );
     }
 
     #[test]
@@ -1190,7 +1017,6 @@ mod tests {
         let classification = run(Some(0), None, b"PSIN");
         assert_eq!(classification.format_id(), Some("psin"));
         assert_eq!(classification.extension(), Some("rpf"));
-        assert_eq!(classification.extension.provenance(), "native");
         assert_eq!(classification.conflict, None);
     }
 
@@ -1205,11 +1031,6 @@ mod tests {
             PayloadState::Decoded,
             Identification::Xml {
                 root: Some("CTuningFile".to_string()),
-                claims: Claims {
-                    signature: Confidence::Verified,
-                    structure: Confidence::Verified,
-                    asset: Confidence::Unknown,
-                },
             },
         );
         assert_eq!(classification.extension(), Some("zmt"));
@@ -1236,21 +1057,17 @@ mod tests {
         let mut bytes = vec![0u8; 16];
         bytes[8..16].copy_from_slice(&0x5000_0310u64.to_le_bytes());
         let classification = run(Some(88), None, &bytes);
-        let Identification::Resource { header, claims } = classification.identification else {
+        let Identification::Resource { header } = classification.identification else {
             panic!("expected a resource header");
         };
         assert_eq!(header.segment, 5);
         assert_eq!(header.map_offset, 0x310);
         assert_eq!(header.first_word, 0);
-        // The header shape is observed; the page map it points at is not read.
-        assert_eq!(claims.signature, Confidence::Verified);
-        assert_eq!(claims.structure, Confidence::Unknown);
-        // Type 88 is registered as `zsm`: a declared class, not a verified one.
-        assert_eq!(claims.asset, Confidence::Unknown);
+        // Type 88 is registered as `zsm`: a declared class, not an established
+        // one.
         assert_eq!(classification.declared_asset(), Some("zsm"));
         assert_eq!(classification.capability, Capability::Resource);
         assert_eq!(classification.extension(), Some("zsm"));
-        assert_eq!(classification.extension.provenance(), "native");
     }
 
     #[test]
@@ -1307,7 +1124,7 @@ mod tests {
         let classification = run(Some(255), None, b"<?xml version=\"1.0\"?>");
         assert!(matches!(
             classification.identification,
-            Identification::Xml { root: None, claims } if claims.structure == Confidence::Tentative
+            Identification::Xml { root: None }
         ));
         assert_eq!(classification.capability, Capability::Text);
         assert!(classification.extension().is_none());
@@ -1335,15 +1152,9 @@ mod tests {
             PayloadState::Decoded,
             Identification::Xml {
                 root: Some("root".to_string()),
-                claims: Claims {
-                    signature: Confidence::Verified,
-                    structure: Confidence::Verified,
-                    asset: Confidence::Unknown,
-                },
             },
         );
         assert_eq!(validated.extension(), Some("xml"));
-        assert_eq!(validated.extension.provenance(), "payload");
         assert!(validated.extension.verified());
     }
 

@@ -36,31 +36,12 @@ pub const MAX_LINE: usize = 4096;
 /// namespace at once rather than one table's worth.
 pub const MAX_ENTRIES: usize = 4 << 20;
 
-/// Where a name came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Provenance {
-    /// A candidate path, tested against the rows by hashing.
-    CandidatePath,
-    /// A name declared next to a stored key in the table.
-    UserMapping,
-}
-
-impl Provenance {
-    pub fn text(self) -> &'static str {
-        match self {
-            Provenance::CandidatePath => "candidate_path",
-            Provenance::UserMapping => "user_mapping",
-        }
-    }
-}
-
 /// One parsed line.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableEntry {
     pub name: String,
     /// What the name is used for. A table line that states nothing is a name.
     pub uses: Use,
-    pub provenance: Provenance,
     /// The key the name is claimed for. `None` for a candidate path, which is
     /// hashed instead.
     pub declared: Option<Key>,
@@ -245,7 +226,6 @@ impl StringTable {
             if self.add(TableEntry {
                 name: entry.name.clone(),
                 uses: entry.uses,
-                provenance: Provenance::UserMapping,
                 declared: Some(entry.hash),
             }) {
                 added += 1;
@@ -255,7 +235,6 @@ impl StringTable {
             if self.add(TableEntry {
                 name: string.text.clone(),
                 uses: string.uses,
-                provenance: Provenance::UserMapping,
                 declared: Some(string.hash),
             }) {
                 added += 1;
@@ -296,7 +275,7 @@ impl StringTable {
     pub fn candidates(&self) -> usize {
         self.entries
             .iter()
-            .filter(|entry| entry.provenance == Provenance::CandidatePath)
+            .filter(|entry| entry.declared.is_none())
             .count()
     }
 
@@ -316,14 +295,12 @@ fn parse_entry(line: &str) -> Option<TableEntry> {
                 name: checked_name(name)?,
                 // A declared line is a name the user asserts for a key.
                 uses: Use::FILENAME,
-                provenance: Provenance::UserMapping,
                 declared: Some(parse_key(key)?),
             })
         }
         None => Some(TableEntry {
             name: checked_name(line)?,
             uses: Use::FILENAME,
-            provenance: Provenance::CandidatePath,
             declared: None,
         }),
     }

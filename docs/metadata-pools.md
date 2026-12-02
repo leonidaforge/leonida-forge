@@ -28,40 +28,33 @@ pool and an eight-byte field. `pool_element_width` therefore has its own table.
 
 Divisibility is a necessary check, not a proof. A **wrong** width can divide every
 stored block length, and the block would then be read with the wrong element count.
-So every width carries the evidence it rests on, and that grade is reported with
-the block as `widthEvidence`:
+`pool_element_width` gives one width per type:
 
-| Type | Width | Grade | Evidence |
-| ---- | ----: | ----- | -------- |
-| `0x5c` | 16 | `verified` | the header layout every one of the 3,412 stored elements states consistently, and every reference every one of them carries binds a span inside the block it names |
-| `0x01` | 1 | `fieldWidth` | the field type table assigns one byte; 2,895 headers of one resource tile such a pool at a stride of one byte, which corroborates the width but is a property of that resource, not a check the decoder can repeat — at width 1 the alignment test cannot fail |
-| `0x08` | 8 | `fieldWidth` | the field type table assigns eight bytes; every length divides |
-| `0x11` | 1 | `fieldWidth` | the field table assigns one byte |
-| `0x15` | 4 | `fieldWidth` | the field table assigns four bytes |
-| `0x21` | 4 | `fieldWidth` | the field table assigns four bytes |
-| `0x32` | 12 | `fieldWidth` | the field table assigns twelve bytes |
-| `0x34` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
-| `0x44` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
-| `0x52` | 16 | `fieldWidth` | the field table assigns sixteen bytes |
-| `0x4d` | 4 | `divisor` | the field table assigns eight bytes and four stored blocks are not divisible by eight |
-| `0x4f` | 8 | `divisor` | the field table states eight bytes for qualifier `5` and sixteen for `0f`; every stored pool carries qualifier `0`, so neither entry applies and the length decides |
-| `0x30` | 8 | `population` | 38,291 fields occupy eight bytes and the 578 wider slots are zero past eight; the one stored block is 64 bytes, a whole number of eight-byte elements |
-| `0x31` | 16 | `population` | all 38,876 fields occupy sixteen bytes, and bytes eight to fifteen are nonzero in 24,340 of them |
-| `0x33` | 16 | `fieldWidth` | the field table assigns the three-component form sixteen bytes |
-| `0x61` | 2 | `fieldWidth` | all 10,099 fields occupy two bytes; the auxiliary word names an enumeration |
-| `0x17` | 8 | `divisor` | not in the field table; 326 stored blocks divide by eight and not all by sixteen, and one block examined holds 8-byte values |
-| `0x42` | 8 | `divisor` | the reference width the resource form states, taken as the pool's |
+| Type | Width |
+| ---- | ----: |
+| `0x5c` | 16 |
+| `0x01` | 1 |
+| `0x08` | 8 |
+| `0x11` | 1 |
+| `0x15` | 4 |
+| `0x21` | 4 |
+| `0x32` | 12 |
+| `0x34` | 16 |
+| `0x44` | 16 |
+| `0x52` | 16 |
+| `0x4d` | 4 |
+| `0x4f` | 8 |
+| `0x30` | 8 |
+| `0x31` | 16 |
+| `0x33` | 16 |
+| `0x61` | 2 |
+| `0x17` | 8 |
+| `0x42` | 8 |
 
 A block whose length is not a whole number of its type's width is refused, so a
-wrong entry cannot misread a block it does not divide. Nothing stronger is claimed:
-a `divisor` width is a candidate, not an established layout, and the block's bytes
-are preserved so a later reading can replace it.
-
-`verified` is reserved for a layout the decoder re-checks on every element of every
-block of that type. Only `0x5c` meets that bar, because `array_headers` validates
-each stored element and each reference it carries. A width that no stored length
-can contradict — width 1 above all — is `fieldWidth`: the evidence is the field
-table, not a test that passed.
+wrong entry cannot misread a block it does not divide. The block's bytes are
+preserved when the width does not fit, so a later reading can replace the
+interpretation without losing data.
 
 ## The shared reader
 
@@ -146,7 +139,6 @@ the counts state what was read:
 | `records` / `recordsDecoded` | structure records the blocks hold, and the ones read |
 | `elements` / `elementsDecoded` | pool elements the blocks hold, and the ones read |
 | `valueKind: "not established"` | the element boundaries are known and the values are not |
-| `widthEvidence: "divisor"` | the element width rests on divisibility alone |
 | `opaquePools` | blocks whose element values are kept as bytes and not read |
 | `truncatedPools` | pool blocks whose decoded prefix is shorter than their element count |
 | `undecodedContainers` | arrays and maps whose span resolved and whose elements or entries were not read |
@@ -215,13 +207,13 @@ JSON, per block:
 
 ```json
 { "index": 94, "type": "0x0000005C", "kind": "array_headers",
-  "elementType": "0x005C", "width": 16, "widthEvidence": "verified",
+  "elementType": "0x005C", "width": 16,
   "total": 517, "decoded": 517,
   "headers": [ { "count": 50, "capacity": 50, "reference": "0x00000002E100004B",
                  "block": 75, "offset": 11792 } ] }
 
 { "index": 42, "type": "0x00000031", "kind": "elements",
-  "elementType": "0x0031", "width": 16, "widthEvidence": "divisor",
+  "elementType": "0x0031", "width": 16,
   "total": 48, "decoded": 48, "valueKind": "not established",
   "first": ["00000042000000420000000000000000"] }
 ```
@@ -231,11 +223,11 @@ XML states the same facts as attributes on the block element. The element type i
 a second attribute of that name would make the document invalid. `first` is the
 first eight elements only, so a report never grows with the block.
 
-Neither form gained a schema version. A consumer that switches on `kind` sees two
-additions, `elements` with `valueKind` and `widthEvidence`, and `array_headers`; a
-consumer that reads `type`/`offset`/`length` sees exactly what it saw before. The
-counts gained `elements` and `elementsDecoded`, and the resource form no longer
-counts pool elements as records.
+Version 3 added two block shapes, `elements` with `valueKind` and
+`array_headers`; version 4 removed the width grade. A consumer that reads
+`type`/`offset`/`length` sees exactly what it saw before. The counts gained
+`elements` and `elementsDecoded`, and the resource form no longer counts pool
+elements as records.
 
 One value representation did change, and a consumer of it has to be updated: a
 map's `entries` used to be a `records` array of whole entry records and is now the
@@ -253,9 +245,9 @@ The Metadata Viewer lists a block and shows what it holds:
 
 | Content | Label | Detail |
 | ------- | ----- | ------ |
-| `Elements` | `block N · type 0x0031` | `48 × 16 B elements (divisor) · 48 decoded` |
-| `Words` | `block N · type 0x0031` | `… · value not established` |
-| `ArrayHeaders` | `block N · array headers` | `type 0x005C (verified) · 517 headers · 517 decoded` |
+| `Elements` | `block N · type 0x0031` | `type 0x0031 · 48 × 16 B · 48 decoded` |
+| `Words` | `block N · type 0x0031` | `type 0x0031 · 48 × 16 B · 48 decoded · value not established` |
+| `ArrayHeaders` | `block N · array headers` | `type 0x005C · 517 headers · 517 decoded` |
 
 Expanding a `Words` block lists its elements as stored bytes; expanding an
 `ArrayHeaders` block lists each header's count, capacity and the block and offset
@@ -296,8 +288,9 @@ both forms call it, so a pool cannot mean two things in two documents:
    that makes the order matter: a field of that code is eight bytes and a pool of it
    four, so an array of `0x4d` elements in a four-byte pool has four-byte elements.
 4. The elements are read as values only when a reader consumes exactly that stride,
-   so a `divisor`-grade width never becomes a scalar claim. A four-byte `0x4d` pool
-   keeps its bytes rather than reading eight-byte hashes out of four-byte words.
+   so a width inferred from length divisibility never becomes a scalar claim. A
+   four-byte `0x4d` pool keeps its bytes rather than reading eight-byte hashes out
+   of four-byte words.
 5. A descriptor that states another width than its block is stated as a note on the
    document. It is not a fault: the block is the storage, and the disagreement is
    the schema's.

@@ -17,7 +17,7 @@
 //! - extension to id `0x56EE50` compares against the path variant of the first
 //!   table in id order and answers `0xFFFF` when nothing matches.
 //!
-//! Evidence: RPF9-F144.
+//! Source: RPF9-F144.
 
 /// Which of the engine's three extension variants a name uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -116,7 +116,7 @@ pub struct ResolvedFileName {
 /// is the name shown in the other:
 ///
 /// - a name that already carries an extension keeps it, because the archive's
-///   own name is the better evidence about how the engine spells it;
+///   own name is the better indication of how the engine spells it;
 /// - a name without one takes the extension the engine's type registry
 ///   declares for the row's type;
 /// - a type that declares no extension — an unregistered id, or 255 — gets

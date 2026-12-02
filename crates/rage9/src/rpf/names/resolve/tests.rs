@@ -72,7 +72,7 @@ fn resolves_a_unique_candidate_path() {
         row.resolution,
         Resolution::Resolved(vec![Name {
             text: "packs/inner.rpf".to_string(),
-            provenance: Provenance::CandidatePath,
+            declared: false,
             algorithm: Class::Hash64,
             verified: true,
         }])
@@ -128,12 +128,12 @@ fn verifies_a_mapping_only_when_the_name_reproduces_the_key() {
     let resolved = resolve(&table, &entries);
     let Name {
         verified,
-        provenance,
+        declared,
         algorithm,
         ..
     } = &resolved.rows[0].resolution.names()[0];
     assert!(*verified);
-    assert_eq!(*provenance, Provenance::UserMapping);
+    assert!(*declared);
     assert_eq!(*algorithm, Class::Hash64);
 
     // A name that does not hash to the declared key stays a suggestion.
@@ -207,7 +207,7 @@ fn one_spelling_from_two_sources_is_kept_once() {
         resolved.rows[0].resolution,
         Resolution::Resolved(vec![Name {
             text: "item.rpf".to_string(),
-            provenance: Provenance::CandidatePath,
+            declared: false,
             algorithm: Class::Hash64,
             verified: true,
         }])
@@ -253,7 +253,7 @@ fn a_stored_value_is_not_taken_for_a_file_name() {
         resolved.rows[0].resolution,
         Resolution::Resolved(vec![Name {
             text: "a/b".to_string(),
-            provenance: Provenance::UserMapping,
+            declared: true,
             algorithm: Class::Hash64,
             verified: true,
         }])
@@ -281,13 +281,11 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
     table.add(TableEntry {
         name: "unclassified".to_string(),
         uses: Use::UNKNOWN,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     table.add(TableEntry {
         name: "a/b".to_string(),
         uses: Use::FILENAME,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     // The other key is named only by an unclassified record, which the fallback
@@ -295,7 +293,6 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
     table.add(TableEntry {
         name: "other".to_string(),
         uses: Use::UNKNOWN,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(other)),
     });
     let resolved = resolve(&table, &entries);
@@ -317,10 +314,9 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
 /// source and index are excluded: a built-in entry's position in a merged table
 /// depends on which duplicate local entries were dropped, and the layered
 /// resolver never builds that table.
-fn reported(candidate: &CandidateResult) -> (String, Provenance, bool, CandidateOutcome) {
+fn reported(candidate: &CandidateResult) -> (String, bool, CandidateOutcome) {
     (
         candidate.name.clone(),
-        candidate.provenance,
         candidate.verified,
         candidate.outcome.clone(),
     )
@@ -337,7 +333,7 @@ fn promised(
         return true;
     }
     match table.entries()[candidate.index].declared {
-        None => candidate.provenance == Provenance::CandidatePath,
+        None => true,
         Some(Key::Hash64(hash)) => hashes.contains(&hash),
         Some(Key::Key32(key)) => keys.contains(&key),
         Some(Key::Metadata32(_)) => false,
@@ -572,7 +568,6 @@ fn a_layered_resolution_matches_the_merged_table_on_every_contract() {
             .candidates
             .iter()
             .any(|candidate| candidate.source == CandidateSource::Local
-                && candidate.provenance == Provenance::UserMapping
                 && !candidate.verified),
         "an unconfirmed local mapping stays reported"
     );
@@ -613,20 +608,17 @@ fn a_built_in_duplicate_only_contributes_its_uses() {
     local.add(TableEntry {
         name: "unclassified".to_string(),
         uses: Use::UNKNOWN,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     let mut builtin = StringTable::default();
     builtin.add(TableEntry {
         name: "unclassified".to_string(),
         uses: Use::FILENAME,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     builtin.add(TableEntry {
         name: "winner".to_string(),
         uses: Use::FILENAME,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     let entries = [entry(0, Some(0), Some(hash), None)];
@@ -675,20 +667,17 @@ fn layered_work_does_not_scale_with_the_builtin_table() {
         builtin.add(TableEntry {
             name: format!("unrelated/{number}.rpf"),
             uses: Use::FILENAME,
-            provenance: Provenance::UserMapping,
             declared: Some(Key::Hash64(number.wrapping_mul(2))),
         });
     }
     builtin.add(TableEntry {
         name: "present".to_string(),
         uses: Use::FILENAME,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     builtin.add(TableEntry {
         name: "present.too".to_string(),
         uses: Use::FILENAME,
-        provenance: Provenance::UserMapping,
         declared: Some(Key::Hash64(hash)),
     });
     let local = parse("local.rpf\nmissing.rpf\n");

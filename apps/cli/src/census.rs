@@ -2,8 +2,8 @@
 //! shared model in [`lforge_core::classify`].
 //!
 //! The census reads each entry's decoded head only. Combinations of entry type,
-//! identification, storage, payload state, confidence, extension and capability
-//! are counted, with samples that name the archive and row they came from. A
+//! identification, storage, payload state, extension and capability are
+//! counted, with samples that name the archive and row they came from. A
 //! nested archive is entered when its payload is an RPF9 archive, in place when
 //! its bytes are stored as they are and through temporary storage otherwise.
 
@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_binary::Source;
-use lforge_core::classify::{self, Classification, Context, Identification, Storage};
+use lforge_core::classify::{self, Classification, Context, Extension, Identification, Storage};
 use lforge_rage9::rpf::metadata::{Entry, StreamTransform};
 use serde_json::{Value, json};
 
@@ -679,10 +679,10 @@ impl Engine<'_> {
                         payload: classify::PayloadState::NotRead,
                         head: None,
                     }),
-                    classify::Evidence::default(),
+                    classify::ReadProbe::default(),
                 )
             } else {
-                classify::classify_entry_with_evidence(entry, None, &context)
+                classify::classify_entry_with_probe(entry, None, &context)
             };
             let mut nested_chain = chain.to_vec();
             nested_chain.push(entry.row);
@@ -901,8 +901,7 @@ impl Engine<'_> {
                 tally.undecoded += 1;
             }
         }
-        let claims = classification.identification.claims();
-        if claims.structure == lforge_core::classify::Confidence::Verified {
+        if structure_grade(classification) == "verified" {
             tally.structures += 1;
         }
         if matches!(
@@ -931,18 +930,13 @@ impl Engine<'_> {
                 .storage
                 .is_some_and(|storage| storage.transform),
             payload: classification.payload.name().to_string(),
-            structure: classification
-                .identification
-                .claims()
-                .structure
-                .name()
-                .to_string(),
+            structure: structure_grade(classification).to_string(),
             capability: classification.capability.name().to_string(),
             extension: classification
                 .extension()
                 .map(str::to_string)
                 .unwrap_or_else(|| "-".to_string()),
-            extension_provenance: classification.extension.provenance().to_string(),
+            extension_provenance: extension_provenance(&classification.extension).to_string(),
             outcome: classification.outcome().name().to_string(),
         };
         let bucket = buckets.entry(key).or_default();
@@ -1165,9 +1159,45 @@ fn field_kind(word: Option<u32>) -> String {
     "other".to_string()
 }
 
+/// The diagnostic structure grade the census reports. This is debug output;
+/// the shared classification carries no grade.
+fn structure_grade(classification: &Classification) -> &'static str {
+    match &classification.identification {
+        Identification::Format { format } if format.support == "structural" => "verified",
+        Identification::Format { .. } => "probable",
+        Identification::Xml { root: Some(_) } => "verified",
+        Identification::Xml { root: None } => "tentative",
+        Identification::Resource { .. } | Identification::Signature { .. } => "unknown",
+        Identification::Unrecognised => "unknown",
+    }
+}
+
+fn signature_grade(classification: &Classification) -> &'static str {
+    match classification.identification {
+        Identification::Unrecognised => "unknown",
+        _ => "verified",
+    }
+}
+
+fn asset_grade(classification: &Classification) -> &'static str {
+    if classification.declared_asset().is_some() {
+        "declared"
+    } else {
+        "unknown"
+    }
+}
+
+fn extension_provenance(extension: &Extension) -> &'static str {
+    match extension {
+        Extension::Original(_) => "original",
+        Extension::Native { .. } => "native",
+        Extension::Content { .. } => "payload",
+        Extension::Unresolved { .. } => "unresolved",
+    }
+}
+
 fn describe(classification: &Classification) -> Value {
     let storage = classification.storage;
-    let claims = classification.identification.claims();
     json!({
         "type": classification.entry_type,
         "native_extension": classification.native_extension(),
@@ -1179,15 +1209,15 @@ fn describe(classification: &Classification) -> Value {
         "identification": identification_label(&classification.identification),
         "format": classification.format_id(),
         "claims": {
-            "signature": claims.signature.name(),
-            "structure": claims.structure.name(),
-            "asset": claims.asset.name(),
+            "signature": signature_grade(classification),
+            "structure": structure_grade(classification),
+            "asset": asset_grade(classification),
         },
         "capability": classification.capability.name(),
         "capability_reason": classification.capability.reason(),
         "outcome": classification.outcome().name(),
         "extension": classification.extension(),
-        "extension_provenance": classification.extension.provenance(),
+        "extension_provenance": extension_provenance(&classification.extension),
         "extension_verified": classification.extension.verified(),
         "conflict": classification.conflict,
         "reason": classification.reason,

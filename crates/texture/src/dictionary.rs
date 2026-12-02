@@ -164,18 +164,6 @@ impl DictionaryStore {
     }
 }
 
-/// How the pixel reading for a native dictionary format id is supported. The
-/// sampled records validate 77 and 98 as images; the other mappings remain
-/// size fits.
-fn native_format_basis(id: u8) -> &'static str {
-    match id {
-        77 | 98 => "validated in a sampled native dictionary",
-        71 | 72 | 80 | 83 | 99 => "probable: size fit",
-        54 => "candidate: no simple-2D sample",
-        _ => "unsupported",
-    }
-}
-
 fn texture_info(record: &dictionary::Record) -> TextureInfo {
     let format = pixel_format(record.format_id);
     let level0_len = format
@@ -200,7 +188,6 @@ fn texture_info(record: &dictionary::Record) -> TextureInfo {
         width: u32::from(record.width),
         height: u32::from(record.height),
         format,
-        format_basis: native_format_basis(record.format_id),
         flags: 0,
         kind: 2,
         tile_mode: record.swizzle,

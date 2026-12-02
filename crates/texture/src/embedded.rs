@@ -174,7 +174,6 @@ fn info(record: &dictionary::Record, key: u64, extent: u64) -> TextureInfo {
         width: u32::from(record.width),
         height: u32::from(record.height),
         format,
-        format_basis: "embedded drawable record; same 16-byte descriptor and native allocation rules",
         flags: 0,
         kind: 2,
         tile_mode: record.swizzle,

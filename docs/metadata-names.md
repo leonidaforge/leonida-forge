@@ -170,15 +170,12 @@ not established MUST NOT be imported.
 | `unresolved` | no text reproduces the hash |
 | `unique` | exactly one text does |
 | `ambiguous` | more than one does; all are kept and none is chosen |
-| `verified` | one candidate carries an adjudicated basis |
 
-`verified` is not reachable from a hash match. Nothing in a decoded `PSIN` or
-`0DRP` document stores the identifier text, so no scan can settle one; only an
-entry that states why it is believed reaches that state. A verified hash that
-also has a competing preimage reports the alternative count, and the JSON lists
-every candidate.
+A debug name file can hold an adjudicated entry, but the document does not carry
+that state: an adjudicated entry with no competing text is `unique`, and one
+with competing texts is `ambiguous`.
 
-`Coverage` counts the four states by distinct identifier and by occurrence, and
+`Coverage` counts the three states by distinct identifier and by occurrence, and
 `Catalog::contributions` reports what each source added: identifiers it named
 first, identifiers it corroborated with the same text, and alternatives it
 added. `corroborated` means two sources offered the same text, not that the
@@ -222,33 +219,31 @@ beside it:
 | unresolved | the hash alone |
 | unique | `0xC0FFEE00  ·  Name` |
 | ambiguous | `0xC0FFEE00  ·  ambiguous (2 candidates)` |
-| verified | `0xC0FFEE00  ·  Name (verified)` |
 
 An ambiguous row does not lead with one spelling: that would read as the answer.
 The filter matches the label and the detail, so a candidate name finds its row
 and the hashes still find it. Copying a row keeps the hash. The status bar
-reports how many hashes were named, how many are ambiguous and how many are
-verified. A document is never re-walked for
-its candidates.
+reports how many hashes were named and how many are ambiguous. A document is never re-walked for its candidates.
 
 ## Contract
 
-`leonida-forge.psin-document/3` and `leonida-forge.odrp-document/3` state the
-four name states, each candidate's sources, and the value representations: an
-`opaque` value carries its stored width and the evidence for it, a bit set
-carries every stored byte with its width, its lane and `bitsLow64` for the low
-64 bits only, and a map link states whether its target record was decoded.
-Version 2 used one identifier for two different map representations, nested entry
-records and links; version 3 states the representation it actually serializes.
-A consumer that reads version 2 must reject version 3 rather than read its map
+`leonida-forge.psin-document/4` and `leonida-forge.odrp-document/4` state three
+name states and the value representations: an `opaque` value carries its stored
+width, a bit set carries every stored byte with its width, its lane and
+`bitsLow64` for the low 64 bits only, and a map link states whether its target
+record was decoded.
+Version 4 removes research metadata: no candidate source list, no basis, and no
+width grade. Version 2 used one identifier for two different map
+representations, nested entry records and links; version 3 states the
+representation it actually serializes.
+A consumer that reads version 2 must reject version 4 rather than read its map
 entries as records: `schema` is the word to check, and the survey report names
 the same contract in `storage`.
 `leonida-forge.rbf0-document/1` is unchanged: an `RBF0` payload stores its own
 names and none is replaced.
 
-XML keeps the hash in the `name` attribute and adds `nameStatus`,
-`resolvedName`, `nameSources` and, for a verified identity, `nameBasis` and
-`nameAlternatives`. An ambiguous hash carries `nameStatus` and `nameCount` only:
+XML keeps the hash in the `name` attribute and adds `nameStatus` and
+`resolvedName`; an ambiguous hash carries `nameStatus` and `nameCount` only.
 XML has no array and a joined list could not be split again.
 
 Neither contract changes the decode status. An unresolved schema name is a
@@ -264,8 +259,8 @@ through a dependency, so a consumer must read by name, not by position.
 
 ## Limitations
 
-- No schema identifier has a verified text. The state exists and is tested; the
-  population has no entry that qualifies.
+- No schema identifier has a text beyond a hash-matching candidate: every
+  recorded text only reproduces the hash.
 - `previous-generation` rests on five identifiers. No licensed external list was
   available, so the source is a mechanism with a measured floor, not a survey.
 - The walk enters a nested archive when a row declares the archive type, and

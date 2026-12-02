@@ -668,7 +668,6 @@ fn a_boolean_pool_is_read_as_booleans() {
     let Content::Elements {
         code,
         width,
-        evidence,
         total,
         entries,
     } = content(&payload)
@@ -677,10 +676,6 @@ fn a_boolean_pool_is_read_as_booleans() {
     };
     assert_eq!(code, 0x01);
     assert_eq!(width, 1);
-    // The field type table assigns `0x01` one byte, and every stored length
-    // divides by it; nothing re-checks the width per block, so the claim is
-    // the field table's and not a verified one.
-    assert_eq!(evidence, WidthEvidence::FieldWidth);
     assert_eq!(total, 4);
     assert_eq!(
         entries,
@@ -719,7 +714,6 @@ fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
     let Content::Words {
         code,
         width,
-        evidence,
         total,
         bytes: kept,
     } = content(&payload)
@@ -728,7 +722,6 @@ fn a_pool_of_an_established_width_whose_value_is_not_read_keeps_its_bytes() {
     };
     assert_eq!(code, 0x31);
     assert_eq!(width, 16);
-    assert_eq!(evidence, WidthEvidence::Population);
     assert_eq!(total, 2);
     assert_eq!(kept, bytes);
 }
@@ -754,7 +747,6 @@ fn an_array_header_pool_is_read_as_headers() {
         .build();
     let Content::ArrayHeaders {
         code,
-        evidence,
         total,
         headers,
     } = second(&payload)
@@ -762,7 +754,6 @@ fn an_array_header_pool_is_read_as_headers() {
         panic!("not read as array headers");
     };
     assert_eq!(code, 0x5c);
-    assert_eq!(evidence, WidthEvidence::Verified);
     assert_eq!(total, 2);
     assert_eq!(headers.len(), 2);
     assert_eq!(headers[0].count, 3);
@@ -1037,10 +1028,11 @@ fn a_pool_refusal_names_the_block_it_refused() {
 #[test]
 fn the_0x4f_pool_width_follows_the_qualifier_the_field_table_states() {
     // The field table states 16 bytes for qualifier 0x0f and 8 for 0x05.
-    assert_eq!(pool_element_width(0x000f_004f).map(|w| w.width), Some(16));
-    assert_eq!(pool_element_width(0x0005_004f).map(|w| w.width), Some(8));
-    // Qualifier 0 is where only the divisor of the stored lengths is evidence.
-    assert_eq!(pool_element_width(0x004f).map(|w| w.width), Some(8));
+    assert_eq!(pool_element_width(0x000f_004f), Some(16));
+    assert_eq!(pool_element_width(0x0005_004f), Some(8));
+    // Qualifier 0 is where only the divisor of the stored lengths is
+    // established.
+    assert_eq!(pool_element_width(0x004f), Some(8));
     let payload = Builder::new().block(0x000f_004f, vec![0u8; 32]).build();
     let Content::Words { width, total, .. } = content(&payload) else {
         panic!("not kept as stored");
@@ -1434,7 +1426,6 @@ fn the_block_states_the_stride_when_the_descriptor_states_another() {
         ArrayElements::Kept {
             code: 0x4d,
             width: 4,
-            evidence: WidthEvidence::Divisor,
             bytes: vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
         }
     );
@@ -1455,18 +1446,13 @@ fn a_composite_element_code_is_read_at_the_block_width() {
         .block(ROOT, root)
         .block(0x4d, vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
         .build();
-    let ArrayElements::Kept {
-        code,
-        width,
-        evidence,
-        bytes,
-    } = first_array(&payload).expect("the elements are read")
+    let ArrayElements::Kept { code, width, bytes } =
+        first_array(&payload).expect("the elements are read")
     else {
         panic!("kept elements");
     };
     assert_eq!(code, 0x0e4d);
     assert_eq!(width, 4);
-    assert_eq!(evidence, WidthEvidence::Divisor);
     assert_eq!(bytes.len(), 8);
 }
 
@@ -1529,17 +1515,10 @@ fn a_four_byte_opaque_field_keeps_four_bytes_and_not_the_padding() {
         .structure(ROOT, 8, vec![field(0xeeee_0001, 0, 0x14, 0)])
         .block(ROOT, vec![0x50, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd])
         .build();
-    let Value::Opaque {
-        width,
-        evidence,
-        raw,
-        ..
-    } = first_value(&payload)
-    else {
+    let Value::Opaque { width, raw, .. } = first_value(&payload) else {
         panic!("an opaque value");
     };
     assert_eq!(width, 4);
-    assert_eq!(evidence, WidthEvidence::Population);
     assert_eq!(raw, vec![0x50, 0, 0, 0]);
 }
 
@@ -1896,17 +1875,10 @@ fn an_inline_array_keeps_elements_of_an_opaque_descriptor_width() {
     let Value::Array(array) = first_value(&payload) else {
         panic!("an array");
     };
-    let Ok(ArrayElements::Kept {
-        width,
-        evidence,
-        bytes,
-        ..
-    }) = &array.elements
-    else {
+    let Ok(ArrayElements::Kept { width, bytes, .. }) = &array.elements else {
         panic!("kept elements: {:?}", array.elements);
     };
     assert_eq!(*width, 4);
-    assert_eq!(*evidence, WidthEvidence::Population);
     assert_eq!(bytes.len(), 8);
 }
 

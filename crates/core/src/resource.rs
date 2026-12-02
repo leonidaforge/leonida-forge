@@ -2,14 +2,14 @@
 //!
 //! An archive entry is addressed by the stored hash of its name, not by a
 //! display name, and a row index addresses an entry only within one archive.
-//! This module joins the archive hierarchy, the stored keys and the verified
+//! This module joins the archive hierarchy, the stored keys and the matched
 //! names into two strings:
 //!
 //! - [`ResourcePath::identity`] is stable. It uses the root file name, the
 //!   stored keys and, where keys repeat, the occurrence number. It never uses
 //!   a resolved name, so adding a name mapping cannot change it.
-//! - [`ResourcePath::display`] is for people. It uses the verified resolved
-//!   path of each entry when exactly one verified name folds to its key, and
+//! - [`ResourcePath::display`] is for people. It uses the matched resolved
+//!   path of each entry when exactly one matched name folds to its key, and
 //!   the stored key at its namespace width otherwise.
 //!
 //! Components are separated by [`SEPARATOR`]. The first component is the root
@@ -39,11 +39,11 @@ pub const SEPARATOR: char = '!';
 /// Why a resource path is incomplete, as text for a report.
 pub const NO_KEY: &str = "the entry stores no name key; its row index is retained as a \
     technical locator and is not a resource identifier";
-pub const AMBIGUOUS: &str = "more than one verified name folds differently to the stored key, so \
+pub const AMBIGUOUS: &str = "more than one matched name folds differently to the stored key, so \
     the key is shown instead of choosing a name";
 pub const DUPLICATE: &str = "more than one entry in this archive shows this label; the \
     occurrence number distinguishes them in archive order";
-pub const UNPLACED: &str = "the verified name is not a safe relative archive path, so the \
+pub const UNPLACED: &str = "the matched name is not a safe relative archive path, so the \
     stored key is shown instead and the name stays in the details";
 
 /// A technical locator of an entry inside one archive. Never a filename.
@@ -73,7 +73,7 @@ impl Locator {
     }
 }
 
-/// One entry of an archive: its key, the name evidence and its technical
+/// One entry of an archive: its key, the matched name and its technical
 /// locator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryId {
@@ -81,9 +81,9 @@ pub struct EntryId {
     pub key: Option<Key>,
     /// The type that declares the display extension.
     pub type_id: Option<u8>,
-    /// The single verified name that resolves the key.
+    /// The single matched name that resolves the key.
     pub name: Option<String>,
-    /// Verified names that fold differently, so the key cannot choose one.
+    /// Matched names that fold differently, so the key cannot choose one.
     pub ambiguous: Vec<String>,
     /// The technical locator, retained for reports and for entries without a
     /// key.
@@ -95,7 +95,7 @@ pub struct EntryId {
 }
 
 impl EntryId {
-    /// An entry with a single verified name or with a key.
+    /// An entry with a single matched name or with a key.
     pub fn new(key: Option<Key>, type_id: Option<u8>, name: Option<String>) -> Self {
         Self {
             key,
@@ -141,7 +141,7 @@ impl EntryId {
 
     /// A native RPF9 row with its resolution.
     pub fn from_row(entry: &Entry, names: Option<&RowNames>, types: &Types) -> Self {
-        let (name, ambiguous) = name_evidence(names);
+        let (name, ambiguous) = resolved_names(names);
         Self {
             key: stored_key(entry, types),
             type_id: entry.type_id(),
@@ -153,7 +153,7 @@ impl EntryId {
         }
     }
 
-    /// Whether the entry has neither a key nor a verified name.
+    /// Whether the entry has neither a key nor a matched name.
     pub fn is_unidentified(&self) -> bool {
         self.key.is_none() && self.name.is_none()
     }
@@ -177,7 +177,7 @@ impl EntryId {
         }
     }
 
-    /// The user-facing component: a verified name, otherwise the stored key,
+    /// The user-facing component: a matched name, otherwise the stored key,
     /// otherwise an explicit unidentified label.
     pub fn display(&self) -> String {
         let escaped = escape(&self.display_base());
@@ -191,7 +191,7 @@ impl EntryId {
     /// that share it get an occurrence number, so a label always names exactly
     /// one entry.
     ///
-    /// A verified name is used only when it is a safe relative archive path;
+    /// A matched name is used only when it is a safe relative archive path;
     /// an unsafe one would let a label escape the archive it names.
     pub fn display_base(&self) -> String {
         if let Some(name) = self.placed_name() {
@@ -203,7 +203,7 @@ impl EntryId {
         }
     }
 
-    /// The verified name, when it is a safe relative archive path.
+    /// The matched name, when it is a safe relative archive path.
     fn placed_name(&self) -> Option<&str> {
         let name = self.name.as_deref()?;
         lforge_rage9::rpf::names::relative_path(name).map(|_| name)
@@ -217,7 +217,7 @@ impl EntryId {
         last.to_string()
     }
 
-    /// The folder components a verified name describes, when it is a safe
+    /// The folder components a matched name describes, when it is a safe
     /// relative archive path.
     pub fn folder(&self) -> Option<Vec<String>> {
         let name = self.placed_name()?;
@@ -261,9 +261,9 @@ pub fn stored_key(entry: &Entry, types: &Types) -> Option<Key> {
     }
 }
 
-/// The single verified name of a row, or every verified name that folds
-/// differently. Unverified mappings are never returned.
-pub fn name_evidence(row: Option<&RowNames>) -> (Option<String>, Vec<String>) {
+/// The single matched name of a row, or every matched name that folds
+/// differently. Unmatched mappings are never returned.
+pub fn resolved_names(row: Option<&RowNames>) -> (Option<String>, Vec<String>) {
     let Some(row) = row else {
         return (None, Vec::new());
     };
@@ -510,7 +510,7 @@ fn split_last_component(text: &str) -> (&str, &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lforge_rage9::rpf::names::{Name, Namespace, Provenance, hash64, joaat};
+    use lforge_rage9::rpf::names::{Name, Namespace, hash64, joaat};
 
     fn resolved(names: &[(&str, bool)]) -> RowNames {
         RowNames {
@@ -522,7 +522,7 @@ mod tests {
                     .iter()
                     .map(|(text, verified)| Name {
                         text: (*text).to_string(),
-                        provenance: Provenance::CandidatePath,
+                        declared: false,
                         algorithm: Class::Hash64,
                         verified: *verified,
                     })
@@ -537,15 +537,15 @@ mod tests {
     fn a_row_and_an_entry_show_the_same_name() {
         let row = resolved(&[("packs/inner", true)]);
         assert_eq!(row.display().as_deref(), Some("packs/inner.rpf"));
-        let (name, _) = name_evidence(Some(&row));
+        let (name, _) = resolved_names(Some(&row));
         let entry = EntryId::new(Some(Key::Hash64(hash64(b"packs/inner"))), Some(0), name);
         assert_eq!(Some(entry.display()), row.display());
     }
 
     #[test]
-    fn a_verified_name_wins_and_keeps_the_declared_extension() {
+    fn a_matched_name_wins_and_keeps_the_declared_extension() {
         let row = resolved(&[("packs/inner", true)]);
-        let (name, ambiguous) = name_evidence(Some(&row));
+        let (name, ambiguous) = resolved_names(Some(&row));
         assert_eq!(name.as_deref(), Some("packs/inner"));
         assert!(ambiguous.is_empty());
         let entry = EntryId::new(Some(Key::Hash64(hash64(b"packs/inner"))), Some(0), name);
@@ -555,9 +555,9 @@ mod tests {
     }
 
     #[test]
-    fn the_stored_key_is_used_when_no_verified_name_exists() {
+    fn the_stored_key_is_used_when_no_matched_name_exists() {
         let row = resolved(&[("readme", false)]);
-        let (name, ambiguous) = name_evidence(Some(&row));
+        let (name, ambiguous) = resolved_names(Some(&row));
         assert!(name.is_none());
         assert!(ambiguous.is_empty());
         let key = Key::Key32(joaat(b"readme"));
@@ -570,7 +570,7 @@ mod tests {
     #[test]
     fn an_ambiguous_key_is_shown_as_the_actual_hash_not_as_a_candidate() {
         let row = resolved(&[("readme", true), ("README", false), ("read_me", true)]);
-        let (name, ambiguous) = name_evidence(Some(&row));
+        let (name, ambiguous) = resolved_names(Some(&row));
         assert!(name.is_none());
         assert_eq!(ambiguous, ["readme", "read_me"]);
         let key = Key::Key32(joaat(b"readme"));

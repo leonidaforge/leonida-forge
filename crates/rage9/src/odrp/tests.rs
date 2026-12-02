@@ -647,18 +647,13 @@ fn a_composite_field_is_kept_at_its_population_width() {
         panic!("records");
     };
     let Value::Opaque {
-        code,
-        width,
-        evidence,
-        raw,
-        ..
+        code, width, raw, ..
     } = &records[0].fields[0].value
     else {
         panic!("an opaque value: {:?}", records[0].fields[0].value);
     };
     assert_eq!(*code, 0x0F4D);
     assert_eq!(*width, 4);
-    assert_eq!(*evidence, crate::psin::pso::WidthEvidence::Population);
     assert_eq!(raw, &vec![1, 2, 3, 4]);
 }
 

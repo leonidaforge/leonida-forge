@@ -27,23 +27,26 @@ pub use lforge_rage9::rbf0::Document as Rbf0Document;
 
 /// The schema of the JSON document each format writes.
 ///
+/// Version 4 removes research metadata: an opaque value carries its stored
+/// width without a grade, and a name has three states without a source list or
+/// basis.
+///
 /// Version 3 reports three additions the earlier identifiers could not describe
 /// without lying about their bytes: a value whose stored width is established
-/// and whose meaning is not (`opaque`, with its width and evidence), a bit set
-/// kept whole rather than cut to one 64-bit word (`bytes`, `width`, `lane`, and
+/// and whose meaning is not (`opaque`, with its stored width), a bit set kept
+/// whole rather than cut to one 64-bit word (`bytes`, `width`, `lane`, and
 /// `bitsLow64` for the low 64 bits alone), and a map entry that names a record
 /// the document did not decode (`decoded`).
 ///
-/// Version 2 states four name states — `unresolved`, `unique`, `ambiguous` and
-/// `verified` — and carries each candidate's sources. Version 1 reported
-/// `resolved`, which could not tell a unique preimage from an established
-/// identity. The map `entries` representation also changed under version 2:
-/// nested entry records became `structure`, `stride` and `links`. That change
-/// was breaking and should have carried a version of its own; version 3 states
-/// the representation it actually serializes.
-pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/3";
+/// Version 2 split a name into `unresolved`, `unique` and `ambiguous`; version
+/// 1 reported `resolved` and could not tell a unique preimage from an
+/// established identity. The map `entries` representation also changed under
+/// version 2: nested entry records became `structure`, `stride` and `links`.
+/// That change was breaking and should have carried a version of its own;
+/// version 3 states the representation it actually serializes.
+pub const PSO_SCHEMA: &str = "leonida-forge.psin-document/4";
 pub const RBF0_SCHEMA: &str = "leonida-forge.rbf0-document/1";
-pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/3";
+pub const ODRP_SCHEMA: &str = "leonida-forge.odrp-document/4";
 
 /// A `PMAP` document is a different contract from a `PSIN`/`LSCH` document:
 /// its schema is keyed by type id, its instances are records of a declared

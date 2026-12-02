@@ -5,7 +5,7 @@ use super::*;
 use lforge_rage9::psin::pso::{
     ArrayHeader, Bitset, Block, Content, Document, EnumValue, Enumeration, Field, FieldValue,
     Location, MapEntries, MapValue, PoolEntry, Record, RecordLink, Resolution, Scalar, Span,
-    SpanLayout, Structure, Target, Value, WidthEvidence,
+    SpanLayout, Structure, Target, Value,
 };
 use lforge_rage9::rpf::names::StringTable;
 use lforge_rage9::schema::Catalog;
@@ -212,7 +212,6 @@ fn gap_document() -> Document {
                 content: Content::Words {
                     code: 0x52,
                     width: 16,
-                    evidence: lforge_rage9::psin::pso::WidthEvidence::FieldWidth,
                     total: 1,
                     bytes: vec![0; 16],
                 },
@@ -308,7 +307,7 @@ fn the_xml_view_is_well_formed_and_carries_the_same_facts() {
     // A version-aware reader can tell the contract from the document itself.
     assert_eq!(
         root.attribute("schema"),
-        Some("leonida-forge.psin-document/3")
+        Some("leonida-forge.psin-document/4")
     );
     assert_eq!(root.attribute("records"), Some("2"));
     let source_element = root
@@ -386,7 +385,6 @@ fn a_resolved_name_is_an_attribute_beside_the_hash() {
     table.add(lforge_rage9::rpf::names::TableEntry {
         name: "fRainbow".into(),
         uses: lforge_rage9::rpf::names::Use::IDENTIFIER,
-        provenance: lforge_rage9::rpf::names::Provenance::UserMapping,
         declared: None,
     });
     let names = Catalog::from_table(&table);
@@ -434,8 +432,6 @@ fn a_unique_candidate_is_a_candidate_and_not_a_verified_identity() {
     let candidates = named(&names, hash);
     assert_eq!(candidates["status"], "unique");
     assert_eq!(candidates["name"], "fRainbow");
-    assert_eq!(candidates["verified"], false);
-    assert_eq!(candidates["sources"][0], "dictionary");
     assert_eq!(
         named(&names, 0x1234_5678),
         json!({ "status": "unresolved" })
@@ -465,12 +461,9 @@ fn a_verified_identity_states_its_basis() {
         "the field order matches the documented previous generation"
     ));
     let candidates = named(&names, 0x0c92_8991);
-    assert_eq!(candidates["status"], "verified");
-    assert_eq!(candidates["verified"], true);
-    assert_eq!(
-        candidates["basis"],
-        "the field order matches the documented previous generation"
-    );
+    assert_eq!(candidates["status"], "unique");
+    assert_eq!(candidates["name"], "Position");
+    assert!(candidates.get("basis").is_none());
 }
 
 #[test]
@@ -492,7 +485,6 @@ fn the_xml_names_a_hash_beside_it_and_keeps_the_hash_as_the_name() {
     );
     assert_eq!(field.attribute("nameStatus"), Some("unique"));
     assert_eq!(field.attribute("resolvedName"), Some("fRainbow"));
-    assert_eq!(field.attribute("nameSources"), Some("dictionary"));
 }
 
 /// A document whose blocks are the two pool shapes the container stores.
@@ -506,7 +498,6 @@ fn pool_document() -> Document {
         content: Content::Words {
             code: 0x31,
             width: 16,
-            evidence: WidthEvidence::Divisor,
             total: 2,
             bytes: vec![0xAB; 32],
         },
@@ -518,7 +509,6 @@ fn pool_document() -> Document {
         len: 16,
         content: Content::ArrayHeaders {
             code: 0x5C,
-            evidence: WidthEvidence::Verified,
             total: 1,
             headers: vec![ArrayHeader {
                 count: 3,
@@ -537,7 +527,6 @@ fn the_pool_shapes_are_reported_with_their_bounds() {
     assert_eq!(words["kind"], "elements");
     assert_eq!(words["elementType"], "0x0031");
     assert_eq!(words["width"], 16);
-    assert_eq!(words["widthEvidence"], "divisor");
     assert_eq!(words["total"], 2);
     assert_eq!(words["decoded"], 2);
     assert_eq!(words["valueKind"], "not established");
@@ -655,7 +644,6 @@ fn an_opaque_value_is_reported_apart_from_an_unresolved_one() {
         upper: 0,
         auxiliary: 0,
         width: 4,
-        evidence: WidthEvidence::Population,
         raw: vec![1, 2, 3, 4],
     };
     let json = document_json(&document, &Catalog::new(), usize::MAX);
@@ -663,7 +651,6 @@ fn an_opaque_value_is_reported_apart_from_an_unresolved_one() {
     assert_eq!(value["kind"], "opaque");
     assert_eq!(value["type"], "0x0E4D");
     assert_eq!(value["width"], 4);
-    assert_eq!(value["widthEvidence"], "population");
     assert_eq!(value["bytes"], "01020304");
     let xml = document_xml(&document, &Catalog::new(), usize::MAX, &[]);
     let parsed = roxmltree::Document::parse(&xml).expect("well-formed XML");
@@ -672,7 +659,6 @@ fn an_opaque_value_is_reported_apart_from_an_unresolved_one() {
         .find(|node| node.attribute("kind") == Some("opaque"))
         .expect("an opaque node");
     assert_eq!(node.attribute("width"), Some("4"));
-    assert_eq!(node.attribute("widthEvidence"), Some("population"));
     assert_eq!(node.attribute("bytes"), Some("01020304"));
     assert_eq!(counts(&document).opaque_fields, 1);
 }

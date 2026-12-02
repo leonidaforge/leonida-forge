@@ -219,14 +219,12 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
         Content::Elements {
             code,
             width,
-            evidence,
             total,
             entries,
         } => {
             document["kind"] = json!("elements");
             document["elementType"] = json!(format!("0x{code:04X}"));
             document["width"] = json!(width);
-            document["widthEvidence"] = json!(evidence.name());
             document["total"] = json!(total);
             document["decoded"] = json!(entries.len());
             if full {
@@ -241,7 +239,6 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
         Content::Words {
             code,
             width,
-            evidence,
             total,
             bytes,
         } => crate::pso::words_json(
@@ -249,7 +246,6 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
             &crate::pso::KeptWords {
                 code: *code,
                 width: *width,
-                evidence: *evidence,
                 total: *total,
                 bytes,
             },
@@ -257,14 +253,12 @@ fn block_json(block: &Block, names: &lforge_rage9::schema::Catalog, full: bool) 
         ),
         Content::ArrayHeaders {
             code,
-            evidence,
             total,
             headers,
         } => crate::pso::headers_json(
             &mut document,
             &crate::pso::KeptHeaders {
                 code: *code,
-                evidence: *evidence,
                 total: *total,
                 headers,
             },
@@ -603,7 +597,6 @@ pub fn document_xml(
                 Content::Elements {
                     code,
                     width,
-                    evidence,
                     total,
                     entries,
                 } => {
@@ -612,7 +605,6 @@ pub fn document_xml(
                     // element type is named apart from it.
                     attribute(&mut out, "elementType", format!("0x{code:04X}"));
                     attribute(&mut out, "width", width);
-                    attribute(&mut out, "widthEvidence", evidence.name());
                     attribute(&mut out, "total", total);
                     attribute(&mut out, "decoded", entries.len());
                     if index < sample && !entries.is_empty() {
@@ -631,7 +623,6 @@ pub fn document_xml(
                 Content::Words {
                     code,
                     width,
-                    evidence,
                     total,
                     bytes,
                 } => {
@@ -640,7 +631,6 @@ pub fn document_xml(
                         &crate::pso::KeptWords {
                             code: *code,
                             width: *width,
-                            evidence: *evidence,
                             total: *total,
                             bytes,
                         },
@@ -654,7 +644,6 @@ pub fn document_xml(
                 }
                 Content::ArrayHeaders {
                     code,
-                    evidence,
                     total,
                     headers,
                 } => {
@@ -662,7 +651,6 @@ pub fn document_xml(
                         &mut out,
                         &crate::pso::KeptHeaders {
                             code: *code,
-                            evidence: *evidence,
                             total: *total,
                             headers,
                         },
