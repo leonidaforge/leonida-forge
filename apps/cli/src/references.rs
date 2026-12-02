@@ -270,7 +270,7 @@ pub fn scan(options: ScanOptions) -> Result<Value, String> {
                 let entries: Vec<Entry> = opened.metadata.entries().collect();
                 let resolution = Resolver::layered(
                     &tables.table,
-                    tables.builtin.indexed(),
+                    tables.builtin().indexed(),
                     &options.types,
                     MountPrefix::EMPTY,
                 )

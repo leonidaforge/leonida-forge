@@ -155,12 +155,26 @@ pub struct NameTables {
     pub local: usize,
     pub sources: Vec<NameTableSource>,
     pub sidecar: bool,
-    pub builtin: &'static Builtin,
+    /// The built-in tables, read from the running executable the first time a
+    /// caller needs a name the local table does not supply. A command that
+    /// never resolves an archive name does not pay for the table.
+    builtin: std::sync::OnceLock<&'static Builtin>,
     /// Metadata name files read from the same arguments, in the order given.
     pub schema: Vec<(PathBuf, lforge_rage9::schema::Catalog)>,
 }
 
 impl NameTables {
+    /// The built-in tables, read once when first needed.
+    pub fn builtin(&self) -> &'static Builtin {
+        self.builtin.get_or_init(Builtin::shared)
+    }
+
+    /// Whether [`NameTables::builtin`] has been called on this value. It says
+    /// nothing about another value in the same process.
+    pub fn builtin_initialized(&self) -> bool {
+        self.builtin.get().is_some()
+    }
+
     /// Every name both tables apply, local first, as a metadata name catalog.
     ///
     /// This is the derivation `Catalog::from_table` already performed on the
@@ -168,7 +182,7 @@ impl NameTables {
     pub fn catalog(&self) -> lforge_rage9::schema::Catalog {
         let mut catalog = lforge_rage9::schema::Catalog::from_table(&self.table);
         catalog.merge(lforge_rage9::schema::Catalog::from_table(
-            self.builtin.table(),
+            self.builtin().table(),
         ));
         catalog
     }
@@ -313,13 +327,12 @@ fn load_name_tables_mode(
         }
     }
     let local = table.entries().len();
-    let builtin = Builtin::shared();
     Ok(NameTables {
         table,
         local,
         sources,
         sidecar,
-        builtin,
+        builtin: std::sync::OnceLock::new(),
         schema,
     })
 }
@@ -1100,11 +1113,12 @@ impl Archive {
         // immutable built-in table is queried by key. Neither path copies the
         // built-in names into a merged table.
         let resolved = if names.local == 0 {
-            Resolver::indexed(names.builtin.indexed(), &types, MountPrefix::EMPTY).resolve(&entries)
+            Resolver::indexed(names.builtin().indexed(), &types, MountPrefix::EMPTY)
+                .resolve(&entries)
         } else {
             Resolver::layered(
                 &names.table,
-                names.builtin.indexed(),
+                names.builtin().indexed(),
                 &types,
                 MountPrefix::EMPTY,
             )
@@ -1592,5 +1606,22 @@ mod tests {
             load_name_tables(std::path::Path::new("none.rpf"), &[path]).expect("a name list");
         assert_eq!(tables.local, 1);
         assert!(tables.schema.is_empty());
+    }
+
+    #[test]
+    fn the_builtin_table_is_read_only_when_a_name_is_needed() {
+        let tables = load_name_tables(std::path::Path::new("none.rpf"), &[])
+            .expect("an archive with no local table");
+        assert!(
+            !tables.builtin_initialized(),
+            "reading the local tables must not read the built-in ones"
+        );
+        let builtin = tables.builtin();
+        assert!(tables.builtin_initialized());
+        assert!(!builtin.is_empty(), "the built-in table has names");
+        assert!(
+            std::ptr::eq(builtin, tables.builtin()),
+            "the table is read once"
+        );
     }
 }

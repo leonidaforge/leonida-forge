@@ -50,10 +50,13 @@ cargo build --release -p lforge-cli
 installation: every fixture is synthetic, built in memory or in a temporary
 directory.
 
-The CLI tests that inspect and extract archives run the real `lforge` binary, so
-each invocation loads and verifies the built-in name tables (about 1.2 million
-records). That load, not the test logic, dominates those tests. Keep new cases
-on the smallest component that can prove the behaviour: argument parsing,
+The CLI tests that inspect and extract archives run the real `lforge` binary.
+The built-in name table (about 1.2 million records) is generated into the binary
+at build time; a command that resolves a name decodes it once per process, and a
+command that does not resolve a name does not read it. That decode, not the test
+logic, is the largest remaining cost in those tests: the CLI suite starts 191
+subprocesses directly, 102 processes decode the table and 89 do not. Keep new
+cases on the smallest component that can prove the behaviour: argument parsing,
 selector validation and serialisation have unit tests in the crate; a subprocess
 test is for dispatch, exit codes, output and end-to-end wiring.
 

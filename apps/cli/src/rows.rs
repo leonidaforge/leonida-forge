@@ -47,7 +47,7 @@ impl Listing {
         let entries: Vec<Entry> = opened.metadata.entries().collect();
         let resolved = Resolver::layered(
             &tables.table,
-            tables.builtin.indexed(),
+            tables.builtin().indexed(),
             &types,
             MountPrefix::EMPTY,
         )
