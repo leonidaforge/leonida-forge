@@ -1055,7 +1055,21 @@ impl Archive {
     pub fn entries(&self, names: &NameTables) -> Vec<ArchiveEntry> {
         let types = Types::default();
         let entries: Vec<NativeEntry> = self.native.metadata.entries().collect();
-        let resolved = Resolver::new(&names.table, &types, MountPrefix::EMPTY).resolve(&entries);
+        // A local table has to be searched together with the built-in names.
+        // Otherwise the built-in table resolves through its key index, so an
+        // archive read does not scan every name the application carries.
+        let resolved = if names.local == 0 {
+            Resolver::indexed(
+                names.builtin.table(),
+                &types,
+                MountPrefix::EMPTY,
+                names.builtin.index(),
+                0,
+            )
+            .resolve(&entries)
+        } else {
+            Resolver::new(&names.table, &types, MountPrefix::EMPTY).resolve(&entries)
+        };
         let by_row: std::collections::HashMap<u32, usize> = resolved
             .rows
             .iter()
