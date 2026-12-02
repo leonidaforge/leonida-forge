@@ -11,7 +11,7 @@
 //! and, only for text, a bounded document validation. It never reads a payload
 //! in full by default and never infers a format from the type alone.
 //!
-//! Only a verified format can supply an extension for an entry that has none.
+//! Only a matched format can supply an extension for an entry that has none.
 //! A recognised format without an established extension stays unresolved; the
 //! distinction is part of the model, not a caller decision.
 
@@ -211,7 +211,7 @@ pub enum Extension {
     },
     /// A mapping established from the payload itself.
     Content { extension: &'static str },
-    /// No verified extension.
+    /// No established extension.
     Unresolved { reason: &'static str },
 }
 
@@ -228,7 +228,7 @@ impl Extension {
     }
 
     /// Whether the extension may be applied automatically.
-    pub fn verified(&self) -> bool {
+    pub fn established(&self) -> bool {
         !matches!(self, Extension::Unresolved { .. })
     }
 
@@ -562,7 +562,7 @@ fn resolve_extension(
             reason: "the signature is known but no format or extension is established",
         },
         Identification::Unrecognised => Extension::Unresolved {
-            reason: "no verified extension for these bytes",
+            reason: "no established extension for these bytes",
         },
     }
 }
@@ -1049,7 +1049,7 @@ mod tests {
             Extension::Original("XML".to_string())
         );
         assert_eq!(classification.extension(), Some("XML"));
-        assert!(classification.extension.verified());
+        assert!(classification.extension.established());
     }
 
     #[test]
@@ -1155,7 +1155,7 @@ mod tests {
             },
         );
         assert_eq!(validated.extension(), Some("xml"));
-        assert!(validated.extension.verified());
+        assert!(validated.extension.established());
     }
 
     #[test]

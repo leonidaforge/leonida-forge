@@ -815,7 +815,7 @@ fn a_declared_extension_is_shown_and_marked_as_synthesized() {
     let synthesized = by_name("tex.ztd");
     let note = detail(synthesized, "Extension");
     assert!(note.contains("type registry"), "{note}");
-    assert!(note.contains("not evidence about the payload"), "{note}");
+    assert!(note.contains("not information about the payload"), "{note}");
     assert_eq!(
         detail(synthesized, "Archive name"),
         "tex (before the extension was added)"

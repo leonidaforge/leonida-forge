@@ -1218,7 +1218,7 @@ fn describe(classification: &Classification) -> Value {
         "outcome": classification.outcome().name(),
         "extension": classification.extension(),
         "extension_provenance": extension_provenance(&classification.extension),
-        "extension_verified": classification.extension.verified(),
+        "extension_verified": classification.extension.established(),
         "conflict": classification.conflict,
         "reason": classification.reason,
     })

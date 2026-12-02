@@ -444,7 +444,7 @@ impl Resolved {
             lforge_core::registry::NameSource::Declared => format!(
                 "Shown with `{}`, the extension the engine's type registry declares for the \
                  type. The archive's name carries none; the extension is a naming fact, not \
-                 evidence about the payload.",
+                 information about the payload.",
                 self.extension.unwrap_or("?")
             ),
             lforge_core::registry::NameSource::None => {
