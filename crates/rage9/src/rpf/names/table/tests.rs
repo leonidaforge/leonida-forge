@@ -151,3 +151,23 @@ fn accepts_a_zero_hash_mapping() {
         "an explicit zero is still a declared key"
     );
 }
+
+#[test]
+fn indexes_declared_keys_and_leaves_paths_out() {
+    let table = parse(
+        "hash64:0x7\tfirst\n\
+         path.rpf\n\
+         hash64:0x9\tother\n\
+         hash64:0x7\tsecond\n",
+    );
+    let index = KeyIndex::new(&table);
+    assert_eq!(index.paths(), [1], "a candidate path has no declared key");
+    let matching = index.matching(&table, Key::Hash64(7));
+    assert_eq!(matching, [0, 3], "one key keeps its table order");
+    assert!(index.matching(&table, Key::Hash64(9)).len() == 1);
+    assert!(index.matching(&table, Key::Hash64(8)).is_empty());
+    assert!(
+        index.matching(&table, Key::Key32(7)).is_empty(),
+        "the same value in another class is a different key"
+    );
+}

@@ -76,6 +76,69 @@ pub struct StringTable {
     truncated: bool,
 }
 
+/// Indices of a table's entries that declare a key, sorted by that key.
+///
+/// Resolution needs the entries whose declared key can address a row, not the
+/// position of every name in a table with millions of them. The index is built
+/// once for an immutable table and queried by binary search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeyIndex {
+    order: Vec<u32>,
+    paths: Vec<u32>,
+    entries: usize,
+}
+
+impl KeyIndex {
+    pub fn new(table: &StringTable) -> Self {
+        let mut order: Vec<u32> = Vec::new();
+        let mut paths: Vec<u32> = Vec::new();
+        for (number, entry) in table.entries.iter().enumerate() {
+            let number = u32::try_from(number).expect("a table fits a u32 of entries");
+            match entry.declared {
+                Some(_) => order.push(number),
+                None => paths.push(number),
+            }
+        }
+        order.sort_unstable_by_key(|&number| Self::declared(table, number));
+        Self {
+            order,
+            paths,
+            entries: table.entries.len(),
+        }
+    }
+
+    /// The indices of candidate paths, which have no declared key.
+    pub fn paths(&self) -> &[u32] {
+        &self.paths
+    }
+
+    /// The indices whose entry declares `key`, in table order.
+    ///
+    /// The table must be the one the index was built from and must not have
+    /// gained entries since. A table only grows, so its length is enough to
+    /// reject a stale index.
+    pub fn matching(&self, table: &StringTable, key: Key) -> &[u32] {
+        assert_eq!(
+            table.entries.len(),
+            self.entries,
+            "the key index was built for a different table"
+        );
+        let start = self
+            .order
+            .partition_point(|&number| Self::declared(table, number) < key);
+        let end = self
+            .order
+            .partition_point(|&number| Self::declared(table, number) <= key);
+        &self.order[start..end]
+    }
+
+    fn declared(table: &StringTable, number: u32) -> Key {
+        table.entries[number as usize]
+            .declared
+            .expect("the index only holds declared keys")
+    }
+}
+
 impl StringTable {
     /// Reads at most [`MAX_BYTES`] from `path`. The file is only read, never
     /// written.

@@ -1,5 +1,6 @@
 use super::*;
 use crate::rpf::metadata::{Location, RecordLayout};
+use crate::rpf::names::table::KeyIndex;
 use crate::rpf::names::{
     Lut, MountPrefix, StringTable, TableEntry, Unresolved, Use, hash64, joaat,
 };
@@ -306,4 +307,144 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
     );
     assert_eq!(resolved.rows[1].resolution.names().len(), 1);
     assert_eq!(resolved.rows[1].resolution.names()[0].text, "other");
+}
+
+/// The index is an optimisation, never a different answer: the rows must match
+/// a full scan, while entries whose key addresses no row are not examined.
+#[test]
+fn an_indexed_resolution_matches_a_full_scan() {
+    let hash = hash64(b"a/b");
+    let unrelated = hash64(b"unrelated");
+    let table = parse(&format!(
+        "missing.rpf\nhash64:{hash:016X}\ta/b\nhash64:{unrelated:016X}\telsewhere"
+    ));
+    let entries = [entry(0, Some(0), Some(hash), None)];
+    let full = resolve(&table, &entries);
+    let index = KeyIndex::new(&table);
+    let indexed = Resolver::indexed(&table, &Types::default(), MountPrefix::EMPTY, &index, 0)
+        .resolve(&entries);
+    assert_eq!(indexed.rows, full.rows);
+    assert_eq!(full.candidates.len(), 3);
+    assert_eq!(
+        indexed.candidates.len(),
+        2,
+        "the candidate path and the matching mapping are examined, the unrelated key is not"
+    );
+
+    // A local table keeps the outcome of every entry it owns.
+    let local = Resolver::indexed(
+        &table,
+        &Types::default(),
+        MountPrefix::EMPTY,
+        &index,
+        table.entries().len(),
+    )
+    .resolve(&entries);
+    assert_eq!(local.rows, full.rows);
+    assert_eq!(local.candidates.len(), full.candidates.len());
+}
+
+/// A local table is fully owned by the archive, so the indexed resolver must
+/// reproduce every row and every diagnostic candidate exactly.
+#[test]
+fn indexed_resolution_is_exact_for_a_local_table() {
+    let hash = hash64(b"a/b");
+    let key = joaat(b"readme");
+    let unrelated = hash64(b"unrelated");
+    let collision = 0x1234_5678u64;
+    let table = parse(&format!(
+        "a/b.rpf\n\
+         hash64:{hash:016X}\ta/b\n\
+         hash64:{hash:016X}\tA/B\n\
+         hash64:{hash:016X}\tc/d\n\
+         key32:{key:08X}\treadme\n\
+         hash64:{unrelated:016X}\tunrelated\n\
+         hash64:{collision:016X}\tcollision\n\
+         key32:{collision:08X}\tcollision\n"
+    ));
+    let entries = [
+        entry(0, Some(0), Some(hash), None),
+        entry(1, Some(255), None, Some(key)),
+        entry(2, Some(0), Some(unrelated), None),
+        entry(3, Some(255), None, Some(collision as u32)),
+    ];
+    let full = resolve(&table, &entries);
+    let index = KeyIndex::new(&table);
+    let indexed = Resolver::indexed(
+        &table,
+        &Types::default(),
+        MountPrefix::EMPTY,
+        &index,
+        table.entries().len(),
+    )
+    .resolve(&entries);
+    assert_eq!(indexed, full);
+    assert!(full.rows[0].resolution.is_ambiguous());
+    assert!(full.rows[3].resolution.is_resolved());
+}
+
+/// Against a built-in table, the rows are identical. The candidate report is
+/// narrower: it keeps every candidate path and every entry that shares a row
+/// key, and omits the unrelated names a full scan would report as `NoRow`.
+#[test]
+fn indexed_builtin_resolution_keeps_rows_and_matching_candidates() {
+    let hash = hash64(b"a/b");
+    let key = joaat(b"readme");
+    let unrelated = hash64(b"elsewhere");
+    let table = parse(&format!(
+        "a/b.rpf\n\
+         hash64:{hash:016X}\ta/b\n\
+         hash64:{unrelated:016X}\telsewhere\n\
+         key32:{key:08X}\treadme\n"
+    ));
+    let entries = [
+        entry(0, Some(0), Some(hash), None),
+        entry(1, Some(255), None, Some(key)),
+    ];
+    let full = resolve(&table, &entries);
+    let index = KeyIndex::new(&table);
+    let indexed = Resolver::indexed(&table, &Types::default(), MountPrefix::EMPTY, &index, 0)
+        .resolve(&entries);
+    assert_eq!(indexed.rows, full.rows);
+    assert_eq!(indexed.unusable_rows, full.unusable_rows);
+    assert!(indexed.candidates.len() < full.candidates.len());
+    for candidate in &indexed.candidates {
+        let expected = full
+            .candidates
+            .iter()
+            .find(|known| known.index == candidate.index)
+            .expect("an indexed candidate comes from the table");
+        assert_eq!(candidate, expected);
+    }
+    for candidate in full.candidates.iter().filter(|candidate| {
+        candidate.provenance == Provenance::CandidatePath
+            || matches!(candidate.outcome, CandidateOutcome::Matched(_))
+    }) {
+        assert!(
+            indexed.candidates.iter().any(|known| known == candidate),
+            "the indexed report lost a candidate that addresses a row: {candidate:?}"
+        );
+    }
+
+    // Entries before `all_before` keep their full diagnostic outcome.
+    let local = Resolver::indexed(
+        &table,
+        &Types::default(),
+        MountPrefix::EMPTY,
+        &index,
+        table.entries().len(),
+    )
+    .resolve(&entries);
+    assert_eq!(local, full);
+}
+
+#[test]
+fn a_key_index_rejects_a_table_that_grew() {
+    let mut table = parse("hash64:0x1\tone\nhash64:0x2\ttwo\n");
+    let index = KeyIndex::new(&table);
+    table.merge(parse("hash64:0x3\tthree\n"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        index.matching(&table, Key::Hash64(1))
+    }));
+    assert!(result.is_err(), "a stale index must not return entries");
 }

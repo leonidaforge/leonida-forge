@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use super::Class;
 use super::lut::{Lut, LutError};
-use super::table::StringTable;
+use super::table::{KeyIndex, StringTable};
 
 const HASH64_FILE: &str = Class::Hash64.lut_file();
 const KEY32_FILE: &str = Class::Key32.lut_file();
@@ -63,6 +63,7 @@ pub struct Source {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Builtin {
     table: StringTable,
+    index: KeyIndex,
     sources: Vec<Source>,
 }
 
@@ -73,15 +74,15 @@ impl Builtin {
         for (file, bytes) in EMBEDDED {
             builtin.add(file, None, Lut::parse(bytes));
         }
-        let Some(dir) = dir else {
-            return builtin;
-        };
-        for file in FILES {
-            let path = dir.join(file);
-            if path.is_file() {
-                builtin.add(file, Some(path.clone()), Lut::read(&path));
+        if let Some(dir) = dir {
+            for file in FILES {
+                let path = dir.join(file);
+                if path.is_file() {
+                    builtin.add(file, Some(path.clone()), Lut::read(&path));
+                }
             }
         }
+        builtin.index = KeyIndex::new(&builtin.table);
         builtin
     }
 
@@ -92,6 +93,12 @@ impl Builtin {
 
     pub fn table(&self) -> &StringTable {
         &self.table
+    }
+
+    /// The table's declared-key index, for resolving rows without scanning
+    /// every name the application carries.
+    pub fn index(&self) -> &KeyIndex {
+        &self.index
     }
 
     /// Every LUT that was found, embedded first.

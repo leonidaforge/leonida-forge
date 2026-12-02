@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use super::table::{Provenance, StringTable, normalized};
+use super::table::{KeyIndex, Provenance, StringTable, normalized};
 use super::uses::Use;
 use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved, hash64, joaat};
 use crate::rpf::metadata::Entry;
@@ -188,6 +188,11 @@ pub struct Resolver<'a> {
     table: &'a StringTable,
     types: &'a Types,
     prefix: MountPrefix,
+    /// When present, only entries that can address a row are examined.
+    index: Option<&'a KeyIndex>,
+    /// Entries before this table position are always examined, including the
+    /// ones that address no row, so a local table keeps its full report.
+    all_before: usize,
 }
 
 /// The stored keys of one valid row.
@@ -204,6 +209,26 @@ impl<'a> Resolver<'a> {
             table,
             types,
             prefix,
+            index: None,
+            all_before: usize::MAX,
+        }
+    }
+
+    /// A resolver that uses `index` to examine only the entries that can
+    /// address a row, plus every entry before `all_before`.
+    pub fn indexed(
+        table: &'a StringTable,
+        types: &'a Types,
+        prefix: MountPrefix,
+        index: &'a KeyIndex,
+        all_before: usize,
+    ) -> Self {
+        Self {
+            table,
+            types,
+            prefix,
+            index: Some(index),
+            all_before,
         }
     }
 
@@ -262,13 +287,15 @@ impl<'a> Resolver<'a> {
 
         let mut found: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
         let table_entries = self.table.entries();
-        let mut candidate_results = Vec::with_capacity(table_entries.len());
+        let candidates = self.candidate_entries(&keys);
+        let mut candidate_results = Vec::with_capacity(candidates.len());
         // A name that states the use this lookup needs wins. A name that states
         // no use is tried only for a row nothing else named, so a table written
         // before records carried a use still resolves, and it never displaces a
         // name that is known to be a file name.
         for fallback in [false, true] {
-            for (number, entry) in table_entries.iter().enumerate() {
+            for &number in &candidates {
+                let entry = &table_entries[number];
                 let eligible = if fallback {
                     entry.uses.is_unknown()
                 } else {
@@ -312,6 +339,43 @@ impl<'a> Resolver<'a> {
             candidates: candidate_results,
             unusable_rows,
         }
+    }
+
+    /// The table positions worth examining: every entry a local table owns,
+    /// every candidate path and, when an index is present, the declared
+    /// entries whose key addresses a row.
+    fn candidate_entries(&self, keys: &[RowKey]) -> Vec<usize> {
+        let table_entries = self.table.entries();
+        let Some(index) = self.index else {
+            return (0..table_entries.len()).collect();
+        };
+        let mut candidates: Vec<usize> = index
+            .paths()
+            .iter()
+            .map(|&number| number as usize)
+            .collect();
+        candidates.extend(0..self.all_before.min(table_entries.len()));
+        for row in keys {
+            if let Some(hash) = row.hash {
+                candidates.extend(
+                    index
+                        .matching(self.table, Key::Hash64(hash))
+                        .iter()
+                        .map(|&number| number as usize),
+                );
+            }
+            if let Some(key) = row.key {
+                candidates.extend(
+                    index
+                        .matching(self.table, Key::Key32(key))
+                        .iter()
+                        .map(|&number| number as usize),
+                );
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
     }
 
     fn path_candidate(
@@ -358,7 +422,6 @@ impl<'a> Resolver<'a> {
             Key::Key32(key) => (Class::Key32, u64::from(key)),
             Key::Metadata32(key) => (Class::Metadata32, u64::from(key)),
         };
-        let verified = verifies(name, declared);
         let rows: Vec<u32> = index
             .get(&(class, value))
             .map(Vec::as_slice)
@@ -375,6 +438,10 @@ impl<'a> Resolver<'a> {
             })
             .map(|&position| keys[position].row)
             .collect();
+        // A reported mapping states its key, so verification is needed even
+        // when no row has that key. The indexed resolver only reaches entries
+        // that share a row key, so this stays bounded.
+        let verified = verifies(name, declared);
         let name = (!rows.is_empty()).then(|| Name {
             text: name.to_string(),
             provenance: Provenance::UserMapping,

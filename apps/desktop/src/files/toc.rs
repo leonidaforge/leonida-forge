@@ -263,11 +263,25 @@ impl Names {
             }
         }
         let local = table.entries().len();
-        table.merge(builtin.table().clone());
-        if table.entries().is_empty() {
+        if table.entries().is_empty() && builtin.table().entries().is_empty() {
             return None;
         }
-        let matches = Resolver::new(&table, types, MountPrefix::EMPTY).resolve(rows);
+        // The built-in table is immutable and has millions of entries, so the
+        // common case of no local table resolves through its key index instead
+        // of copying every built-in name into this archive's table.
+        let matches = if table.entries().is_empty() {
+            Resolver::indexed(
+                builtin.table(),
+                types,
+                MountPrefix::EMPTY,
+                builtin.index(),
+                0,
+            )
+            .resolve(rows)
+        } else {
+            table.merge(builtin.table().clone());
+            Resolver::new(&table, types, MountPrefix::EMPTY).resolve(rows)
+        };
         Some(Self {
             stamp: file.as_deref().and_then(file_stamp),
             file,
