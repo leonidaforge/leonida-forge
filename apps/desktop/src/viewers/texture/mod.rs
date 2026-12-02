@@ -316,6 +316,14 @@ mod tests {
     }
 
     /// Manual native-dictionary regression for the tiled BC7 sample.
+    ///
+    /// The first dictionary is the ninth row of `textures/level_design.rpf` and
+    /// its first resource, which is the fixture this test recorded.
+    ///
+    /// The second dictionary is the `ffx_titles` dictionary: a
+    /// 1024x512 tiled BC7 dictionary, found by the stable hash identity the
+    /// archive reports for it. Row ordinals are diagnostic metadata and are
+    /// not used to select it. The assertions are the recorded ones.
     #[test]
     #[ignore = "requires LF_TEST_TEXTURES_ARCHIVE and LF_TEST_EXECUTABLE"]
     fn native_tiled_texture_regression() {
@@ -371,27 +379,39 @@ mod tests {
             .save(out.join("helicopter-1920x1080.png"))
             .expect("save");
 
-        // The UI sibling is resource row 2 of the other nested row 7.
-        let nested = archive.join("Unnamed Entries");
-        let entries = crate::files::list_with(&nested, &access).expect("list rows");
-        let dictionary = entries
+        // The UI sibling: a second native dictionary whose texture is 1024x512.
+        // The recorded fixture's `Unnamed Entries` container is gone from this
+        // installation, so the dictionary is selected by its stable entry
+        // identity rather than by a row ordinal, then checked by its properties.
+        const UI_DICTIONARY: &str = "hash64:0x5347E6A1AC67E2FD";
+        let fixtures =
+            crate::files::list_with(&archive.join("textures"), &access).expect("list textures");
+        let mut ui_path = None;
+        for container in fixtures
             .iter()
-            .find(|entry| entry.resource_row == Some(7))
-            .expect("the row 7 nested archive");
-        crate::files::archive::prepare_with(
-            &dictionary.path,
-            &access,
-            &crate::files::archive::Stage::default(),
-            &std::sync::atomic::AtomicBool::new(false),
-        )
-        .expect("prepare row 7 nested archive");
-        let rows = crate::files::list_with(&dictionary.path, &access).expect("list row 7");
-        let row = rows
-            .iter()
-            .find(|entry| entry.resource_row == Some(2))
-            .expect("the 1024x512 UI dictionary");
-        let file = crate::files::open_binary_with(&row.path, &access).expect("open UI dictionary");
-        let split = crate::files::resource_split_with(&row.path, &access, &file.source)
+            .filter(|entry| entry.path.extension().is_some_and(|ext| ext == "rpf"))
+        {
+            crate::files::archive::prepare_with(
+                &container.path,
+                &access,
+                &crate::files::archive::Stage::default(),
+                &cancel,
+            )
+            .expect("prepare a nested archive");
+            let rows = crate::files::list_with(&container.path, &access).expect("list nested rows");
+            if let Some(row) = rows.iter().find(|entry| {
+                entry
+                    .resource
+                    .as_ref()
+                    .is_some_and(|resource| resource.identity().ends_with(UI_DICTIONARY))
+            }) {
+                ui_path = Some(row.path.clone());
+                break;
+            }
+        }
+        let ui_path = ui_path.expect("the ffx_titles UI dictionary, by its stable identity");
+        let file = crate::files::open_binary_with(&ui_path, &access).expect("open UI dictionary");
+        let split = crate::files::resource_split_with(&ui_path, &access, &file.source)
             .expect("page split")
             .expect("native split");
         let store = DictionaryStore::open(file.source, split.system_len).expect("UI dictionary");
@@ -402,6 +422,7 @@ mod tests {
                 (texture.width, texture.height) == (1024, 512) && texture.format.id == 98
             })
             .expect("a 1024x512 UI texture");
+        assert_ne!(ui.tile_mode, 0, "the UI sample is a tiled allocation");
         let level = store.level(ui.index, 0, 0, &cancel).expect("UI level");
         let image = level.decode().expect("decode");
         image::RgbaImage::from_raw(image.width, image.height, image.rgba)
