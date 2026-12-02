@@ -113,7 +113,6 @@ fn a_pmap_row_exports_the_shared_metadata_document() {
         "0",
         "--metadata-output",
         output_json.to_str().unwrap(),
-        "--blocks",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
 
@@ -155,7 +154,6 @@ fn a_pmap_row_exports_xml_that_parses_and_states_the_same_facts() {
         "--metadata-output",
         output_xml.to_str().unwrap(),
         "--metadata-xml",
-        "--blocks",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
 

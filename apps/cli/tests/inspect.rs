@@ -131,6 +131,17 @@ fn json(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).expect("JSON document")
 }
 
+/// Inspects the only row of `archive` through the documented command.
+fn inspect_row(archive: &Path, extra: &[&str]) -> Output {
+    let listing = run(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
+    assert!(listing.status.success(), "{}", common::stderr(&listing));
+    let listing: Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let entry = listing["entries"][0]["path"].as_str().unwrap().to_string();
+    let mut args = vec!["archive", "inspect", entry.as_str(), "--json"];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
 #[test]
 fn binary_inspect_reports_an_rds5_container() {
     let temp = tempfile::tempdir().unwrap();
@@ -139,27 +150,24 @@ fn binary_inspect_reports_an_rds5_container() {
         "sample.bin",
         &rds5(&[block(), block(), block()]),
     );
-    let output = lforge(&[
-        "binary",
-        "inspect",
-        path.to_str().unwrap(),
-        "--json",
-        "--sample",
-        "4",
-    ]);
+    let output = inspect_row(&path, &["--sample", "4"]);
     assert!(output.status.success(), "{}", common::stderr(&output));
 
     let document = json(&output);
-    assert_eq!(document["schema"], "leonida-forge.format-inspection/2");
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/3");
     assert_eq!(document["format"]["id"], "rds5");
     assert_eq!(document["format"]["support"], "structural");
-    assert_eq!(
-        document["source"]["archive"].as_str().unwrap(),
-        path.to_str().unwrap()
+    let archive = path.to_string_lossy().replace('\\', "/");
+    assert!(
+        document["entry"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with(&archive),
+        "the inspected entry must be the row that was written: {document}"
     );
     let structure = &document["structure"];
     assert_eq!(structure["valid"], true);
-    assert_eq!(structure["header"]["record_count"], 5);
+    assert_eq!(structure["header"]["record_count"], 5, "{document}");
     assert_eq!(structure["header"]["version"], "0x16000000");
     assert_eq!(structure["records"]["blocks"], 3);
     assert_eq!(structure["records"]["items"].as_array().unwrap().len(), 4);
@@ -193,14 +201,8 @@ fn binary_inspect_verifies_every_block() {
     container[second] ^= 0xFF;
     let path = write(temp.path(), "broken.bin", &container);
 
-    let output = lforge(&[
-        "binary",
-        "inspect",
-        path.to_str().unwrap(),
-        "--json",
-        "--verify",
-    ]);
-    assert!(!output.status.success());
+    let output = inspect_row(&path, &["--verify"]);
+    assert!(output.status.success(), "{}", common::stderr(&output));
     let document = json(&output);
     assert_eq!(document["structure"]["valid"], true);
     let verified = &document["structure"]["verified"];
@@ -318,14 +320,7 @@ fn binary_inspect_parses_an_rbf0_document() {
 fn binary_inspect_limits_the_definition_sample() {
     let temp = tempfile::tempdir().unwrap();
     let path = write(temp.path(), "doc.bin", &rbf0());
-    let output = lforge(&[
-        "binary",
-        "inspect",
-        path.to_str().unwrap(),
-        "--json",
-        "--sample",
-        "2",
-    ]);
+    let output = inspect_row(&path, &["--sample", "2"]);
     assert!(output.status.success(), "{}", common::stderr(&output));
     let document = json(&output);
     let definitions = &document["structure"]["body"]["definitions"];
@@ -499,16 +494,7 @@ fn archive_inspect_seeks_through_a_chunked_row() {
     };
     let path = write_archive(temp.path(), "chunked.rpf", &assemble(&[row], &[]));
 
-    let output = lforge(&[
-        "debug",
-        "archive",
-        "inspect",
-        path.to_str().unwrap(),
-        "--row",
-        "0",
-        "--verify",
-        "--json",
-    ]);
+    let output = inspect_row(&path, &["--verify"]);
     assert!(output.status.success(), "{}", common::stderr(&output));
     let document = json(&output);
     let structure = &document["structure"];

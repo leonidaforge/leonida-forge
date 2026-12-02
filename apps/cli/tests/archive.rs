@@ -82,6 +82,39 @@ fn the_removed_debug_commands_are_rejected() {
 }
 
 #[test]
+fn the_debug_inspector_keeps_no_public_inspection_switches() {
+    for args in [
+        &["debug", "archive", "inspect", "x", "--row", "0", "--raw"][..],
+        &[
+            "debug", "archive", "inspect", "x", "--row", "0", "--sample", "4",
+        ],
+        &["debug", "archive", "inspect", "x", "--row", "0", "--blocks"],
+        &["debug", "archive", "inspect", "x", "--row", "0", "--verify"],
+    ] {
+        let output = lforge(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains("unexpected argument"),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+
+    let help = String::from_utf8(lforge(&["archive", "inspect", "--help"]).stdout).unwrap();
+    for option in ["--raw", "--sample", "--blocks", "--verify"] {
+        assert!(
+            help.contains(option),
+            "the public inspector lost {option}: {help}"
+        );
+    }
+}
+
+#[test]
 fn a_resource_is_read_from_its_native_row() {
     let temp = tempfile::tempdir().unwrap();
     let (path, payload) = native_resource(temp.path());

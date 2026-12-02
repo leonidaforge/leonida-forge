@@ -159,7 +159,6 @@ fn a_resource_row_exports_the_shared_metadata_document() {
         "0",
         "--metadata-output",
         output_json.to_str().unwrap(),
-        "--blocks",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
 
@@ -227,7 +226,6 @@ fn a_resource_row_exports_xml_that_names_itself_as_generated() {
         "--metadata-output",
         output_xml.to_str().unwrap(),
         "--metadata-xml",
-        "--blocks",
     ]);
     assert!(output.status.success(), "{}", stderr(&output));
     let xml = std::fs::read_to_string(&output_xml).unwrap();

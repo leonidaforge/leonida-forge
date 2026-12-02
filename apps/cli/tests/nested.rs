@@ -59,6 +59,25 @@ fn inspect(archive: &Path, extra: &[&str]) -> Value {
     json(&lforge(&args))
 }
 
+/// The canonical paths of the files an archive lists, in row order.
+fn entries(archive: &Path) -> Vec<String> {
+    let listing = lforge(&["archive", "ls", archive.to_str().unwrap(), "--json"]);
+    let listing = json(&listing);
+    listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Inspects one canonical entry path through the documented command.
+fn inspect_entry(entry: &str, extra: &[&str]) -> Value {
+    let mut args = vec!["archive", "inspect", entry, "--json"];
+    args.extend_from_slice(extra);
+    json(&lforge(&args))
+}
+
 fn write(dir: &Path, name: &str, bytes: &[u8]) -> std::path::PathBuf {
     write_archive(dir, name, bytes)
 }
@@ -360,18 +379,15 @@ fn raw_inspection_reads_the_stored_bytes() {
         &rpf9(std::slice::from_ref(&payload)),
     );
 
-    let document = inspect(&path, &["--row", "0", "--raw"]);
+    let entry = entries(&path).remove(0);
+    let document = inspect_entry(&entry, &["--raw"]);
     assert_eq!(document["format"]["id"], "rbf0");
-    assert_eq!(document["size"].as_u64().unwrap(), payload.len() as u64);
-    assert_eq!(document["provenance"]["representation"]["kind"], "stored");
-    assert_eq!(
-        document["provenance"]["representation"]["decoded"],
-        serde_json::json!(false)
-    );
+    assert_eq!(document["bytes"].as_u64().unwrap(), payload.len() as u64);
+    assert_eq!(document["representation"], "stored");
 }
 
 #[test]
-fn raw_inspection_reads_a_compressed_row_as_stored() {
+fn raw_inspection_of_a_compressed_row_is_refused() {
     let temp = tempfile::tempdir().unwrap();
     let original = rbf0(14);
     let stored = deflate(&original);
@@ -382,17 +398,13 @@ fn raw_inspection_reads_a_compressed_row_as_stored() {
     };
     let path = write(temp.path(), "outer.rpf", &assemble(&[row], &[]));
 
-    let document = inspect(&path, &["--row", "0", "--raw"]);
-    // The stored bytes are the raw DEFLATE stream, not the RBF0 payload.
-    assert!(document["format"].is_null());
-    assert_eq!(
-        document["size"].as_u64().unwrap(),
-        stored.len().next_multiple_of(16) as u64
-    );
-    assert_eq!(document["provenance"]["representation"]["kind"], "stored");
-    assert_eq!(
-        document["provenance"]["representation"]["decoded"],
-        serde_json::json!(false)
+    let entry = entries(&path).remove(0);
+    let output = lforge(&["archive", "inspect", &entry, "--raw", "--json"]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("stored compressed"),
+        "{}",
+        stderr(&output)
     );
 }
 
@@ -621,17 +633,21 @@ fn duplicate_zip_names_stay_selectable_as_nested_archives() {
 }
 
 #[test]
-fn raw_inspection_of_duplicate_entries_reads_each_stored_range() {
+fn duplicate_entries_read_each_stored_range() {
     let temp = tempfile::tempdir().unwrap();
     let zip = zip_entries(&[("same.bin", b"first-range"), ("same.bin", b"second-range")]);
     let path = write(temp.path(), "raw.zip", &zip);
 
-    let first = inspect(&path, &["--zip", "0", "--raw"]);
-    let second = inspect(&path, &["--zip", "1", "--raw"]);
+    let first = inspect(&path, &["--zip", "0"]);
+    let second = inspect(&path, &["--zip", "1"]);
     assert_eq!(first["size"], 11);
     assert_eq!(second["size"], 12);
     assert_eq!(first["provenance"]["selection"]["index"], 0);
     assert_eq!(second["provenance"]["selection"]["index"], 1);
+    assert_ne!(
+        first["provenance"]["selection"],
+        second["provenance"]["selection"]
+    );
 }
 
 #[test]
