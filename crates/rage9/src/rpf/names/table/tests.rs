@@ -160,14 +160,48 @@ fn indexes_declared_keys_and_leaves_paths_out() {
          hash64:0x9\tother\n\
          hash64:0x7\tsecond\n",
     );
-    let index = KeyIndex::new(&table);
-    assert_eq!(index.paths(), [1], "a candidate path has no declared key");
-    let matching = index.matching(&table, Key::Hash64(7));
+    let indexed = IndexedTable::new(table);
+    assert_eq!(indexed.paths(), [1], "a candidate path has no declared key");
+    let matching = indexed.matching(Key::Hash64(7));
     assert_eq!(matching, [0, 3], "one key keeps its table order");
-    assert!(index.matching(&table, Key::Hash64(9)).len() == 1);
-    assert!(index.matching(&table, Key::Hash64(8)).is_empty());
+    assert!(indexed.matching(Key::Hash64(9)).len() == 1);
+    assert!(indexed.matching(Key::Hash64(8)).is_empty());
     assert!(
-        index.matching(&table, Key::Key32(7)).is_empty(),
+        indexed.matching(Key::Key32(7)).is_empty(),
         "the same value in another class is a different key"
     );
+}
+
+/// An index is built with its table and the table is not reachable mutably
+/// while the index exists. Different tables of the same length therefore
+/// cannot be paired with the wrong index: two indexed tables answer with their
+/// own entries.
+#[test]
+fn an_index_always_travels_with_its_table() {
+    let first = IndexedTable::new(parse("hash64:0x7\tfirst\n"));
+    let second = IndexedTable::new(parse("hash64:0x8\tsecond\n"));
+    assert_eq!(
+        first.table().entries().len(),
+        second.table().entries().len()
+    );
+    assert_eq!(first.matching(Key::Hash64(7)), [0]);
+    assert!(first.matching(Key::Hash64(8)).is_empty());
+    assert_eq!(second.matching(Key::Hash64(8)), [0]);
+    assert!(second.matching(Key::Hash64(7)).is_empty());
+}
+
+#[test]
+fn a_mutated_table_is_indexed_again_explicitly() {
+    let mut table = parse("hash64:0x7\tfirst\n");
+    // The snapshot cannot see an entry added to the table afterwards.
+    let snapshot = IndexedTable::new(table.clone());
+    table.merge(parse("hash64:0x8\tsecond\n"));
+    assert!(snapshot.matching(Key::Hash64(8)).is_empty());
+    // Taking the table back makes the next index explicit.
+    assert_eq!(snapshot.into_table().entries().len(), 1);
+    table.merge(parse("hash64:0x9\tthird\n"));
+    let rebuilt = IndexedTable::new(table);
+    assert_eq!(rebuilt.matching(Key::Hash64(7)), [0]);
+    assert_eq!(rebuilt.matching(Key::Hash64(8)), [1]);
+    assert_eq!(rebuilt.matching(Key::Hash64(9)), [2]);
 }

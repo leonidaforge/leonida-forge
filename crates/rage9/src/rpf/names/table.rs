@@ -76,20 +76,30 @@ pub struct StringTable {
     truncated: bool,
 }
 
-/// Indices of a table's entries that declare a key, sorted by that key.
+/// A table together with an index of the entries that declare a key.
 ///
 /// Resolution needs the entries whose declared key can address a row, not the
 /// position of every name in a table with millions of them. The index is built
-/// once for an immutable table and queried by binary search.
+/// once, when the table is handed over, and the table is not reachable mutably
+/// afterwards. The index and the table therefore cannot belong to different
+/// tables, and no length, pointer or content check has to defend the pairing.
+///
+/// The lifecycle is explicit: [`IndexedTable::new`] consumes a table and builds
+/// its index; [`IndexedTable::into_table`] gives the table back and drops the
+/// index. A caller that mutates a table MUST build a new indexed table before
+/// resolving against it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct KeyIndex {
+pub struct IndexedTable {
+    table: StringTable,
+    /// Entry positions that declare a key, sorted by that key.
     order: Vec<u32>,
+    /// Entry positions of candidate paths, which declare no key.
     paths: Vec<u32>,
-    entries: usize,
 }
 
-impl KeyIndex {
-    pub fn new(table: &StringTable) -> Self {
+impl IndexedTable {
+    /// Indexes `table` and owns it from here on.
+    pub fn new(table: StringTable) -> Self {
         let mut order: Vec<u32> = Vec::new();
         let mut paths: Vec<u32> = Vec::new();
         for (number, entry) in table.entries.iter().enumerate() {
@@ -99,12 +109,17 @@ impl KeyIndex {
                 None => paths.push(number),
             }
         }
-        order.sort_unstable_by_key(|&number| Self::declared(table, number));
+        order.sort_unstable_by_key(|&number| Self::declared(&table, number));
         Self {
+            table,
             order,
             paths,
-            entries: table.entries.len(),
         }
+    }
+
+    /// The indexed table.
+    pub fn table(&self) -> &StringTable {
+        &self.table
     }
 
     /// The indices of candidate paths, which have no declared key.
@@ -113,23 +128,20 @@ impl KeyIndex {
     }
 
     /// The indices whose entry declares `key`, in table order.
-    ///
-    /// The table must be the one the index was built from and must not have
-    /// gained entries since. A table only grows, so its length is enough to
-    /// reject a stale index.
-    pub fn matching(&self, table: &StringTable, key: Key) -> &[u32] {
-        assert_eq!(
-            table.entries.len(),
-            self.entries,
-            "the key index was built for a different table"
-        );
+    pub fn matching(&self, key: Key) -> &[u32] {
         let start = self
             .order
-            .partition_point(|&number| Self::declared(table, number) < key);
+            .partition_point(|&number| Self::declared(&self.table, number) < key);
         let end = self
             .order
-            .partition_point(|&number| Self::declared(table, number) <= key);
+            .partition_point(|&number| Self::declared(&self.table, number) <= key);
         &self.order[start..end]
+    }
+
+    /// Gives the table back. The index is dropped, so a later mutation cannot
+    /// leave a stale index behind.
+    pub fn into_table(self) -> StringTable {
+        self.table
     }
 
     fn declared(table: &StringTable, number: u32) -> Key {
@@ -254,6 +266,15 @@ impl StringTable {
 
     pub fn entries(&self) -> &[TableEntry] {
         &self.entries
+    }
+
+    /// The position of the entry `name` declares for `declared`, when the table
+    /// holds it.
+    ///
+    /// A name and key pair is unique in a table: [`StringTable::add`] merges a
+    /// repeat into the entry already present and counts it as a duplicate.
+    pub fn position(&self, name: &str, declared: Option<Key>) -> Option<usize> {
+        self.seen.get(&(name.to_owned(), declared)).copied()
     }
 
     /// Lines that were not valid entries: malformed, too long, not UTF-8 or

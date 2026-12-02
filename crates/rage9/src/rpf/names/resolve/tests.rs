@@ -1,6 +1,10 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::thread;
+
 use super::*;
 use crate::rpf::metadata::{Location, RecordLayout};
-use crate::rpf::names::table::KeyIndex;
+use crate::rpf::names::table::IndexedTable;
 use crate::rpf::names::{
     Lut, MountPrefix, StringTable, TableEntry, Unresolved, Use, hash64, joaat,
 };
@@ -309,142 +313,454 @@ fn an_unclassified_record_names_only_what_nothing_else_names() {
     assert_eq!(resolved.rows[1].resolution.names()[0].text, "other");
 }
 
-/// The index is an optimisation, never a different answer: the rows must match
-/// a full scan, while entries whose key addresses no row are not examined.
+/// The fields the indexed diagnostic contract promises for a candidate. The
+/// source and index are excluded: a built-in entry's position in a merged table
+/// depends on which duplicate local entries were dropped, and the layered
+/// resolver never builds that table.
+fn reported(candidate: &CandidateResult) -> (String, Provenance, bool, CandidateOutcome) {
+    (
+        candidate.name.clone(),
+        candidate.provenance,
+        candidate.verified,
+        candidate.outcome.clone(),
+    )
+}
+
+fn promised(
+    candidate: &CandidateResult,
+    table: &StringTable,
+    local_len: usize,
+    hashes: &HashSet<u64>,
+    keys: &HashSet<u32>,
+) -> bool {
+    if candidate.index < local_len {
+        return true;
+    }
+    match table.entries()[candidate.index].declared {
+        None => candidate.provenance == Provenance::CandidatePath,
+        Some(Key::Hash64(hash)) => hashes.contains(&hash),
+        Some(Key::Key32(key)) => keys.contains(&key),
+        Some(Key::Metadata32(_)) => false,
+    }
+}
+
+fn row_keys(entries: &[Entry]) -> (HashSet<u64>, HashSet<u32>) {
+    let mut hashes = HashSet::new();
+    let mut keys = HashSet::new();
+    for entry in entries {
+        if let Ok(Some(hash)) = &entry.name_hash {
+            hashes.insert(*hash);
+        }
+        if let Ok(Some(key)) = &entry.name_key {
+            keys.insert(*key);
+        }
+    }
+    (hashes, keys)
+}
+
+/// Resolves `local` and `builtin` separately and through one merged table of
+/// both, then requires the same rows, ordering, ambiguity,
+/// counts and promised candidates.
+fn assert_layered_matches_merged(local: &StringTable, builtin: &StringTable, entries: &[Entry]) {
+    let types = Types::default();
+    let mut merged = local.clone();
+    merged.merge(builtin.clone());
+    let full = Resolver::new(&merged, &types, MountPrefix::EMPTY).resolve(entries);
+    let indexed = IndexedTable::new(builtin.clone());
+    let layered = Resolver::layered(local, &indexed, &types, MountPrefix::EMPTY).resolve(entries);
+
+    assert_eq!(layered.rows, full.rows, "rows differ from the merged table");
+    assert_eq!(
+        layered.unusable_rows, full.unusable_rows,
+        "unusable-row counts differ"
+    );
+
+    let local_len = local.entries().len();
+    let (hashes, keys) = row_keys(entries);
+    let full_local: Vec<&CandidateResult> = full
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.index < local_len)
+        .collect();
+    let layered_local: Vec<&CandidateResult> = layered
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.source == CandidateSource::Local)
+        .collect();
+    assert_eq!(
+        layered_local.len(),
+        full_local.len(),
+        "the local report differs in size"
+    );
+    for (layered, full) in layered_local.iter().zip(&full_local) {
+        assert_eq!(layered.index, full.index, "local entry order differs");
+        assert_eq!(reported(layered), reported(full), "local candidate differs");
+    }
+
+    for candidate in &layered.candidates {
+        assert!(
+            full.candidates
+                .iter()
+                .any(|known| reported(known) == reported(candidate)),
+            "the merged report lost a layered candidate: {candidate:?}"
+        );
+    }
+    assert_eq!(
+        layered.candidates.len(),
+        full.candidates
+            .iter()
+            .filter(|candidate| promised(candidate, &merged, local_len, &hashes, &keys))
+            .count(),
+        "the layered report must hold exactly the promised candidates"
+    );
+    for candidate in &full.candidates {
+        if promised(candidate, &merged, local_len, &hashes, &keys) {
+            assert!(
+                layered
+                    .candidates
+                    .iter()
+                    .any(|known| reported(known) == reported(candidate)),
+                "the layered report lost a promised candidate: {candidate:?}"
+            );
+        } else {
+            assert!(
+                candidate.index >= local_len,
+                "an omitted candidate must be a built-in entry: {candidate:?}"
+            );
+            assert_eq!(
+                candidate.outcome,
+                CandidateOutcome::NoRow,
+                "only an unrelated built-in entry may be omitted: {candidate:?}"
+            );
+        }
+    }
+}
+
+/// The built-in-only path keeps every row and every promised candidate and
+/// omits unrelated built-in entries that a full scan reports as `NoRow`.
+fn assert_indexed_matches_full(builtin: &StringTable, entries: &[Entry]) {
+    let types = Types::default();
+    let full = Resolver::new(builtin, &types, MountPrefix::EMPTY).resolve(entries);
+    let indexed = IndexedTable::new(builtin.clone());
+    let fast = Resolver::indexed(&indexed, &types, MountPrefix::EMPTY).resolve(entries);
+    let (hashes, keys) = row_keys(entries);
+
+    assert_eq!(fast.rows, full.rows);
+    assert_eq!(fast.unusable_rows, full.unusable_rows);
+    assert_eq!(
+        fast.candidates.len(),
+        full.candidates
+            .iter()
+            .filter(|candidate| promised(candidate, builtin, 0, &hashes, &keys))
+            .count(),
+        "the indexed report must hold exactly the promised candidates"
+    );
+    assert!(fast.candidates.len() <= full.candidates.len());
+    for candidate in &fast.candidates {
+        assert_eq!(candidate.source, CandidateSource::Builtin);
+        let expected = full
+            .candidates
+            .iter()
+            .find(|known| known.index == candidate.index)
+            .expect("an indexed candidate comes from the table");
+        assert_eq!(reported(candidate), reported(expected));
+    }
+    for candidate in &full.candidates {
+        if promised(candidate, builtin, 0, &hashes, &keys) {
+            assert!(
+                fast.candidates
+                    .iter()
+                    .any(|known| reported(known) == reported(candidate)),
+                "the indexed report lost a candidate that addresses a row: {candidate:?}"
+            );
+        } else {
+            assert_eq!(
+                candidate.outcome,
+                CandidateOutcome::NoRow,
+                "only an unrelated entry may be omitted: {candidate:?}"
+            );
+        }
+    }
+}
+
 #[test]
-fn an_indexed_resolution_matches_a_full_scan() {
+fn an_indexed_builtin_resolution_matches_a_full_scan() {
     let hash = hash64(b"a/b");
     let unrelated = hash64(b"unrelated");
     let table = parse(&format!(
         "missing.rpf\nhash64:{hash:016X}\ta/b\nhash64:{unrelated:016X}\telsewhere"
     ));
     let entries = [entry(0, Some(0), Some(hash), None)];
+    assert_indexed_matches_full(&table, &entries);
     let full = resolve(&table, &entries);
-    let index = KeyIndex::new(&table);
-    let indexed = Resolver::indexed(&table, &Types::default(), MountPrefix::EMPTY, &index, 0)
-        .resolve(&entries);
-    assert_eq!(indexed.rows, full.rows);
     assert_eq!(full.candidates.len(), 3);
-    assert_eq!(
-        indexed.candidates.len(),
-        2,
-        "the candidate path and the matching mapping are examined, the unrelated key is not"
-    );
-
-    // A local table keeps the outcome of every entry it owns.
-    let local = Resolver::indexed(
-        &table,
-        &Types::default(),
-        MountPrefix::EMPTY,
-        &index,
-        table.entries().len(),
-    )
-    .resolve(&entries);
-    assert_eq!(local.rows, full.rows);
-    assert_eq!(local.candidates.len(), full.candidates.len());
 }
 
-/// A local table is fully owned by the archive, so the indexed resolver must
-/// reproduce every row and every diagnostic candidate exactly.
 #[test]
-fn indexed_resolution_is_exact_for_a_local_table() {
+fn a_layered_resolution_matches_the_merged_table_on_every_contract() {
     let hash = hash64(b"a/b");
     let key = joaat(b"readme");
     let unrelated = hash64(b"unrelated");
     let collision = 0x1234_5678u64;
-    let table = parse(&format!(
+    let local = parse(&format!(
         "a/b.rpf\n\
+         missing.rpf\n\
          hash64:{hash:016X}\ta/b\n\
          hash64:{hash:016X}\tA/B\n\
-         hash64:{hash:016X}\tc/d\n\
+         hash64:{hash:016X}\tshared\n\
          key32:{key:08X}\treadme\n\
-         hash64:{unrelated:016X}\tunrelated\n\
+         hash64:{key:016X}\tlocal-64\n\
          hash64:{collision:016X}\tcollision\n\
          key32:{collision:08X}\tcollision\n"
     ));
-    let entries = [
+    let builtin = parse(&format!(
+        "builtin/only.rpf\n\
+         hash64:{hash:016X}\ta/b\n\
+         hash64:{hash:016X}\tbuiltin-alias\n\
+         key32:{key:08X}\treadme-builtin\n\
+         hash64:{key:016X}\tbuiltin-64\n\
+         hash64:{unrelated:016X}\tunrelated\n"
+    ));
+    let mut entries = vec![
         entry(0, Some(0), Some(hash), None),
         entry(1, Some(255), None, Some(key)),
         entry(2, Some(0), Some(unrelated), None),
         entry(3, Some(255), None, Some(collision as u32)),
+        entry(4, Some(11), None, Some(key)),
     ];
-    let full = resolve(&table, &entries);
-    let index = KeyIndex::new(&table);
-    let indexed = Resolver::indexed(
-        &table,
-        &Types::default(),
-        MountPrefix::EMPTY,
-        &index,
-        table.entries().len(),
-    )
-    .resolve(&entries);
-    assert_eq!(indexed, full);
-    assert!(full.rows[0].resolution.is_ambiguous());
-    assert!(full.rows[3].resolution.is_resolved());
-}
+    let mut broken = entry(5, Some(0), Some(hash), None);
+    broken.name_hash = Err("the row's name hash did not parse".to_string());
+    entries.push(broken);
 
-/// Against a built-in table, the rows are identical. The candidate report is
-/// narrower: it keeps every candidate path and every entry that shares a row
-/// key, and omits the unrelated names a full scan would report as `NoRow`.
-#[test]
-fn indexed_builtin_resolution_keeps_rows_and_matching_candidates() {
-    let hash = hash64(b"a/b");
-    let key = joaat(b"readme");
-    let unrelated = hash64(b"elsewhere");
-    let table = parse(&format!(
-        "a/b.rpf\n\
-         hash64:{hash:016X}\ta/b\n\
-         hash64:{unrelated:016X}\telsewhere\n\
-         key32:{key:08X}\treadme\n"
-    ));
-    let entries = [
-        entry(0, Some(0), Some(hash), None),
-        entry(1, Some(255), None, Some(key)),
-    ];
-    let full = resolve(&table, &entries);
-    let index = KeyIndex::new(&table);
-    let indexed = Resolver::indexed(&table, &Types::default(), MountPrefix::EMPTY, &index, 0)
-        .resolve(&entries);
-    assert_eq!(indexed.rows, full.rows);
-    assert_eq!(indexed.unusable_rows, full.unusable_rows);
-    assert!(indexed.candidates.len() < full.candidates.len());
-    for candidate in &indexed.candidates {
-        let expected = full
+    assert_layered_matches_merged(&local, &builtin, &entries);
+
+    // The cases the contract names are present, not only equal.
+    let types = Types::default();
+    let indexed = IndexedTable::new(builtin.clone());
+    let layered = Resolver::layered(&local, &indexed, &types, MountPrefix::EMPTY).resolve(&entries);
+    assert!(
+        layered.rows[0].resolution.is_ambiguous(),
+        "same key, three names"
+    );
+    assert!(
+        layered.rows[1].resolution.is_ambiguous(),
+        "32-bit collision"
+    );
+    assert!(
+        layered.rows[3].resolution.is_resolved(),
+        "collision resolves by class"
+    );
+    assert!(
+        layered.rows[4].resolution.is_ambiguous(),
+        "two 32-bit names claim the row"
+    );
+    assert!(layered.rows[5].resolution.is_unresolved());
+    // A 64-bit mapping cannot address the 32-bit class row, and keeps its
+    // NoRow outcome because the local table owns it.
+    assert!(
+        layered
             .candidates
             .iter()
-            .find(|known| known.index == candidate.index)
-            .expect("an indexed candidate comes from the table");
-        assert_eq!(candidate, expected);
-    }
-    for candidate in full.candidates.iter().filter(|candidate| {
-        candidate.provenance == Provenance::CandidatePath
-            || matches!(candidate.outcome, CandidateOutcome::Matched(_))
-    }) {
-        assert!(
-            indexed.candidates.iter().any(|known| known == candidate),
-            "the indexed report lost a candidate that addresses a row: {candidate:?}"
-        );
-    }
-
-    // Entries before `all_before` keep their full diagnostic outcome.
-    let local = Resolver::indexed(
-        &table,
-        &Types::default(),
-        MountPrefix::EMPTY,
-        &index,
-        table.entries().len(),
-    )
-    .resolve(&entries);
-    assert_eq!(local, full);
+            .any(|candidate| candidate.name == "local-64"
+                && candidate.source == CandidateSource::Local
+                && candidate.outcome == CandidateOutcome::NoRow),
+        "a 64-bit local mapping must not address a 32-bit row"
+    );
+    assert_eq!(layered.unusable_rows, 1);
+    assert!(
+        layered
+            .candidates
+            .iter()
+            .any(|candidate| candidate.source == CandidateSource::Local
+                && candidate.provenance == Provenance::UserMapping
+                && !candidate.verified),
+        "an unconfirmed local mapping stays reported"
+    );
+    assert!(
+        layered.candidates.iter().any(|candidate| matches!(
+            candidate.outcome,
+            CandidateOutcome::NoRow
+        ) && candidate.source == CandidateSource::Local),
+        "an unmatched local entry keeps its NoRow outcome"
+    );
 }
 
 #[test]
-fn a_key_index_rejects_a_table_that_grew() {
-    let mut table = parse("hash64:0x1\tone\nhash64:0x2\ttwo\n");
-    let index = KeyIndex::new(&table);
-    table.merge(parse("hash64:0x3\tthree\n"));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        index.matching(&table, Key::Hash64(1))
-    }));
-    assert!(result.is_err(), "a stale index must not return entries");
+fn a_local_only_layered_resolution_equals_the_exhaustive_resolver() {
+    let hash = hash64(b"a/b");
+    let local = parse(&format!(
+        "a/b.rpf\nmissing.rpf\nhash64:{hash:016X}\ta/b-other"
+    ));
+    let entries = [entry(0, Some(0), Some(hash), None)];
+    let full = resolve(&local, &entries);
+    let layered = Resolver::layered(
+        &local,
+        &IndexedTable::default(),
+        &Types::default(),
+        MountPrefix::EMPTY,
+    )
+    .resolve(&entries);
+    assert_eq!(layered, full);
+}
+
+/// A local entry that repeats a built-in name and key is the entry the merge
+/// would have kept, with both uses. The built-in copy is not a second
+/// candidate.
+#[test]
+fn a_built_in_duplicate_only_contributes_its_uses() {
+    let hash = hash64(b"a/b");
+    let mut local = StringTable::default();
+    local.add(TableEntry {
+        name: "unclassified".to_string(),
+        uses: Use::UNKNOWN,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    let mut builtin = StringTable::default();
+    builtin.add(TableEntry {
+        name: "unclassified".to_string(),
+        uses: Use::FILENAME,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    builtin.add(TableEntry {
+        name: "winner".to_string(),
+        uses: Use::FILENAME,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    let entries = [entry(0, Some(0), Some(hash), None)];
+
+    assert_layered_matches_merged(&local, &builtin, &entries);
+
+    let indexed = IndexedTable::new(builtin);
+    let layered = Resolver::layered(&local, &indexed, &Types::default(), MountPrefix::EMPTY)
+        .resolve(&entries);
+    // The merged local entry carries FILENAME from the built-in copy, so both
+    // names claim the row in the first pass and the result is ambiguous.
+    assert!(layered.rows[0].resolution.is_ambiguous());
+    assert_eq!(
+        layered
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.source == CandidateSource::Local)
+            .count(),
+        1,
+        "the built-in copy is not a second candidate"
+    );
+}
+
+#[test]
+fn empty_tables_and_empty_rows_resolve_to_nothing() {
+    let types = Types::default();
+    let empty = IndexedTable::default();
+    let layered =
+        Resolver::layered(&StringTable::default(), &empty, &types, MountPrefix::EMPTY).resolve(&[]);
+    assert_eq!(layered, ResolutionSet::default()); // rows/candidates empty, 0 unusable
+    let builtin_only = Resolver::indexed(&empty, &types, MountPrefix::EMPTY).resolve(&[]);
+    assert_eq!(builtin_only, ResolutionSet::default());
+    let exhaustive =
+        Resolver::new(&StringTable::default(), &types, MountPrefix::EMPTY).resolve(&[]);
+    assert_eq!(exhaustive, ResolutionSet::default());
+}
+
+/// Work is bounded by the local table and the rows, not by the number of names
+/// the application carries. A built-in table with many unrelated entries must
+/// not add candidates or scans.
+#[test]
+fn layered_work_does_not_scale_with_the_builtin_table() {
+    let hash = hash64(b"present");
+    let mut builtin = StringTable::default();
+    for number in 0..50_000u64 {
+        builtin.add(TableEntry {
+            name: format!("unrelated/{number}.rpf"),
+            uses: Use::FILENAME,
+            provenance: Provenance::UserMapping,
+            declared: Some(Key::Hash64(number.wrapping_mul(2))),
+        });
+    }
+    builtin.add(TableEntry {
+        name: "present".to_string(),
+        uses: Use::FILENAME,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    builtin.add(TableEntry {
+        name: "present.too".to_string(),
+        uses: Use::FILENAME,
+        provenance: Provenance::UserMapping,
+        declared: Some(Key::Hash64(hash)),
+    });
+    let local = parse("local.rpf\nmissing.rpf\n");
+    let entries = [entry(0, Some(0), Some(hash), None)];
+
+    let indexed = IndexedTable::new(builtin.clone());
+    let layered = Resolver::layered(&local, &indexed, &Types::default(), MountPrefix::EMPTY)
+        .resolve(&entries);
+    let exhaustive = resolve(&builtin, &entries);
+    assert!(
+        layered.candidates.len() <= local.entries().len() + 2,
+        "the layered report has {} candidates",
+        layered.candidates.len()
+    );
+    assert!(
+        exhaustive.candidates.len() >= 50_000,
+        "the fixture must be large enough to show the difference"
+    );
+    assert_layered_matches_merged(&local, &builtin, &entries);
+}
+
+#[test]
+fn equal_length_builtin_tables_keep_their_own_answers() {
+    let first_hash = hash64(b"first");
+    let second_hash = hash64(b"second");
+    let first = IndexedTable::new(parse(&format!("hash64:{first_hash:016X}\tfirst")));
+    let second = IndexedTable::new(parse(&format!("hash64:{second_hash:016X}\tsecond")));
+    assert_eq!(
+        first.table().entries().len(),
+        second.table().entries().len()
+    );
+    let types = Types::default();
+    let first_rows = [entry(0, Some(0), Some(first_hash), None)];
+    let second_rows = [entry(0, Some(0), Some(second_hash), None)];
+    let resolved = Resolver::indexed(&first, &types, MountPrefix::EMPTY).resolve(&first_rows);
+    assert_eq!(resolved.rows[0].resolution.names()[0].text, "first");
+    let resolved = Resolver::indexed(&second, &types, MountPrefix::EMPTY).resolve(&second_rows);
+    assert_eq!(resolved.rows[0].resolution.names()[0].text, "second");
+}
+
+#[test]
+fn repeated_and_concurrent_resolution_is_deterministic() {
+    let hash = hash64(b"a/b");
+    let key = joaat(b"readme");
+    let local = StringTable::parse(
+        format!("a/b.rpf\nkey32:{key:08X}\treadme\nmissing.rpf\n").as_bytes(),
+        false,
+    );
+    let builtin = parse(&format!(
+        "hash64:{hash:016X}\ta/b\nkey32:{key:08X}\treadme-builtin"
+    ));
+    let indexed = Arc::new(IndexedTable::new(builtin));
+    let local = Arc::new(local);
+    let entries: Arc<Vec<Entry>> = Arc::new(vec![
+        entry(0, Some(0), Some(hash), None),
+        entry(1, Some(255), None, Some(key)),
+    ]);
+    let types = Types::default();
+    let expected =
+        Resolver::layered(&local, &indexed, &types, MountPrefix::EMPTY).resolve(&entries);
+
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            let (local, indexed, entries, expected, types) =
+                (&local, &indexed, &entries, &expected, &types);
+            scope.spawn(move || {
+                for _ in 0..20 {
+                    let got = Resolver::layered(local, indexed, types, MountPrefix::EMPTY)
+                        .resolve(entries);
+                    assert_eq!(&got, expected);
+                }
+            });
+        }
+    });
 }

@@ -38,10 +38,10 @@ pub use harvest::{
 pub use index::{HashIndex, Occurrence};
 pub use lut::{Evidence, Lut, LutEntry, LutError, LutString};
 pub use resolve::{
-    CandidateOutcome, CandidateResult, Name, Namespace, Resolution, ResolutionSet, Resolver,
-    RowNames,
+    CandidateOutcome, CandidateResult, CandidateSource, Name, Namespace, Resolution, ResolutionSet,
+    Resolver, RowNames,
 };
-pub use table::{Provenance, StringTable, TableEntry};
+pub use table::{IndexedTable, Provenance, StringTable, TableEntry};
 pub use uses::Use;
 
 /// The type ID of nested archives, extension `rpf`.

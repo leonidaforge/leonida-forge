@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 
-use super::table::{KeyIndex, Provenance, StringTable, normalized};
+use super::table::{IndexedTable, Provenance, StringTable, TableEntry, normalized};
 use super::uses::Use;
 use super::{Candidate, Class, Key, MountPrefix, Types, Unresolved, hash64, joaat};
 use crate::rpf::metadata::Entry;
@@ -154,9 +154,20 @@ pub enum CandidateOutcome {
     Unresolved(Unresolved),
 }
 
+/// Which table a diagnostic candidate came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateSource {
+    /// The archive's local table. Every entry is examined and reported.
+    Local,
+    /// The immutable built-in table. Only entries that can address a row are
+    /// examined and reported.
+    Builtin,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CandidateResult {
-    /// Index into the table's entries.
+    pub source: CandidateSource,
+    /// Index into the entries of the table `source` names.
     pub index: usize,
     pub name: String,
     pub provenance: Provenance,
@@ -165,7 +176,7 @@ pub struct CandidateResult {
 }
 
 /// Every row, and the outcome of every table entry the lookup considered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ResolutionSet {
     pub rows: Vec<RowNames>,
     /// One result per entry whose use the lookup accepted, in lookup order:
@@ -185,14 +196,15 @@ impl ResolutionSet {
 
 /// Resolves table entries against entries that were already read.
 pub struct Resolver<'a> {
-    table: &'a StringTable,
+    /// A table whose every entry is examined, including entries that address
+    /// no row. A local table is owned by the archive, so its report is kept
+    /// whole.
+    local: Option<&'a StringTable>,
+    /// The immutable built-in table, queried through its index so its
+    /// million-entry table is never scanned or copied.
+    builtin: Option<&'a IndexedTable>,
     types: &'a Types,
     prefix: MountPrefix,
-    /// When present, only entries that can address a row are examined.
-    index: Option<&'a KeyIndex>,
-    /// Entries before this table position are always examined, including the
-    /// ones that address no row, so a local table keeps its full report.
-    all_before: usize,
 }
 
 /// The stored keys of one valid row.
@@ -203,32 +215,53 @@ struct RowKey {
     key: Option<u32>,
 }
 
+/// One entry the lookup examines, and where it lives.
+struct CandidateEntry<'a> {
+    source: CandidateSource,
+    position: usize,
+    entry: &'a TableEntry,
+    /// The entry's uses combined with those of a built-in entry for the same
+    /// name and key, which the merged table would have folded into it.
+    uses: Use,
+}
+
 impl<'a> Resolver<'a> {
+    /// Examines every entry of `table`.
     pub fn new(table: &'a StringTable, types: &'a Types, prefix: MountPrefix) -> Self {
         Self {
-            table,
+            local: Some(table),
+            builtin: None,
             types,
             prefix,
-            index: None,
-            all_before: usize::MAX,
         }
     }
 
-    /// A resolver that uses `index` to examine only the entries that can
-    /// address a row, plus every entry before `all_before`.
-    pub fn indexed(
-        table: &'a StringTable,
-        types: &'a Types,
-        prefix: MountPrefix,
-        index: &'a KeyIndex,
-        all_before: usize,
-    ) -> Self {
+    /// Examines only the built-in entries that can address a row.
+    pub fn indexed(builtin: &'a IndexedTable, types: &'a Types, prefix: MountPrefix) -> Self {
         Self {
-            table,
+            local: None,
+            builtin: Some(builtin),
             types,
             prefix,
-            index: Some(index),
-            all_before,
+        }
+    }
+
+    /// Examines every local entry and the built-in entries that can address a
+    /// row.
+    ///
+    /// Local entries keep local precedence and their full report. The built-in
+    /// table is queried through its index, so no merged copy of it is built.
+    pub fn layered(
+        local: &'a StringTable,
+        builtin: &'a IndexedTable,
+        types: &'a Types,
+        prefix: MountPrefix,
+    ) -> Self {
+        Self {
+            local: Some(local),
+            builtin: Some(builtin),
+            types,
+            prefix,
         }
     }
 
@@ -286,7 +319,6 @@ impl<'a> Resolver<'a> {
         }
 
         let mut found: Vec<Vec<Name>> = vec![Vec::new(); entries.len()];
-        let table_entries = self.table.entries();
         let candidates = self.candidate_entries(&keys);
         let mut candidate_results = Vec::with_capacity(candidates.len());
         // A name that states the use this lookup needs wins. A name that states
@@ -294,12 +326,12 @@ impl<'a> Resolver<'a> {
         // before records carried a use still resolves, and it never displaces a
         // name that is known to be a file name.
         for fallback in [false, true] {
-            for &number in &candidates {
-                let entry = &table_entries[number];
+            for candidate in &candidates {
+                let entry = candidate.entry;
                 let eligible = if fallback {
-                    entry.uses.is_unknown()
+                    candidate.uses.is_unknown()
                 } else {
-                    entry.uses.includes(Use::FILENAME)
+                    candidate.uses.includes(Use::FILENAME)
                 };
                 if !eligible {
                     continue;
@@ -321,7 +353,8 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 candidate_results.push(CandidateResult {
-                    index: number,
+                    source: candidate.source,
+                    index: candidate.position,
                     name: entry.name.clone(),
                     provenance: entry.provenance,
                     verified,
@@ -341,41 +374,76 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// The table positions worth examining: every entry a local table owns,
-    /// every candidate path and, when an index is present, the declared
-    /// entries whose key addresses a row.
-    fn candidate_entries(&self, keys: &[RowKey]) -> Vec<usize> {
-        let table_entries = self.table.entries();
-        let Some(index) = self.index else {
-            return (0..table_entries.len()).collect();
-        };
-        let mut candidates: Vec<usize> = index
-            .paths()
-            .iter()
-            .map(|&number| number as usize)
-            .collect();
-        candidates.extend(0..self.all_before.min(table_entries.len()));
-        for row in keys {
-            if let Some(hash) = row.hash {
-                candidates.extend(
-                    index
-                        .matching(self.table, Key::Hash64(hash))
-                        .iter()
-                        .map(|&number| number as usize),
-                );
-            }
-            if let Some(key) = row.key {
-                candidates.extend(
-                    index
-                        .matching(self.table, Key::Key32(key))
-                        .iter()
-                        .map(|&number| number as usize),
-                );
+    /// The entries worth examining: every entry of a local table, every
+    /// built-in candidate path and every built-in entry whose declared key
+    /// addresses a row.
+    ///
+    /// The order matches one merged table of both: the
+    /// local entries first, then the built-in entries in table order. A
+    /// built-in entry that repeats a local name and key is skipped, because
+    /// merging folded its uses into the local entry.
+    fn candidate_entries(&self, keys: &[RowKey]) -> Vec<CandidateEntry<'a>> {
+        let mut candidates: Vec<CandidateEntry<'a>> = Vec::new();
+        if let Some(local) = self.local {
+            for (position, entry) in local.entries().iter().enumerate() {
+                let uses = match self.builtin_duplicate(entry) {
+                    Some(duplicate) => entry.uses.union(duplicate.uses),
+                    None => entry.uses,
+                };
+                candidates.push(CandidateEntry {
+                    source: CandidateSource::Local,
+                    position,
+                    entry,
+                    uses,
+                });
             }
         }
-        candidates.sort_unstable();
-        candidates.dedup();
+        let Some(builtin) = self.builtin else {
+            return candidates;
+        };
+        let table = builtin.table().entries();
+        let mut positions: Vec<u32> = builtin.paths().to_vec();
+        for row in keys {
+            if let Some(hash) = row.hash {
+                positions.extend_from_slice(builtin.matching(Key::Hash64(hash)));
+            }
+            if let Some(key) = row.key {
+                positions.extend_from_slice(builtin.matching(Key::Key32(key)));
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let local = self.local;
+        for position in positions {
+            let entry = &table[position as usize];
+            // A local entry with this name and key already carries both uses.
+            if local.is_some_and(|local| local.position(&entry.name, entry.declared).is_some()) {
+                continue;
+            }
+            candidates.push(CandidateEntry {
+                source: CandidateSource::Builtin,
+                position: position as usize,
+                entry,
+                uses: entry.uses,
+            });
+        }
         candidates
+    }
+
+    /// The built-in entry a merge would have folded into `entry`, when one
+    /// exists. The index bounds the search: only the entries that declare the
+    /// same key, or the candidate paths, are compared.
+    fn builtin_duplicate(&self, entry: &TableEntry) -> Option<&'a TableEntry> {
+        let builtin = self.builtin?;
+        let table = builtin.table().entries();
+        let positions = match entry.declared {
+            Some(key) => builtin.matching(key),
+            None => builtin.paths(),
+        };
+        positions
+            .iter()
+            .map(|&number| &table[number as usize])
+            .find(|candidate| candidate.name == entry.name)
     }
 
     fn path_candidate(

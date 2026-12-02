@@ -11,10 +11,11 @@
 //! function is what decides whether a text reproduces a key.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use super::Class;
 use super::lut::{Lut, LutError};
-use super::table::{KeyIndex, StringTable};
+use super::table::{IndexedTable, StringTable};
 
 const HASH64_FILE: &str = Class::Hash64.lut_file();
 const KEY32_FILE: &str = Class::Key32.lut_file();
@@ -62,28 +63,36 @@ pub struct Source {
 /// The embedded LUTs and the ones beside the executable, merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Builtin {
-    table: StringTable,
-    index: KeyIndex,
+    names: IndexedTable,
     sources: Vec<Source>,
 }
 
 impl Builtin {
     /// The embedded tables, then the files of the same names in `dir`.
     pub fn load(dir: Option<&Path>) -> Self {
-        let mut builtin = Self::default();
+        let mut table = StringTable::default();
+        let mut sources = Vec::new();
         for (file, bytes) in EMBEDDED {
-            builtin.add(file, None, Lut::parse(bytes));
+            Self::add(&mut table, &mut sources, file, None, Lut::parse(bytes));
         }
         if let Some(dir) = dir {
             for file in FILES {
                 let path = dir.join(file);
                 if path.is_file() {
-                    builtin.add(file, Some(path.clone()), Lut::read(&path));
+                    Self::add(
+                        &mut table,
+                        &mut sources,
+                        file,
+                        Some(path.clone()),
+                        Lut::read(&path),
+                    );
                 }
             }
         }
-        builtin.index = KeyIndex::new(&builtin.table);
-        builtin
+        Self {
+            names: IndexedTable::new(table),
+            sources,
+        }
     }
 
     /// [`Builtin::load`] for the directory of the running executable.
@@ -91,14 +100,25 @@ impl Builtin {
         Self::load(executable_dir().as_deref())
     }
 
+    /// The tables beside the running executable, built once per process.
+    ///
+    /// The result is immutable, so one copy is shared by every archive read
+    /// instead of rebuilding the million-entry table and its index for each
+    /// caller. A caller that needs a different directory uses
+    /// [`Builtin::load`].
+    pub fn shared() -> &'static Builtin {
+        static SHARED: OnceLock<Builtin> = OnceLock::new();
+        SHARED.get_or_init(Self::beside_executable)
+    }
+
     pub fn table(&self) -> &StringTable {
-        &self.table
+        self.names.table()
     }
 
     /// The table's declared-key index, for resolving rows without scanning
     /// every name the application carries.
-    pub fn index(&self) -> &KeyIndex {
-        &self.index
+    pub fn indexed(&self) -> &IndexedTable {
+        &self.names
     }
 
     /// Every LUT that was found, embedded first.
@@ -114,17 +134,23 @@ impl Builtin {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.table.entries().is_empty()
+        self.table().entries().is_empty()
     }
 
-    fn add(&mut self, file: &'static str, path: Option<PathBuf>, lut: Result<Lut, LutError>) {
+    fn add(
+        table: &mut StringTable,
+        sources: &mut Vec<Source>,
+        file: &'static str,
+        path: Option<PathBuf>,
+        lut: Result<Lut, LutError>,
+    ) {
         let source = match lut {
             Ok(lut) => Source {
                 file,
                 path,
                 entries: lut.records(),
                 verified: lut.verified(),
-                added: self.table.merge_lut(&lut),
+                added: table.merge_lut(&lut),
                 problem: None,
             },
             Err(err) => Source {
@@ -136,7 +162,7 @@ impl Builtin {
                 problem: Some(err.to_string()),
             },
         };
-        self.sources.push(source);
+        sources.push(source);
     }
 }
 
