@@ -27,7 +27,6 @@ use lforge_core::archive::{self as identify, HEAD_LEN};
 pub use lforge_core::archive::{Format, Identified};
 use lforge_core::classify::{self, Classification};
 use lforge_core::resource::{EntryId, ResourcePath};
-use lforge_rage9::rpf::Progress;
 
 use super::executable::Access;
 use super::{Entry, EntryKind, format_size, rpf, zip};
@@ -335,14 +334,7 @@ pub fn locate_prepared_with(path: &Path, access: &Access) -> io::Result<Location
             Err(err) => match prepare_required(&err) {
                 Some(archive) => {
                     let archive = archive.to_path_buf();
-                    prepare_with(
-                        &archive,
-                        access,
-                        false,
-                        &Stage::default(),
-                        &Progress::default(),
-                        &AtomicBool::new(false),
-                    )?;
+                    prepare_with(&archive, access, &Stage::default(), &AtomicBool::new(false))?;
                 }
                 None => return Err(err),
             },
@@ -355,15 +347,8 @@ pub fn locate_prepared_with(path: &Path, access: &Access) -> io::Result<Location
 /// Reads what `path` needs before it can be listed: the archives it continues
 /// into and, if it names an archive, that archive's table of contents.
 #[cfg(test)]
-pub fn prepare(path: &Path, progress: &Progress, cancel: &AtomicBool) -> io::Result<()> {
-    prepare_with(
-        path,
-        &Access::none(),
-        false,
-        &Stage::default(),
-        progress,
-        cancel,
-    )
+pub fn prepare(path: &Path, cancel: &AtomicBool) -> io::Result<()> {
+    prepare_with(path, &Access::none(), &Stage::default(), cancel)
 }
 
 /// [`prepare`] with the executable that may authenticate stored metadata.
@@ -374,9 +359,7 @@ pub fn prepare(path: &Path, progress: &Progress, cancel: &AtomicBool) -> io::Res
 pub fn prepare_with(
     path: &Path,
     access: &Access,
-    _allow_scan: bool,
     stage: &Stage,
-    _progress: &Progress,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
     for _ in 0..MAX_ATTEMPTS {
@@ -386,7 +369,7 @@ pub fn prepare_with(
                 // Always an archive that `path` continues into.
                 Some(outer) if outer != path => {
                     let outer = outer.to_path_buf();
-                    prepare_with(&outer, access, false, stage, _progress, cancel)?;
+                    prepare_with(&outer, access, stage, cancel)?;
                     continue;
                 }
                 _ => return Err(err),
@@ -965,14 +948,7 @@ fn export_to_within(
             Err(err) => match prepare_required(&err) {
                 Some(archive) => {
                     let archive = archive.to_path_buf();
-                    prepare_with(
-                        &archive,
-                        access,
-                        false,
-                        &Stage::default(),
-                        &Progress::default(),
-                        cancel,
-                    )?;
+                    prepare_with(&archive, access, &Stage::default(), cancel)?;
                     continue;
                 }
                 None => return Err(err),
@@ -1030,7 +1006,7 @@ pub(crate) mod tests {
     }
 
     fn open(path: &Path) {
-        prepare(path, &Progress::default(), &AtomicBool::new(false)).unwrap();
+        prepare(path, &AtomicBool::new(false)).unwrap();
     }
 
     /// Lists `path`, opening the archives it needs first, as the explorer does.
@@ -1287,7 +1263,7 @@ pub(crate) mod tests {
     }
 
     fn assert_not_opened(path: &Path, cancel: bool) -> io::Error {
-        let err = prepare(path, &Progress::default(), &AtomicBool::new(cancel)).unwrap_err();
+        let err = prepare(path, &AtomicBool::new(cancel)).unwrap_err();
         assert!(prepare_required(&files::list(path).unwrap_err()).is_some());
         err
     }
@@ -1444,7 +1420,7 @@ pub(crate) mod tests {
             assert_eq!(names(&list_opened(&path)), ["n.zip"]);
         }
         let too_deep = path.join("n.zip");
-        let err = prepare(&too_deep, &Progress::default(), &AtomicBool::new(false)).unwrap_err();
+        let err = prepare(&too_deep, &AtomicBool::new(false)).unwrap_err();
         assert!(err.to_string().contains("nested too deeply"), "{err}");
         // Its bytes can still be inspected.
         assert!(files::open_binary(&too_deep).is_ok());
@@ -1490,14 +1466,14 @@ pub(crate) mod tests {
             identified(&broken),
             Identified::Archive(Format::Zip)
         ));
-        let err = prepare(&broken, &Progress::default(), &AtomicBool::new(false)).unwrap_err();
+        let err = prepare(&broken, &AtomicBool::new(false)).unwrap_err();
         assert!(
             err.to_string().contains("is not a valid ZIP archive"),
             "{err}"
         );
 
         let big = outer.join("big.zip");
-        let err = prepare(&big, &Progress::default(), &AtomicBool::new(true)).unwrap_err();
+        let err = prepare(&big, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(prepare_required(&files::list(&big).unwrap_err()).is_some());
     }

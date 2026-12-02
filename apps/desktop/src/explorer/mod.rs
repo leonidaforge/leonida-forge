@@ -24,8 +24,6 @@ use gpui::{
     div, fill, prelude::*, px, rgb, size,
 };
 
-use lforge_rage9::rpf::Progress;
-
 use crate::files::archive::{Identified, Stage};
 use crate::files::shell::ShellWorker;
 use crate::files::{
@@ -97,7 +95,6 @@ enum Loaded {
 
 /// Background preparation of one archive.
 struct IndexJob {
-    progress: Arc<Progress>,
     stage: Arc<files::archive::Stage>,
     cancel: Arc<AtomicBool>,
     _work: Task<()>,
@@ -548,20 +545,12 @@ impl Explorer {
         if self.indexing.contains_key(&archive) {
             return;
         }
-        let progress = Arc::new(Progress::default());
         let stage = Arc::new(files::archive::Stage::default());
         let cancel = Arc::new(AtomicBool::new(false));
         let access = self.access();
         let work = cx.background_spawn({
-            let (archive, progress, stage, cancel) = (
-                archive.clone(),
-                progress.clone(),
-                stage.clone(),
-                cancel.clone(),
-            );
-            async move {
-                files::archive::prepare_with(&archive, &access, false, &stage, &progress, &cancel)
-            }
+            let (archive, stage, cancel) = (archive.clone(), stage.clone(), cancel.clone());
+            async move { files::archive::prepare_with(&archive, &access, &stage, &cancel) }
         });
         let work = cx.spawn({
             let archive = archive.clone();
@@ -594,7 +583,6 @@ impl Explorer {
         self.indexing.insert(
             archive,
             IndexJob {
-                progress,
                 stage,
                 cancel,
                 _work: work,
@@ -648,15 +636,11 @@ impl Explorer {
         }
     }
 
-    /// The running preparation of `archive`: its scan progress, if known yet,
-    /// the step it is in, and whether it was asked to stop.
-    fn indexing_state(&self, archive: &Path) -> Option<(Option<f32>, u8, bool)> {
+    /// The running preparation of `archive`: the step it is in and whether it
+    /// was asked to stop.
+    fn indexing_state(&self, archive: &Path) -> Option<(u8, bool)> {
         let job = self.indexing.get(archive)?;
-        Some((
-            job.progress.fraction(),
-            job.stage.get(),
-            job.cancel.load(Ordering::Relaxed),
-        ))
+        Some((job.stage.get(), job.cancel.load(Ordering::Relaxed)))
     }
 
     /// Asks Windows for the icons of file types not seen before.
@@ -1923,10 +1907,8 @@ impl Explorer {
             },
             Some(Listing::Loading) => "Loading…".to_string(),
             Some(Listing::Indexing(archive)) => match self.indexing_state(archive) {
-                Some((Some(fraction), stage, _)) => {
-                    format!("{} {:.0}%", stage_label(stage), fraction * 100.0)
-                }
-                _ => "Opening archive…".to_string(),
+                Some((stage, _)) => stage_label(stage).to_string(),
+                None => "Opening archive…".to_string(),
             },
             Some(Listing::NeedsExecutable { .. }) => "Executable needed".to_string(),
             Some(Listing::AuthenticationFailed { .. }) => "Not authenticated".to_string(),

@@ -211,9 +211,7 @@ fn opens_real_text_rows() {
     files::archive::prepare_with(
         root,
         &access,
-        false,
         &files::archive::Stage::default(),
-        &lforge_rage9::rpf::Progress::default(),
         &AtomicBool::new(false),
     )
     .expect("the archive is prepared");
@@ -293,9 +291,7 @@ fn opens_every_text_payload_of_an_archive() {
     files::archive::prepare_with(
         root,
         &access,
-        false,
         &files::archive::Stage::default(),
-        &lforge_rage9::rpf::Progress::default(),
         &AtomicBool::new(false),
     )
     .expect("the archive is prepared");

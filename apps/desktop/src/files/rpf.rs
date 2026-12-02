@@ -416,14 +416,7 @@ pub(crate) mod tests {
     }
 
     fn prepare_with(archive: &Path, access: &Access) -> io::Result<()> {
-        archive::prepare_with(
-            archive,
-            access,
-            false,
-            &Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
-            &AtomicBool::new(false),
-        )
+        archive::prepare_with(archive, access, &Stage::default(), &AtomicBool::new(false))
     }
 
     /// An executable that opens as an image but holds no compatible metadata
@@ -482,9 +475,7 @@ pub(crate) mod tests {
         let err = archive::prepare_with(
             &archive,
             &Access::none(),
-            false,
             &Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(true),
         )
         .unwrap_err();

@@ -770,9 +770,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &path,
             access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(false),
         )
         .ok()?;
@@ -785,9 +783,7 @@ mod tests {
             crate::files::archive::prepare_with(
                 &path,
                 access,
-                true,
                 &crate::files::archive::Stage::default(),
-                &lforge_rage9::rpf::Progress::default(),
                 &AtomicBool::new(false),
             )
             .ok()?;
@@ -844,9 +840,7 @@ mod tests {
         crate::files::archive::prepare_with(
             Path::new(&archive),
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare archive");
@@ -924,9 +918,7 @@ mod tests {
         crate::files::archive::prepare_with(
             archive,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare levels.rpf");
@@ -948,9 +940,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &nested.path,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare nested archive");
@@ -995,9 +985,7 @@ mod tests {
         crate::files::archive::prepare_with(
             Path::new(&archive),
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare archive");
@@ -1077,9 +1065,7 @@ mod tests {
         crate::files::archive::prepare_with(
             Path::new(&archive),
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(false),
         )
         .expect("prepare archive");
@@ -1094,9 +1080,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &nested.path,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(false),
         )
         .expect("prepare the nested archive");
@@ -1202,9 +1186,7 @@ mod tests {
         crate::files::archive::prepare_with(
             Path::new(&archive),
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(false),
         )
         .expect("prepare archive");
@@ -1219,9 +1201,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &nested.path,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &AtomicBool::new(false),
         )
         .expect("prepare the nested archive");
@@ -1413,9 +1393,7 @@ mod tests {
             let prepared = crate::files::archive::prepare_with(
                 archive,
                 &access,
-                true,
                 &crate::files::archive::Stage::default(),
-                &lforge_rage9::rpf::Progress::default(),
                 &cancel,
             );
             if prepared.is_err() {
@@ -1675,9 +1653,7 @@ mod tests {
             if crate::files::archive::prepare_with(
                 archive,
                 access,
-                true,
                 &crate::files::archive::Stage::default(),
-                &lforge_rage9::rpf::Progress::default(),
                 cancel,
             )
             .is_err()

@@ -23,7 +23,6 @@ const LIST_ROW_HEIGHT: f32 = 22.;
 const LIST_COLUMN_WIDTH: f32 = 240.;
 const LIST_COLUMN_GAP: f32 = 4.;
 const NOTE_HEIGHT: f32 = 44.;
-const PROGRESS_WIDTH: f32 = 280.;
 const INDEXING_NOTE: &str = "Archives stored in other archives are decompressed to a temporary \
      file first. The result is kept until the archive changes.";
 const AUTHENTICATING_NOTE: &str = "The archive's table of contents is processed before use. It is \
@@ -423,13 +422,10 @@ impl Explorer {
     fn render_indexing(&self, archive: PathBuf, cx: &Context<Self>) -> impl IntoElement {
         let state = self.indexing_state(&archive);
         let running = state.is_some();
-        let (fraction, stage, cancelling) = state.unwrap_or((None, Stage::OPENING, false));
+        let (stage, cancelling) = state.unwrap_or((Stage::OPENING, false));
         let headline = match stage {
             Stage::VERIFYING => "Authenticating the table of contents…",
-            _ => match fraction {
-                Some(_) => "Reading archive…",
-                None => "Opening archive…",
-            },
+            _ => "Opening archive…",
         };
         let note = match stage {
             Stage::VERIFYING => AUTHENTICATING_NOTE,
@@ -445,24 +441,7 @@ impl Explorer {
             .p_4()
             .text_color(rgb(theme::TEXT_MUTED))
             .child(div().text_color(rgb(theme::TEXT)).child(headline))
-            .child(
-                div()
-                    .w(px(PROGRESS_WIDTH))
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(rgb(theme::SURFACE))
-                    .child(
-                        div()
-                            .h_full()
-                            .rounded_full()
-                            .bg(rgb(theme::ACCENT))
-                            .w(px(PROGRESS_WIDTH * fraction.unwrap_or(0.))),
-                    ),
-            )
-            .child(div().text_xs().child(match fraction {
-                Some(fraction) => format!("{:.0}%", fraction * 100.),
-                None => "Starting…".to_string(),
-            }))
+            .child(div().text_xs().child("Starting…"))
             .child(div().max_w(px(460.)).text_xs().text_center().child(note))
             .when(running && !cancelling, |el| {
                 el.child(

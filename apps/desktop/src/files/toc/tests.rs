@@ -5,7 +5,6 @@ use std::cell::Cell;
 use std::fs;
 use std::sync::atomic::AtomicBool;
 
-use lforge_rage9::rpf::Progress;
 use lforge_rage9::rpf::metadata::keys;
 use lforge_rage9::rpf::names::{Builtin, NO_TYPE, RPF_TYPE, hash64, joaat};
 
@@ -241,7 +240,7 @@ fn list_opened(path: &Path) -> Vec<Entry> {
     for _ in 0..10 {
         match files::list(path) {
             Err(err) if prepare_required(&err).is_some() => {
-                archive::prepare(path, &Progress::default(), &AtomicBool::new(false)).unwrap();
+                archive::prepare(path, &AtomicBool::new(false)).unwrap();
             }
             result => return result.unwrap(),
         }
@@ -1014,7 +1013,7 @@ fn raw_entries_open_as_nested_archives() {
     assert_eq!(listed[0].kind, EntryKind::Archive);
     assert_eq!(listed[1].kind, EntryKind::Archive);
     // An entry with an unsupported mode is not opened.
-    let err = archive::prepare(&row(3), &Progress::default(), &AtomicBool::new(false)).unwrap_err();
+    let err = archive::prepare(&row(3), &AtomicBool::new(false)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     assert!(err.to_string().contains("mode 2"), "{err}");
     assert!(prepare_required(&files::list(&row(3)).unwrap_err()).is_some());
@@ -1104,8 +1103,7 @@ fn passes_other_than_decryption_are_named_as_such() {
     ] {
         let path = temp.path().join(name);
         fs::write(&path, bytes).unwrap();
-        let err =
-            archive::prepare(&path, &Progress::default(), &AtomicBool::new(false)).unwrap_err();
+        let err = archive::prepare(&path, &AtomicBool::new(false)).unwrap_err();
         let (_, reason) = archive::executable_required(&err).unwrap();
         assert!(reason.contains(expected), "{reason}");
         assert!(!reason.contains("encrypted"), "{reason}");
@@ -1225,12 +1223,8 @@ fn decoded_entries_read_and_hold_archives() {
         }]),
     )
     .unwrap();
-    let err = archive::prepare(
-        &cancelled.join("unidentified"),
-        &Progress::default(),
-        &AtomicBool::new(true),
-    )
-    .unwrap_err();
+    let err =
+        archive::prepare(&cancelled.join("unidentified"), &AtomicBool::new(true)).unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::Interrupted);
 }
 

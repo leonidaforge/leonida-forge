@@ -6,9 +6,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
-use lforge_rage9::rpf::Progress;
 use lforge_rage9::rpf::names::RPF_TYPE;
 
 use super::archive::{self, Location, forget_kept, locate, prepare, prepare_required};
@@ -31,7 +32,7 @@ fn names(entries: &[Entry]) -> Vec<&str> {
 }
 
 fn prepare_path(path: &Path) -> io::Result<()> {
-    prepare(path, &Progress::default(), &AtomicBool::new(false))
+    prepare(path, &AtomicBool::new(false))
 }
 
 fn stored_zip(leaf: &[u8]) -> Vec<u8> {
@@ -128,6 +129,108 @@ fn an_opened_archive_outlives_its_cache_entry() {
     );
 }
 
+/// Reads `path`. Under eviction a read may give up after its attempts, but
+/// it never returns other bytes.
+fn read_checked(path: &Path, expected: &[u8]) -> bool {
+    match read(path) {
+        Ok(bytes) => {
+            assert_eq!(bytes, expected, "{}", path.display());
+            true
+        }
+        Err(err) => {
+            let message = err.to_string();
+            assert!(
+                prepare_required(&err).is_some() || message.contains("could not be opened"),
+                "{}: {message}",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
+#[test]
+fn concurrent_readers_survive_eviction() {
+    let temp = tempfile::tempdir().unwrap();
+    let chains: Vec<_> = (0..4)
+        .map(|n| {
+            let dir = temp.path().join(format!("chain{n}"));
+            fs::create_dir(&dir).unwrap();
+            mixed_chain(&dir)
+        })
+        .collect();
+    let all: Vec<PathBuf> = chains
+        .iter()
+        .flat_map(|(paths, ..)| paths.clone())
+        .collect();
+    let files: Vec<(PathBuf, PathBuf)> = chains
+        .iter()
+        .map(|(_, xml, leaf)| (xml.clone(), leaf.clone()))
+        .collect();
+
+    // In lock step: readers in parallel, then everything is evicted. Every
+    // read must find its way back.
+    let rounds = 8;
+    let barrier = Arc::new(Barrier::new(files.len() + 1));
+    let readers: Vec<_> = files
+        .iter()
+        .cloned()
+        .map(|(xml, leaf)| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                for _ in 0..rounds {
+                    barrier.wait();
+                    assert_eq!(read(&xml).unwrap(), XML);
+                    assert_eq!(read(&leaf).unwrap(), b"deep");
+                    barrier.wait();
+                }
+            })
+        })
+        .collect();
+    for _ in 0..rounds {
+        barrier.wait();
+        barrier.wait();
+        evict(&all);
+    }
+    for reader in readers {
+        reader.join().unwrap();
+    }
+
+    // Freely: eviction runs while the readers read.
+    let done = Arc::new(AtomicBool::new(false));
+    let evictor = {
+        let (done, all) = (done.clone(), all.clone());
+        thread::spawn(move || {
+            while !done.load(Ordering::Relaxed) {
+                evict(&all);
+                thread::yield_now();
+            }
+        })
+    };
+    let readers: Vec<_> = files
+        .iter()
+        .cloned()
+        .map(|(xml, leaf)| {
+            thread::spawn(move || {
+                for _ in 0..20 {
+                    read_checked(&xml, XML);
+                    read_checked(&leaf, b"deep");
+                }
+            })
+        })
+        .collect();
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    done.store(true, Ordering::Relaxed);
+    evictor.join().unwrap();
+    // Once eviction stops, everything reads.
+    for (xml, leaf) in &files {
+        assert_eq!(read(xml).unwrap(), XML);
+        assert_eq!(read(leaf).unwrap(), b"deep");
+    }
+}
+
 /// `main.rpf`, whose row 0 is read from companion `data.dat` and holds a
 /// native RPF9 whose row 0 is a ZIP with `leaf.txt`.
 fn companion_chain(leaf: &[u8]) -> Vec<u8> {
@@ -198,7 +301,7 @@ fn cancelled_loading_leaves_nothing_behind() {
     let outer = temp.path().join("outer.zip");
     fs::write(&outer, zip_bytes(&[("big.zip", &big)])).unwrap();
     for nested in [native.join("unidentified"), outer.join("big.zip")] {
-        let err = prepare(&nested, &Progress::default(), &AtomicBool::new(true)).unwrap_err();
+        let err = prepare(&nested, &AtomicBool::new(true)).unwrap_err();
         assert_eq!(
             err.kind(),
             io::ErrorKind::Interrupted,

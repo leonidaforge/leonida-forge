@@ -329,9 +329,7 @@ mod tests {
         crate::files::archive::prepare_with(
             archive,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare textures.rpf");
@@ -344,9 +342,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &dictionary.path,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare level_design.rpf");
@@ -386,9 +382,7 @@ mod tests {
         crate::files::archive::prepare_with(
             &dictionary.path,
             &access,
-            true,
             &crate::files::archive::Stage::default(),
-            &lforge_rage9::rpf::Progress::default(),
             &std::sync::atomic::AtomicBool::new(false),
         )
         .expect("prepare row 7 nested archive");
