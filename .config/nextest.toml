@@ -1,0 +1,11 @@
+# Timing and CI profiles for cargo-nextest.
+#
+# nextest is an optional faster runner for local iteration. The standard
+# `cargo test` workflow stays supported and is what CI runs.
+[profile.perf]
+# Emit one JUnit record per test so per-test durations can be read back.
+# The path is relative to this profile's store directory, target/nextest/perf.
+junit = { path = "junit.xml", store-success-output = false, store-failure-output = true }
+# Report a test that runs longer than half a minute, and stop one that is
+# clearly hung. The limit is generous so a slow test is measured, not hidden.
+slow-timeout = { period = "30s", terminate-after = 6 }

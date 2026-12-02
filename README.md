@@ -44,6 +44,46 @@ The CLI alone has no Windows-only dependency:
 cargo build --release -p lforge-cli
 ```
 
+## Testing
+
+`cargo test --workspace` is the regular suite and what CI runs. It needs no game
+installation: every fixture is synthetic, built in memory or in a temporary
+directory.
+
+The CLI tests that inspect and extract archives run the real `lforge` binary, so
+each invocation loads and verifies the built-in name tables (about 1.2 million
+records). That load, not the test logic, dominates those tests. Keep new cases
+on the smallest component that can prove the behaviour: argument parsing,
+selector validation and serialisation have unit tests in the crate; a subprocess
+test is for dispatch, exit codes, output and end-to-end wiring.
+
+An optional faster runner is [cargo-nextest](https://nexte.st). The `perf`
+profile writes one JUnit record per test so the slowest tests can be read from
+`target/nextest/perf/`:
+
+```sh
+cargo install cargo-nextest --locked
+cargo nextest run --workspace --profile perf
+```
+
+`--slow-timeout 500ms` reports every test above the per-test budget without
+changing the suite. Doctests are not run by nextest; run `cargo test --doc`
+separately after a change to documentation examples.
+
+Actual-game validation is separate from the regular suite. Those tests carry
+`#[ignore]` and name the environment variables they need, for example:
+
+```sh
+$env:LF_TEST_ARCHIVE = 'X:\path\to\common.rpf'
+$env:LF_TEST_EXECUTABLE = 'X:\path\to\game.exe'
+cargo test -p lforge-core --test resolver_real_archive -- --ignored
+```
+
+They must not be changed to run by default: they depend on a local installation,
+and a missing file would turn into a failure rather than a skip. The GPU
+integration tests in `crates/renderer` and `crates/animation` need a working
+adapter; `cargo test --workspace` runs them when one exists.
+
 The desktop executable is `leonida-forge.exe` and the CLI is `lforge.exe`.
 The desktop app stores its settings in `%APPDATA%\Leonida Forge\settings.json`.
 Debug builds have a **Tools > Renderer Demo** window for the 3D renderer.
