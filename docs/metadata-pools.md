@@ -178,9 +178,12 @@ lforge debug names metadata inventory <root> --exe <exe> --output <file> \
     --recursive --storage
 lforge debug archive inspect <archive> --row <n> --exe <exe> --block-table \
     --metadata-output <file>
-lforge debug archive inspect <archive> --row <n> --exe <exe> --sample <n> \
+lforge debug archive inspect <archive> --row <n> --exe <exe> \
     --metadata-output <file> [--metadata-xml]
 ```
+
+A metadata document written by the diagnostic inspector always includes every
+block. Public `archive inspect` owns the `--sample` option.
 
 `--storage` adds `storage` to the inventory document: per format, the block kinds,
 the unsupported blocks grouped by type word, the values no width is established for,
