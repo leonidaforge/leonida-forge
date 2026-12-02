@@ -367,7 +367,7 @@ fn lists_entries_from_the_table_of_contents() {
     assert!(note.contains("table of contents"), "{note}");
     assert!(note.contains("5 entries"), "{note}");
     assert!(note.contains("2 of them have malformed fields"), "{note}");
-    assert!(note.contains("built-in name mappings"), "{note}");
+    assert!(note.contains("entries are named"), "{note}");
 
     // Raw entries read and open in the Binary Inspector.
     assert_eq!(files::read(&entries[1].path).unwrap(), raw);
@@ -428,7 +428,7 @@ fn duplicate_visible_labels_keep_distinct_entry_paths() {
 }
 
 #[test]
-fn verified_paths_become_folders_and_unnamed_rows_come_last() {
+fn matched_paths_become_folders_and_unnamed_rows_come_last() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("named.rpf");
     fs::write(
@@ -461,7 +461,7 @@ fn verified_paths_become_folders_and_unnamed_rows_come_last() {
     )
     .unwrap();
 
-    // The verified relative paths are folders; the unnamed group is last.
+    // The matched relative paths are folders; the unnamed group is last.
     let root = files::list(&path).unwrap();
     assert_eq!(names_of(&root), ["packs", "Unnamed Entries"]);
     assert!(root[0].is_dir());
@@ -479,7 +479,7 @@ fn verified_paths_become_folders_and_unnamed_rows_come_last() {
         detail(&packs[1], "Names"),
         "packs/inner.rpf, PACKS\\INNER.rpf"
     );
-    // The entry's path is its verified name under the folder it was placed
+    // The entry's path is its matched name under the folder it was placed
     // in.
     assert_eq!(packs[1].path, path.join("packs").join("inner.rpf"));
     assert_eq!(files::read(&packs[1].path).unwrap(), [1; 16]);
@@ -500,15 +500,8 @@ fn verified_paths_become_folders_and_unnamed_rows_come_last() {
         "Unknown: no candidate path or declared name has this entry's hash"
     );
     let note = files::describe(&path).unwrap();
-    assert!(
-        note.contains("3 of 4 entries are named by the 7 candidate paths"),
-        "{note}"
-    );
+    assert!(note.contains("3 of 4 entries are named"), "{note}");
     assert!(note.contains("1 ambiguously"), "{note}");
-    assert!(
-        note.contains("1 candidates could not be resolved"),
-        "{note}"
-    );
 
     // Only one path names a row: an alias is refused.
     assert!(files::read(&path.join("Row 00000")).is_err());
@@ -651,10 +644,6 @@ fn names_come_from_a_lut_beside_the_executable() {
         .list(&archive, Path::new("Props"), ListingLayout::Folders)
         .unwrap();
     assert_eq!(names_of(&props), ["Item.ydr"]);
-    assert_eq!(
-        detail(&props[0], "Name source"),
-        "User mapping, verified by hash"
-    );
     assert_eq!(detail(&props[0], "Name hash"), format!("0x{item:016X}"));
     assert_eq!(props[0].path, archive.path.join("Props").join("Item.ydr"));
     let unnamed = native
@@ -693,7 +682,7 @@ fn lut_content_next_to_the_archive_is_not_used() {
     let note = files::describe(&path).unwrap();
     assert!(note.contains("lut.rpf.names.txt was not used"), "{note}");
     assert!(note.contains("a LUT is only read from"), "{note}");
-    assert!(note.contains("built-in name mappings"), "{note}");
+    assert!(note.contains("entries are named"), "{note}");
 }
 
 #[test]
@@ -729,7 +718,7 @@ fn names_can_be_declared_for_stored_keys() {
     .unwrap();
 
     let root = files::list(&path).unwrap();
-    // The entry's path is the verified name; the stored key stays in the
+    // The entry's path is the matched name; the stored key stays in the
     // details.
     assert_eq!(names_of(&root), ["Props", "Readme.txt"]);
     let props = files::list(&root[0].path).unwrap();
@@ -740,20 +729,12 @@ fn names_can_be_declared_for_stored_keys() {
     );
     assert_eq!(props[0].path, path.join("Props").join("Item.ydr"));
     assert_eq!(detail(&props[0], "Names"), "Props/Item.ydr");
-    assert_eq!(
-        detail(&props[0], "Name source"),
-        "User mapping, verified by hash"
-    );
     assert_eq!(detail(&root[1], "Names"), "Readme.txt");
     // The stored key is still shown unchanged.
     assert_eq!(detail(&props[0], "Name hash"), format!("0x{item:016X}"));
     assert_eq!(detail(&root[1], "Name key"), format!("0x{readme:08X}"));
     let note = files::describe(&path).unwrap();
-    assert!(
-        note.contains("2 of 2 entries are named by the 2 name mappings"),
-        "{note}"
-    );
-    assert!(note.contains("2 of 2 name mappings are verified"), "{note}");
+    assert!(note.contains("2 of 2 entries are named"), "{note}");
     assert!(note.contains("1 line was not a valid entry"), "{note}");
 
     // A name that does not hash to the declared key stays a suggestion, so it
@@ -765,13 +746,6 @@ fn names_can_be_declared_for_stored_keys() {
         format!("0x{item:016X}.rpf\n0x{readme:08X}")
     );
     assert_eq!(detail(&entries[0], "Names"), "not/that/item");
-    assert_eq!(
-        detail(&entries[0], "Name source"),
-        "User mapping, unconfirmed"
-    );
-    let note = files::describe(&path).unwrap();
-    assert!(note.contains("0 of 1 name mappings are verified"), "{note}");
-    assert!(note.contains("1 is unconfirmed"), "{note}");
     assert_eq!(detail(&entries[0], "Name hash"), format!("0x{item:016X}"));
 }
 
@@ -924,17 +898,13 @@ fn unsafe_names_are_not_used_for_folders() {
         .collect();
     fs::write(temp.path().join("unsafe.rpf.names.txt"), table).unwrap();
 
-    // None of the names can place a row, so they are verified suggestions in
+    // None of the names can place a row, so they are matched suggestions in
     // the details, and every row keeps its key as the label.
     let entries = files::list(&path).unwrap();
     assert_eq!(entries.len(), names.len());
     for (entry, (hash, name)) in entries.iter().zip(&names) {
         assert_eq!(entry.name, format!("0x{hash:016X}.rpf"));
         assert_eq!(detail(entry, "Names"), *name);
-        assert_eq!(
-            detail(entry, "Name source"),
-            "User mapping, verified by hash"
-        );
     }
     let note = files::describe(&path).unwrap();
     assert!(!note.contains("shown as folders"), "{note}");

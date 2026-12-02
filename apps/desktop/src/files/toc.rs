@@ -5,9 +5,9 @@
 //! executable (see [`super::rpf`]).
 //!
 //! The table holds hashes of entry names, not names. Each entry has a
-//! canonical resource path: the archive hierarchy, then a verified
+//! canonical resource path: the archive hierarchy, then a matched
 //! unambiguous resolved name or, when none exists, the stored key at its
-//! namespace width. A verified name that is a safe relative path is shown as
+//! namespace width. A matched name that is a safe relative path is shown as
 //! folders; every other row is listed after them in [`UNNAMED`]. Names come
 //! from the LUT files embedded in the application and read beside the
 //! executable, and from the local table `<archive file>.names.txt` next to the
@@ -31,8 +31,8 @@ use lforge_rage9::rpf::metadata::{
     ChunkTable, Companion, CompanionStatus, Entry as Row, Error, Metadata, Payload, Stored,
 };
 use lforge_rage9::rpf::names::{
-    self, Builtin, CandidateOutcome, CandidateSource, Key, MountPrefix, Name, Provenance,
-    Resolution, ResolutionSet, Resolver, RowNames, StringTable, Types, builtin,
+    self, Builtin, Key, MountPrefix, Name, Resolution, ResolutionSet, Resolver, RowNames,
+    StringTable, Types, builtin,
 };
 
 use super::archive::{Archive, Dependency, Stamp, check_size, file_stamp};
@@ -41,10 +41,10 @@ use super::{Entry, EntryKind, ListingLayout, count, folder, format_bytes_exact, 
 /// Larger tables of contents are not read.
 const MAX_METADATA: u64 = 64 * 1024 * 1024;
 pub const NAMES_SUFFIX: &str = ".names.txt";
-/// The folder that holds the rows a verified relative path cannot place.
+/// The folder that holds the rows a matched relative path cannot place.
 pub const UNNAMED: &str = "Unnamed Entries";
 
-const ROW_NOTE: &str = "Listed from the archive's table of contents. The path is the verified \
+const ROW_NOTE: &str = "Listed from the archive's table of contents. The path is the matched \
      unambiguous name, otherwise the stored key at its namespace width. The row number in the \
      details is diagnostic metadata, not a resource identifier.";
 
@@ -98,8 +98,6 @@ struct Names {
     /// The local entries. The built-in ones stay in their immutable table and
     /// are queried through its index.
     table: StringTable,
-    /// Entries of `table` that the local file contributed.
-    local: usize,
     matches: ResolutionSet,
     /// Why the local file was not used.
     problem: Option<String>,
@@ -199,10 +197,10 @@ fn companion_stamps(dir: Option<&Path>, records: &[Companion]) -> Vec<Option<Sta
 pub struct Native {
     rows: Vec<Row>,
     /// The canonical identity of every row, in row order. The locator and the
-    /// key are technical; the verified name is display data.
+    /// key are technical; the matched name is display data.
     entry_ids: Vec<EntryId>,
     names: Option<Names>,
-    /// Where each row is listed, from the verified relative paths.
+    /// Where each row is listed, from the matched relative paths.
     layout: Layout,
     companions: Companions,
     authentication: Authentication,
@@ -261,7 +259,6 @@ impl Names {
                 Err(err) => problem = Some(err.to_string()),
             }
         }
-        let local = table.entries().len();
         if table.entries().is_empty() && builtin.table().entries().is_empty() {
             return None;
         }
@@ -277,7 +274,6 @@ impl Names {
             stamp: file.as_deref().and_then(file_stamp),
             file,
             table,
-            local,
             matches,
             problem,
             builtin: builtin.sources().to_vec(),
@@ -294,9 +290,9 @@ struct Placement {
     label: Resolved,
 }
 
-/// The virtual folders the verified relative paths describe.
+/// The virtual folders the matched relative paths describe.
 ///
-/// The archive stores hashes of paths, not folders. A row whose verified
+/// The archive stores hashes of paths, not folders. A row whose matched
 /// unambiguous name is a safe relative path is listed under that path; every
 /// other row is listed in [`UNNAMED`]. Nothing here changes a row's identity:
 /// the identity is the stored key, and the path is its canonical label.
@@ -396,7 +392,7 @@ impl Layout {
     }
 }
 
-/// The folder and file name a verified name describes, or `None` when it is
+/// The folder and file name a matched name describes, or `None` when it is
 /// not a safe relative path.
 ///
 /// The extension comes from the same resolver the command line uses, so a name
@@ -620,7 +616,7 @@ impl Native {
 
     /// The table of contents authenticated by a local executable. The caller
     /// only gets an [`AuthenticatedMetadata`] from a passing signature check,
-    /// so no unverified metadata can be listed as native entries.
+    /// so no unmatched metadata can be listed as native entries.
     ///
     /// [`AuthenticatedMetadata`]: lforge_rage9::rpf::metadata::verify::AuthenticatedMetadata
     pub fn from_authenticated(
@@ -782,10 +778,6 @@ impl Native {
             .map(|entry| archive.resource.with_entry(entry.clone()))
     }
 
-    fn resolution(&self, row: u32) -> Option<&Resolution> {
-        self.row_names(row).map(|names| &names.resolution)
-    }
-
     fn row_names(&self, row: u32) -> Option<&RowNames> {
         self.names.as_ref()?.matches.row(row)
     }
@@ -841,36 +833,7 @@ impl Native {
             .then_some(placement.label.original.as_str())
     }
 
-    /// Where the displayed names came from, and whether their keys were
-    /// verified by hashing.
-    fn names_source_text(&self, row: &Row) -> String {
-        let Some(Resolution::Resolved(names) | Resolution::Ambiguous(names)) =
-            self.resolution(row.row)
-        else {
-            return "None".to_string();
-        };
-        let paths = names
-            .iter()
-            .filter(|name| name.provenance == Provenance::CandidatePath)
-            .count();
-        let verified = names
-            .iter()
-            .filter(|name| name.provenance == Provenance::UserMapping && name.verified)
-            .count();
-        let unconfirmed = names
-            .iter()
-            .filter(|name| name.provenance == Provenance::UserMapping && !name.verified)
-            .count();
-        match (paths > 0, verified > 0, unconfirmed > 0) {
-            (true, false, false) => "Candidate path, verified by hash".to_string(),
-            (false, true, false) => "User mapping, verified by hash".to_string(),
-            (false, false, true) => "User mapping, unconfirmed".to_string(),
-            (false, true, true) => "User mappings, verified and unconfirmed".to_string(),
-            _ => "Candidate paths and user mappings".to_string(),
-        }
-    }
-
-    /// The folder the row is listed in: the one its verified relative path
+    /// The folder the row is listed in: the one its matched relative path
     /// describes, the unnamed group, or the archive root. This is the folder
     /// its path points into in both layouts, so a row's path is stable when
     /// the layout changes.
@@ -932,7 +895,6 @@ impl Native {
             ),
             ("Metadata", self.authentication.text()),
             ("Names", self.names_text(row)),
-            ("Name source", self.names_source_text(row)),
         ];
         for limitation in resource.limitations() {
             details.push(("Resource note", limitation.to_string()));
@@ -1093,7 +1055,7 @@ impl Native {
         Ok(entries)
     }
 
-    /// The rows a verified relative path cannot place, in row order.
+    /// The rows a matched relative path cannot place, in row order.
     fn unnamed(&self, archive: &Archive) -> Vec<Entry> {
         self.layout
             .unnamed
@@ -1199,8 +1161,8 @@ impl Native {
         let parts = path_parts(inner)?;
         if parts.is_empty() && layout == ListingLayout::Flat {
             return Some(format!(
-                "All {} of the archive's rows in one list, labelled by a verified name or by the \
-                 stored key. Switch to the folders view to see the verified relative paths as \
+                "All {} of the archive's rows in one list, labelled by a matched name or by the \
+                 stored key. Switch to the folders view to see the matched relative paths as \
                  folders. The path of each entry is that label under its folders.",
                 count(self.rows.len(), "row", "rows")
             ));
@@ -1208,7 +1170,7 @@ impl Native {
         if !parts.is_empty() {
             if self.layout.grouped && parts.len() == 1 && parts[0] == UNNAMED {
                 return Some(format!(
-                    "{} without a verified relative path, labelled by their stored key. The \
+                    "{} without a matched relative path, labelled by their stored key. The \
                      archive stores no names or folders; each entry's details keep the stored \
                      hash, the key and any candidate names.",
                     count(self.layout.unnamed.len(), "row", "rows")
@@ -1216,7 +1178,7 @@ impl Native {
             }
             let key: Vec<String> = parts.iter().map(|part| (*part).to_string()).collect();
             return self.layout.folders.contains_key(&key).then(|| {
-                "Reconstructed from the relative path a verified name describes. The archive \
+                "Reconstructed from the relative path a matched name describes. The archive \
                  stores neither names nor folders; each entry's path is its canonical label \
                  under this folder."
                     .to_string()
@@ -1228,7 +1190,7 @@ impl Native {
             .iter()
             .filter(|row| !matchable(row) || row.chunks.is_err() || row.read_source.is_err())
             .count();
-        let provenance = match &self.authentication {
+        let authentication_note = match &self.authentication {
             Authentication::Unencrypted => {
                 "which is stored unencrypted, so its signature is not checked".to_string()
             }
@@ -1240,9 +1202,9 @@ impl Native {
         };
         let mut note = format!(
             "Listed from the archive's table of contents, {}: {} in table order, labelled by a \
-             verified name or by the stored key. Each entry's path is that label under its \
+             matched name or by the stored key. Each entry's path is that label under its \
              folders. The signature covers the metadata, not the payloads.",
-            provenance,
+            authentication_note,
             match total {
                 1 => "1 entry".to_string(),
                 n => format!("{n} entries"),
@@ -1282,57 +1244,9 @@ impl Native {
                     .iter()
                     .filter(|r| r.resolution.is_ambiguous())
                     .count();
-                let unresolved = resolved
-                    .candidates
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.provenance == Provenance::CandidatePath
-                            && matches!(&candidate.outcome, CandidateOutcome::Unresolved(_))
-                    })
-                    .count();
-                let paths = names.table.candidates();
-                let mappings = names.local - paths;
-                let builtin = names
-                    .builtin
-                    .iter()
-                    .map(|source| source.added)
-                    .sum::<usize>();
-                let mut sentence = format!(" {named} of {total} entries are named");
-                if paths > 0 || mappings > 0 {
-                    let source = match (paths, mappings) {
-                        (paths, 0) => format!("{paths} candidate paths"),
-                        (0, mappings) => format!("{mappings} name mappings"),
-                        (paths, mappings) => {
-                            format!("{paths} candidate paths and {mappings} name mappings")
-                        }
-                    };
-                    sentence.push_str(&format!(" by the {source} in {file_name}"));
-                    sentence.push_str(&format!(" and by {builtin} built-in name mappings"));
-                } else {
-                    sentence.push_str(&format!(" by {builtin} built-in name mappings"));
-                }
-                note.push_str(&sentence);
                 note.push_str(&format!(
-                    "; {ambiguous} ambiguously. {unresolved} candidates could not be resolved, for \
-                     example because no type is known for their extension."
+                    " {named} of {total} entries are named; {ambiguous} ambiguously."
                 ));
-                if mappings > 0 {
-                    let verified = resolved
-                        .candidates
-                        .iter()
-                        .filter(|candidate| {
-                            candidate.source == CandidateSource::Local
-                                && candidate.provenance == Provenance::UserMapping
-                                && candidate.verified
-                        })
-                        .count();
-                    let unconfirmed = mappings - verified;
-                    note.push_str(&format!(
-                        " {verified} of {mappings} name mappings are verified by hash; \
-                         {unconfirmed} {} unconfirmed.",
-                        if unconfirmed == 1 { "is" } else { "are" }
-                    ));
-                }
                 if names.table.skipped() > 0 {
                     let skipped = names.table.skipped();
                     note.push_str(&format!(
@@ -1361,7 +1275,7 @@ impl Native {
             }
         }
         if self.layout.grouped {
-            note.push_str(" Verified relative paths are shown as folders.");
+            note.push_str(" Matched relative paths are shown as folders.");
             let unnamed = self.layout.unnamed.len();
             if unnamed > 0 {
                 note.push_str(&format!(

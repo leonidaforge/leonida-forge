@@ -206,7 +206,6 @@ pub(crate) fn metadata_rows(
             "Format",
             SharedString::from(format!("{} (id {})", info.format.name, info.format.id)),
         ),
-        ("Format evidence", SharedString::from(info.format_basis)),
         (
             "Kind / array",
             SharedString::from(format!("kind {}, array {}", info.kind, info.array_size)),

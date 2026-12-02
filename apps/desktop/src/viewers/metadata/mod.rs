@@ -690,15 +690,10 @@ fn named_line(names: &Catalog) -> String {
         .get(&lforge_rage9::schema::Status::Ambiguous)
         .copied()
         .unwrap_or(0);
-    let verified = counts
-        .get(&lforge_rage9::schema::Status::Verified)
-        .copied()
-        .unwrap_or(0);
     format!(
-        "{} hashes named  \u{00B7}  {} ambiguous  \u{00B7}  {} verified",
+        "{} hashes named  \u{00B7}  {} ambiguous",
         names.len(),
-        ambiguous,
-        verified
+        ambiguous
     )
 }
 

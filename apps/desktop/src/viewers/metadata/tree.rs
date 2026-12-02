@@ -170,7 +170,7 @@ fn hash64(value: u64) -> String {
 /// The name the catalog offers beside a hash, or nothing.
 ///
 /// A unique candidate is shown as it is; an ambiguous hash says so, so nobody
-/// reads the first spelling as the answer; a verified identity says so too, so
+/// reads the first spelling as the answer; a unique candidate says so too, so
 /// an established name is never confused with a preimage that merely hashes
 /// the same.
 fn name_of(names: &Catalog, hash: u32) -> String {
@@ -182,13 +182,10 @@ fn name_of(names: &Catalog, hash: u32) -> String {
             alternatives,
         } => {
             if alternatives == 0 {
-                format!("  \u{00B7}  {} (verified)", candidate.text)
+                format!("  \u{00B7}  {}", candidate.text)
             } else {
-                // An established identity with a competing preimage says both.
-                format!(
-                    "  \u{00B7}  {} (verified, +{alternatives} other)",
-                    candidate.text
-                )
+                let count = alternatives + 1;
+                format!("  \u{00B7}  ambiguous ({count} candidates)")
             }
         }
         // Several texts reproduce the hash. Leading with one of them would
@@ -382,15 +379,9 @@ fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String
                     ),
                     Tone::Normal,
                 ),
-                Ok(ArrayElements::Kept {
-                    code,
-                    width,
-                    evidence,
-                    bytes,
-                }) => (
+                Ok(ArrayElements::Kept { code, width, bytes }) => (
                     format!(
-                        "{head} of 0x{code:04X} at {width} B ({})  \u{00B7}  {} elements kept, value not established",
-                        evidence.name(),
+                        "{head} of 0x{code:04X} at {width} B  \u{00B7}  {} elements kept, value not established",
                         bytes.len() / (*width).max(1) as usize
                     ),
                     Tone::Warning,
@@ -490,14 +481,12 @@ fn value_text_with(value: &Value, names: &Catalog, byte_limit: usize) -> (String
             code,
             upper,
             width,
-            evidence,
             raw,
             ..
         } => (
             format!(
-                "type {} opaque, {width} B ({})  \u{00B7}  {}",
+                "type {} opaque, {width} B  \u{00B7}  {}",
                 type_word(*code, *upper),
-                evidence.name(),
                 bytes_text_with(raw, byte_limit)
             ),
             Tone::Warning,
@@ -685,14 +674,12 @@ impl<'a> Walker<'a> {
             Content::Elements {
                 code,
                 width,
-                evidence,
                 total,
                 entries,
             } => (
                 format!("block {}  \u{00B7}  type 0x{code:04X}", block.index),
                 format!(
-                    "{total} \u{00D7} {width} B elements ({})  \u{00B7}  {} decoded",
-                    evidence.name(),
+                    "{total} \u{00D7} {width} B elements  \u{00B7}  {} decoded",
                     entries.len()
                 ),
                 !entries.is_empty(),
@@ -705,28 +692,24 @@ impl<'a> Walker<'a> {
             Content::Words {
                 code,
                 width,
-                evidence,
                 total,
                 bytes,
             } => (
                 format!("block {}  \u{00B7}  type 0x{code:04X}", block.index),
                 format!(
-                    "{total} \u{00D7} {width} B elements ({})  \u{00B7}  {} decoded  \u{00B7}  value not established",
-                    evidence.name(),
+                    "{total} \u{00D7} {width} B elements  \u{00B7}  {} decoded  \u{00B7}  value not established",
                     bytes.len() / (*width).max(1) as usize
                 ),
                 !bytes.is_empty(),
             ),
             Content::ArrayHeaders {
                 code,
-                evidence,
                 total,
                 headers,
             } => (
                 format!("block {}  \u{00B7}  array headers", block.index),
                 format!(
-                    "type 0x{code:04X} ({})  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
-                    evidence.name(),
+                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
                     headers.len()
                 ),
                 !headers.is_empty(),
@@ -780,14 +763,12 @@ impl<'a> Walker<'a> {
             Content::Elements {
                 code,
                 width,
-                evidence,
                 total,
                 entries,
             } => (
                 "elements",
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B ({})  \u{00B7}  {} decoded",
-                    evidence.name(),
+                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B  \u{00B7}  {} decoded",
                     entries.len()
                 ),
             ),
@@ -795,27 +776,23 @@ impl<'a> Walker<'a> {
             Content::Words {
                 code,
                 width,
-                evidence,
                 total,
                 bytes,
             } => (
                 "elements",
                 format!(
-                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B ({})  \u{00B7}  {} decoded  \u{00B7}  value not established",
-                    evidence.name(),
+                    "type 0x{code:04X}  \u{00B7}  {total} \u{00D7} {width} B  \u{00B7}  {} decoded  \u{00B7}  value not established",
                     bytes.len() / (*width).max(1) as usize
                 ),
             ),
             Content::ArrayHeaders {
                 code,
-                evidence,
                 total,
                 headers,
             } => (
                 "array headers",
                 format!(
-                    "type 0x{code:04X} ({})  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
-                    evidence.name(),
+                    "type 0x{code:04X}  \u{00B7}  {total} headers  \u{00B7}  {} decoded",
                     headers.len()
                 ),
             ),

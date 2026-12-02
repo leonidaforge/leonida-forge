@@ -302,7 +302,6 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
         elements: Ok(ArrayElements::Kept {
             code: 0x4d,
             width: 4,
-            evidence: lforge_rage9::psin::pso::WidthEvidence::Divisor,
             bytes: vec![0; 8],
         }),
     });
@@ -322,7 +321,11 @@ fn a_kept_array_and_an_empty_array_are_rows_of_their_own() {
     assert!(kept.detail.contains("0x004D"), "{}", kept.detail);
     assert!(kept.detail.contains("4 B"), "{}", kept.detail);
     assert!(kept.detail.contains("2 elements kept"), "{}", kept.detail);
-    assert!(kept.detail.contains("divisor"), "{}", kept.detail);
+    assert!(
+        kept.detail.contains("value not established"),
+        "{}",
+        kept.detail
+    );
     assert_eq!(kept.tone, Tone::Warning);
     let empty = tree
         .rows
@@ -1059,7 +1062,7 @@ fn an_ambiguous_hash_names_no_spelling_and_gives_its_count() {
 }
 
 #[test]
-fn a_verified_identity_is_marked_apart_from_a_candidate() {
+fn an_adjudicated_identity_is_shown_without_a_marker() {
     let hash = lforge_rage9::schema::identifier_hash(b"fRainbow");
     let mut catalog = Catalog::new();
     assert!(catalog.insert_adjudicated(
@@ -1073,7 +1076,8 @@ fn a_verified_identity_is_marked_apart_from_a_candidate() {
         .iter()
         .find(|row| row.label.starts_with(&format!("0x{hash:08X}")))
         .expect("the field row");
-    assert!(row.label.contains("fRainbow (verified)"), "{}", row.label);
+    assert!(row.label.contains("fRainbow"), "{}", row.label);
+    assert!(!row.label.contains("verified"), "{}", row.label);
 
     let candidates = names("fRainbow\n");
     let tree = build(&document_named(hash), &candidates);
@@ -1180,7 +1184,6 @@ fn an_opaque_value_and_a_wide_bitset_are_rows() {
         upper: 0,
         auxiliary: 0,
         width: 4,
-        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
         raw: vec![0x50, 0, 0, 0],
     };
     records[0].fields[1].value = Value::Bitset(lforge_rage9::psin::pso::Bitset {
@@ -1197,11 +1200,7 @@ fn an_opaque_value_and_a_wide_bitset_are_rows() {
         .find(|row| row.detail.contains("opaque"))
         .expect("the opaque row");
     assert!(opaque.detail.contains("0x0014"), "{}", opaque.detail);
-    assert!(
-        opaque.detail.contains("4 B (population)"),
-        "{}",
-        opaque.detail
-    );
+    assert!(opaque.detail.contains("4 B"), "{}", opaque.detail);
     assert_eq!(opaque.tone, Tone::Warning);
     let bitset = tree
         .rows
@@ -1225,7 +1224,6 @@ fn a_sixteen_byte_opaque_value_copies_every_byte() {
         upper: 0,
         auxiliary: 0,
         width: 16,
-        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
         raw: (0u8..16).collect(),
     };
     let tree = build(&document, &Catalog::new());
@@ -1250,7 +1248,6 @@ fn a_qualified_type_word_is_shown_whole() {
         upper: 1,
         auxiliary: 0,
         width: 8,
-        evidence: lforge_rage9::psin::pso::WidthEvidence::Population,
         raw: vec![1, 2, 3, 4, 5, 6, 7, 8],
     };
     let tree = build(&document, &Catalog::new());
