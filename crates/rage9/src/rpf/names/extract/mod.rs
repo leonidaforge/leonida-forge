@@ -128,26 +128,7 @@ pub struct Candidate {
     pub origin: Origin,
 }
 
-/// How strongly the bytes identify a value as a stored key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Confidence {
-    /// The value was read from a field a format defines as a name key.
-    Stored,
-    /// The value has a key's width and a field name or prefix that suggests
-    /// one, but the format does not define the field.
-    Candidate,
-}
-
-impl Confidence {
-    pub fn name(self) -> &'static str {
-        match self {
-            Confidence::Stored => "stored",
-            Confidence::Candidate => "candidate",
-        }
-    }
-}
-
-/// A value the evidence identifies as a key.
+/// A value the scanner identifies as a key.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HashCandidate {
     pub key: Key,
@@ -155,7 +136,6 @@ pub struct HashCandidate {
     pub method: &'static str,
     /// The containing field, property or attribute, when there is one.
     pub field: Option<String>,
-    pub confidence: Confidence,
 }
 
 /// A payload's candidates and what the extraction could not do.
@@ -739,7 +719,6 @@ pub fn hash_literal(text: &str, field: Option<&str>) -> Option<HashCandidate> {
         key,
         method: if prefixed { "hex_literal" } else { "hex_field" },
         field: field.map(str::to_string),
-        confidence: Confidence::Candidate,
     })
 }
 
@@ -900,7 +879,6 @@ fn json_number_hash(number: &serde_json::Number, field: Option<&str>) -> Option<
         key,
         method: "json_number",
         field: Some(hint),
-        confidence: Confidence::Candidate,
     })
 }
 

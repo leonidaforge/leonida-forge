@@ -184,7 +184,7 @@ fn a_text_that_does_not_reproduce_its_key_is_not_written() {
 }
 
 #[test]
-fn a_version_six_file_never_claims_the_evidence_extension() {
+fn a_version_six_file_has_no_fourth_record_field() {
     let key = Key::Hash64(hash64(b"levels/props/a"));
     let table = Lut::stems(
         Class::Hash64,
@@ -193,12 +193,9 @@ fn a_version_six_file_never_claims_the_evidence_extension() {
     .unwrap();
     let text = table.to_text();
     assert!(text.starts_with(&declarations("hash64")), "{text}");
-    // A version 6 record has three fields, so there is no fourth to read as
-    // evidence and none is claimed.
     for line in text.lines().skip(3) {
         assert_eq!(line.split('\t').count(), 3, "{line}");
     }
-    assert!(table.stated_evidence().is_empty());
 }
 
 #[test]
