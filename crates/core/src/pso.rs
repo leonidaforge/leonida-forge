@@ -533,7 +533,7 @@ pub(crate) fn named(names: &Catalog, hash: u32) -> Json {
         } => {
             let mut value = json!({
                 "status": if alternatives == 0 { "unique" } else { "ambiguous" },
-                "name": if alternatives == 0 { Some(candidate.text.as_str()) } else { None },
+                "name": if alternatives == 0 { Some(candidate.text.as_ref()) } else { None },
                 "candidates": alternatives + 1,
             });
             if alternatives > 0 {
@@ -550,7 +550,7 @@ pub(crate) fn named(names: &Catalog, hash: u32) -> Json {
         }
         NameResolution::Ambiguous(candidates) => json!({
             "status": "ambiguous",
-            "names": candidates.iter().map(|candidate| candidate.text.as_str()).collect::<Vec<&str>>(),
+            "names": candidates.iter().map(|candidate| candidate.text.as_ref()).collect::<Vec<&str>>(),
             "candidates": candidates.iter().map(candidate_json).collect::<Vec<Json>>(),
         }),
     }

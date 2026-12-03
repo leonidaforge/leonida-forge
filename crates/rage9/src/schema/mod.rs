@@ -19,11 +19,13 @@
 
 pub mod catalog;
 pub mod hash;
+pub mod index;
 pub mod inventory;
 
 pub use catalog::{
-    Candidate, Catalog, CatalogError, CategoryCoverage, Contribution, Coverage, Resolution, Source,
-    Status, Tally,
+    Candidate, Candidates, Catalog, CatalogError, CategoryCoverage, Contribution, Coverage,
+    Resolution, Source, Status, Tally,
 };
 pub use hash::{Domain, identifier_hash};
+pub use index::{DerivedNames, NameIndex};
 pub use inventory::{Category, Identifier, Inventory, Resource};

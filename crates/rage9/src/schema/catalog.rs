@@ -20,17 +20,31 @@
 //! Several candidates for one hash are kept, never resolved by picking the
 //! first. Each candidate keeps the sources that offered it and its original
 //! spelling, including case.
+//!
+//! A catalog is derived from name tables in one of two shapes. The exhaustive
+//! shape ([`Catalog::from_table`]) indexes every name, component and stem as an
+//! owned candidate; the debug builder and the differential tests use it. The
+//! other ([`Catalog::from_derived`]) reads a shared, immutable
+//! [`NameIndex`](super::index::NameIndex) over the built-in tables and keeps no
+//! copy of their text; a candidate is materialized when its hash is first asked
+//! for and shared after that. Both answer the same questions with the same
+//! candidates in the same order.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
+use std::ops::Deref;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
 use crate::rpf::names::StringTable;
 use crate::rpf::names::table::is_checked_name;
 
 use super::hash::identifier_hash;
+use super::index::DerivedNames;
 use super::inventory::{Category, Inventory};
 
 /// The only supported format version of a schema name file.
@@ -119,7 +133,7 @@ impl fmt::Display for Source {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// The text exactly as the source spelled it.
-    pub text: String,
+    pub text: Cow<'static, str>,
     /// Every source that offered this text, in [`Source::ALL`] order.
     pub sources: Vec<Source>,
     /// The stated basis of an adjudicated identity, if this text has one.
@@ -167,22 +181,53 @@ impl Status {
     }
 }
 
+/// The candidates one hash has, materialized once and shared.
+///
+/// A catalog over the built-in tables reads ranges out of an index instead of
+/// holding candidate objects, so the texts for a hash are built the first time
+/// it is asked for. The handle keeps them alive for as long as a caller needs
+/// them and lets a second reader share the same materialization. It derefs to
+/// the candidates, so it reads like the slice it replaced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Candidates(Arc<[Candidate]>);
+
+impl Candidates {
+    fn new(candidates: Vec<Candidate>) -> Self {
+        Self(candidates.into())
+    }
+
+    /// Whether both handles are the same materialization.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Deref for Candidates {
+    type Target = [Candidate];
+
+    fn deref(&self) -> &[Candidate] {
+        &self.0
+    }
+}
+
 /// The candidates a catalog holds for one hash.
 ///
 /// `Verified` reports how many other texts also reproduce the hash, so an
-/// established identity never hides a competing preimage.
+/// established identity never hides a competing preimage. A unique or verified
+/// answer carries its one candidate by value; the shared multi-candidate case
+/// carries [`Candidates`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Resolution<'a> {
+pub enum Resolution {
     Unresolved,
-    Unique(&'a Candidate),
-    Ambiguous(&'a [Candidate]),
+    Unique(Candidate),
+    Ambiguous(Candidates),
     Verified {
-        candidate: &'a Candidate,
+        candidate: Candidate,
         alternatives: usize,
     },
 }
 
-impl Resolution<'_> {
+impl Resolution {
     pub fn status(&self) -> Status {
         match self {
             Resolution::Unresolved => Status::Unresolved,
@@ -245,13 +290,96 @@ pub fn is_catalog(bytes: &[u8]) -> bool {
 }
 
 /// Candidate names for metadata identifiers.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// The layers are read in order: direct candidates first, then each derived
+/// index. A merge appends a layer, which is what keeps the precedence and the
+/// candidate order of the table a catalog came from.
+#[derive(Default)]
 pub struct Catalog {
-    by_hash: BTreeMap<u32, Vec<Candidate>>,
+    layers: Vec<Layer>,
     /// Texts each source offered, whether or not they matched anything.
     scanned: BTreeMap<Source, u64>,
-    truncated: bool,
+    truncated: AtomicBool,
+    /// Candidates materialized per hash. Only a catalog with an indexed layer
+    /// fills it; every other catalog answers from its own map.
+    cache: RwLock<HashMap<u32, Candidates>>,
 }
+
+enum Layer {
+    /// Candidates held directly: every insert, parsed file and local table.
+    Owned(BTreeMap<u32, Vec<Candidate>>),
+    /// A read-only index over an immutable table.
+    Derived(DerivedNames),
+}
+
+impl Layer {
+    fn candidates(&self) -> usize {
+        match self {
+            Layer::Owned(map) => map.values().map(Vec::len).sum(),
+            Layer::Derived(names) => names.index().candidates(),
+        }
+    }
+}
+
+impl Clone for Layer {
+    fn clone(&self) -> Self {
+        match self {
+            Layer::Owned(map) => Layer::Owned(map.clone()),
+            Layer::Derived(names) => Layer::Derived(*names),
+        }
+    }
+}
+
+impl PartialEq for Layer {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Layer::Owned(left), Layer::Owned(right)) => left == right,
+            (Layer::Derived(left), Layer::Derived(right)) => left.same(right),
+            _ => false,
+        }
+    }
+}
+
+impl fmt::Debug for Layer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Layer::Owned(map) => f.debug_struct("Owned").field("hashes", &map.len()).finish(),
+            Layer::Derived(names) => names.fmt(f),
+        }
+    }
+}
+
+impl Clone for Catalog {
+    fn clone(&self) -> Self {
+        // The materialized candidates belong to the shape, not to the clone;
+        // the clone fills its own when a hash is asked for.
+        Self {
+            layers: self.layers.clone(),
+            scanned: self.scanned.clone(),
+            truncated: AtomicBool::new(self.truncated()),
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+}
+
+impl fmt::Debug for Catalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Catalog")
+            .field("layers", &self.layers)
+            .field("truncated", &self.truncated())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Catalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.layers == other.layers
+            && self.scanned == other.scanned
+            && self.truncated() == other.truncated()
+    }
+}
+
+impl Eq for Catalog {}
 
 /// The basis an adjudicated candidate keeps. Any other source has none, and an
 /// empty or control-bearing basis is refused, so `verified` cannot be reached
@@ -269,7 +397,12 @@ fn basis_of(source: Source, basis: Option<&str>) -> Option<String> {
 /// Adds one candidate text. `false` means the hash already holds
 /// [`MAX_CANDIDATES_PER_HASH`] distinct texts and this one was dropped, so the
 /// caller can report an incomplete catalog rather than call the hash unique.
-fn add(candidates: &mut Vec<Candidate>, text: &str, source: Source, basis: Option<&str>) -> bool {
+fn add(
+    candidates: &mut Vec<Candidate>,
+    text: Cow<'static, str>,
+    source: Source,
+    basis: Option<&str>,
+) -> bool {
     let basis = basis_of(source, basis);
     if let Some(existing) = candidates.iter_mut().find(|entry| entry.text == text) {
         if !existing.sources.contains(&source) {
@@ -287,11 +420,29 @@ fn add(candidates: &mut Vec<Candidate>, text: &str, source: Source, basis: Optio
         return false;
     }
     candidates.push(Candidate {
-        text: text.to_string(),
+        text,
         sources: vec![source],
         basis,
     });
     true
+}
+
+/// How well a slice of candidates names its hash, without materializing
+/// anything else.
+fn status_of(candidates: &[Candidate]) -> Status {
+    if candidates.is_empty() {
+        return Status::Unresolved;
+    }
+    let mut verified = candidates.iter().filter(|entry| entry.verified());
+    match (verified.next(), verified.next()) {
+        // One established identity; any competing preimage is counted so it is
+        // never lost.
+        (Some(_), None) => Status::Verified,
+        // Two different adjudications for one hash disagree; neither wins.
+        (Some(_), Some(_)) => Status::Ambiguous,
+        (None, _) if candidates.len() == 1 => Status::Unique,
+        (None, _) => Status::Ambiguous,
+    }
 }
 
 impl Catalog {
@@ -303,6 +454,9 @@ impl Catalog {
     /// and each component's stem. This is the same derivation the archive
     /// commands use, so a table of archive paths can still name a field such as
     /// `fMass`.
+    ///
+    /// The candidates are owned. For the shared built-in tables,
+    /// [`Catalog::from_derived`] derives the same catalog without copying it.
     pub fn from_table(table: &StringTable) -> Self {
         let mut catalog = Self::new();
         for entry in table.entries() {
@@ -314,23 +468,110 @@ impl Catalog {
         catalog
     }
 
+    /// The catalog [`Catalog::from_table`] derives, read from an index over the
+    /// same table instead of copied out of it.
+    pub fn from_derived(names: DerivedNames) -> Self {
+        Self {
+            layers: vec![Layer::Derived(names)],
+            ..Self::default()
+        }
+    }
+
     /// Whether a read limit cut the catalog short.
     pub fn truncated(&self) -> bool {
-        self.truncated
+        self.truncated.load(Ordering::Relaxed)
+            || self.layers.iter().any(|layer| match layer {
+                Layer::Owned(_) => false,
+                Layer::Derived(names) => names.index().truncated(),
+            })
     }
 
     /// The distinct hashes with at least one candidate.
+    ///
+    /// Each layer applies [`MAX_HASHES`] when it is built. A merged catalog
+    /// counts the union of its layers rather than applying one budget across
+    /// them, which differs from the owned derivation only for a corpus larger
+    /// than the budget itself.
     pub fn len(&self) -> usize {
-        self.by_hash.len()
+        match self.layers.as_slice() {
+            [] => 0,
+            [Layer::Owned(map)] => map.len(),
+            [Layer::Derived(names)] => names.index().len(),
+            layers => {
+                let mut hashes: BTreeSet<u32> = BTreeSet::new();
+                let mut derived: Vec<&super::index::NameIndex> = Vec::new();
+                for layer in layers {
+                    match layer {
+                        Layer::Owned(map) => {
+                            hashes.extend(map.keys().copied());
+                        }
+                        Layer::Derived(names) => derived.push(names.index()),
+                    }
+                }
+                match derived.as_slice() {
+                    [] => hashes.len(),
+                    [index] => {
+                        hashes.len()
+                            + index
+                                .hashes()
+                                .iter()
+                                .filter(|hash| !hashes.contains(hash))
+                                .count()
+                    }
+                    indexes => {
+                        for index in indexes {
+                            hashes.extend(index.hashes().iter().copied());
+                        }
+                        hashes.len()
+                    }
+                }
+            }
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_hash.is_empty()
+        self.layers.iter().all(|layer| match layer {
+            Layer::Owned(map) => map.is_empty(),
+            Layer::Derived(names) => names.index().is_empty(),
+        })
     }
 
-    /// The candidate texts held, over every hash.
+    /// The candidate texts held, over every hash. A text two layers share is
+    /// counted once.
     pub fn candidates(&self) -> usize {
-        self.by_hash.values().map(Vec::len).sum()
+        match self.layers.as_slice() {
+            [] => 0,
+            [layer] => layer.candidates(),
+            layers => {
+                let derived: usize = layers
+                    .iter()
+                    .filter_map(|layer| match layer {
+                        Layer::Derived(names) => Some(names.index().candidates()),
+                        Layer::Owned(_) => None,
+                    })
+                    .sum();
+                let mut owned: BTreeSet<u32> = BTreeSet::new();
+                for layer in layers {
+                    if let Layer::Owned(map) = layer {
+                        owned.extend(map.keys().copied());
+                    }
+                }
+                let shared: usize = owned
+                    .iter()
+                    .map(|hash| {
+                        layers
+                            .iter()
+                            .filter_map(|layer| match layer {
+                                Layer::Derived(names) => Some(names.index().count(*hash)),
+                                Layer::Owned(_) => None,
+                            })
+                            .sum::<usize>()
+                    })
+                    .sum();
+                let merged: usize = owned.iter().map(|hash| self.lookup(*hash).len()).sum();
+                derived + merged - shared
+            }
+        }
     }
 
     /// The texts one source offered, matched or not.
@@ -383,7 +624,7 @@ impl Catalog {
             return None;
         }
         let hash = identifier_hash(text.as_bytes());
-        self.store(hash, text, source, None);
+        self.store(hash, Cow::Owned(text.to_string()), source, None);
         Some(hash)
     }
 
@@ -396,7 +637,7 @@ impl Catalog {
         if !inventory.contains(hash) {
             return None;
         }
-        self.store(hash, text, source, None);
+        self.store(hash, Cow::Owned(text.to_string()), source, None);
         Some(hash)
     }
 
@@ -404,16 +645,45 @@ impl Catalog {
     /// hash-count bound applies to all of them and a dropped candidate is
     /// reported instead of silently changing a hash's state. `false` means the
     /// candidate was dropped.
-    fn store(&mut self, hash: u32, text: &str, source: Source, basis: Option<&str>) -> bool {
-        if !self.by_hash.contains_key(&hash) && self.by_hash.len() >= MAX_HASHES {
-            self.truncated = true;
+    fn store(
+        &mut self,
+        hash: u32,
+        text: Cow<'static, str>,
+        source: Source,
+        basis: Option<&str>,
+    ) -> bool {
+        let map = self.direct();
+        if !map.contains_key(&hash) && map.len() >= MAX_HASHES {
+            self.truncated.store(true, Ordering::Relaxed);
             return false;
         }
-        if !add(self.by_hash.entry(hash).or_default(), text, source, basis) {
-            self.truncated = true;
+        if !add(map.entry(hash).or_default(), text, source, basis) {
+            self.truncated.store(true, Ordering::Relaxed);
             return false;
         }
         true
+    }
+
+    /// The layer an insert appends to, created when the last layer is not a
+    /// direct one. An insert therefore keeps the precedence it has always had:
+    /// it lands after everything the catalog already held.
+    fn direct(&mut self) -> &mut BTreeMap<u32, Vec<Candidate>> {
+        self.invalidate();
+        if !matches!(self.layers.last(), Some(Layer::Owned(_))) {
+            self.layers.push(Layer::Owned(BTreeMap::new()));
+        }
+        match self.layers.last_mut() {
+            Some(Layer::Owned(map)) => map,
+            _ => unreachable!("an owned layer was just ensured"),
+        }
+    }
+
+    /// Drops the materialized candidates, which a change to the layers
+    /// invalidates.
+    fn invalidate(&mut self) {
+        if let Ok(cache) = self.cache.get_mut() {
+            cache.clear();
+        }
     }
 
     /// States that `text` is the identifier `hash` names, for the stated
@@ -428,51 +698,149 @@ impl Catalog {
         if !is_checked_name(text) {
             return false;
         }
-        self.store(hash, text, Source::Adjudicated, Some(basis))
+        self.store(
+            hash,
+            Cow::Owned(text.to_string()),
+            Source::Adjudicated,
+            Some(basis),
+        )
     }
 
-    /// Adds every candidate `other` holds. Duplicate texts keep both sources.
+    /// Adds every candidate `other` holds, after everything this catalog
+    /// already has. Duplicate texts keep both sources.
     pub fn merge(&mut self, other: Catalog) {
-        for (hash, candidates) in other.by_hash {
-            for candidate in candidates {
-                for source in &candidate.sources {
-                    self.store(hash, &candidate.text, *source, candidate.basis.as_deref());
-                }
-            }
+        if other.truncated() {
+            self.truncated.store(true, Ordering::Relaxed);
         }
-        for (source, texts) in other.scanned {
+        let Catalog {
+            layers, scanned, ..
+        } = other;
+        self.layers.extend(layers);
+        for (source, texts) in scanned {
             *self.scanned.entry(source).or_default() += texts;
         }
-        self.truncated |= other.truncated;
+        self.invalidate();
     }
 
     /// Drops every candidate whose hash the inventory does not hold, so a
     /// catalog built without an inventory filter stays as small as the corpus
     /// needs.
     pub fn retain(&mut self, inventory: &Inventory) -> usize {
-        let before = self.by_hash.len();
-        self.by_hash.retain(|hash, _| inventory.contains(*hash));
-        before - self.by_hash.len()
+        let before = self.len();
+        let mut kept: BTreeMap<u32, Vec<Candidate>> = BTreeMap::new();
+        for hash in self.identifiers() {
+            if !inventory.contains(hash) {
+                continue;
+            }
+            let candidates = self.lookup(hash);
+            if !candidates.is_empty() {
+                kept.insert(hash, candidates.to_vec());
+            }
+        }
+        self.layers = if kept.is_empty() {
+            Vec::new()
+        } else {
+            vec![Layer::Owned(kept)]
+        };
+        self.invalidate();
+        before - self.len()
     }
 
     /// The distinct hashes with at least one candidate, in hash order.
-    pub fn identifiers(&self) -> impl Iterator<Item = u32> + '_ {
-        self.by_hash.keys().copied()
+    pub fn identifiers(&self) -> std::vec::IntoIter<u32> {
+        let mut hashes: Vec<u32> = Vec::new();
+        match self.layers.as_slice() {
+            [] => {}
+            [Layer::Owned(map)] => hashes.extend(map.keys().copied()),
+            [Layer::Derived(names)] => hashes.extend_from_slice(names.index().hashes()),
+            layers => {
+                for layer in layers {
+                    match layer {
+                        Layer::Owned(map) => hashes.extend(map.keys().copied()),
+                        Layer::Derived(names) => {
+                            hashes.extend_from_slice(names.index().hashes());
+                        }
+                    }
+                }
+                hashes.sort_unstable();
+                hashes.dedup();
+            }
+        }
+        hashes.into_iter()
     }
 
     /// The candidates for a hash, in insertion order.
-    pub fn lookup(&self, hash: u32) -> &[Candidate] {
-        self.by_hash.get(&hash).map_or(&[], Vec::as_slice)
+    ///
+    /// An indexed layer stores ranges into its table, so the candidates are
+    /// built the first time this hash is asked for and shared after that.
+    pub fn lookup(&self, hash: u32) -> Candidates {
+        if let Ok(cache) = self.cache.read()
+            && let Some(candidates) = cache.get(&hash)
+        {
+            return candidates.clone();
+        }
+        let built = Candidates::new(self.materialize(hash));
+        if self.has_index()
+            && let Ok(mut cache) = self.cache.write()
+        {
+            cache.insert(hash, built.clone());
+        }
+        built
+    }
+
+    /// Whether any layer reads an index instead of holding candidates.
+    fn has_index(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|layer| matches!(layer, Layer::Derived(_)))
+    }
+
+    /// Reads every layer in order and answers with the candidates for `hash`.
+    fn materialize(&self, hash: u32) -> Vec<Candidate> {
+        let mut out: Vec<Candidate> = Vec::new();
+        let mut dropped = false;
+        for layer in &self.layers {
+            match layer {
+                Layer::Owned(map) => {
+                    let Some(candidates) = map.get(&hash) else {
+                        continue;
+                    };
+                    for candidate in candidates {
+                        for source in &candidate.sources {
+                            if !add(
+                                &mut out,
+                                candidate.text.clone(),
+                                *source,
+                                candidate.basis.as_deref(),
+                            ) {
+                                dropped = true;
+                            }
+                        }
+                    }
+                }
+                Layer::Derived(names) => {
+                    for text in names.index().texts(names.table(), hash) {
+                        if !add(&mut out, text, Source::Dictionary, None) {
+                            dropped = true;
+                        }
+                    }
+                }
+            }
+        }
+        if dropped {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+        out
     }
 
     /// How well a hash is named.
     pub fn status(&self, hash: u32) -> Status {
-        self.resolve(hash).status()
+        status_of(&self.lookup(hash))
     }
 
     /// Whether any candidate reproduces the hash, verified or not.
     pub fn resolves(&self, hash: u32) -> bool {
-        self.by_hash.contains_key(&hash)
+        !self.lookup(hash).is_empty()
     }
 
     /// How many of the hashes this catalog names fall in each state. The
@@ -480,39 +848,96 @@ impl Catalog {
     pub fn status_counts(&self) -> BTreeMap<Status, usize> {
         let mut counts: BTreeMap<Status, usize> =
             Status::ALL.into_iter().map(|status| (status, 0)).collect();
-        for hash in self.by_hash.keys() {
-            *counts.entry(self.status(*hash)).or_default() += 1;
+        match self.layers.as_slice() {
+            [] => {}
+            [Layer::Owned(map)] => {
+                for candidates in map.values() {
+                    *counts.entry(status_of(candidates)).or_default() += 1;
+                }
+            }
+            [Layer::Derived(names)] => {
+                let ambiguous = names.index().ambiguous();
+                *counts.entry(Status::Unique).or_default() += names.index().len() - ambiguous;
+                *counts.entry(Status::Ambiguous).or_default() += ambiguous;
+            }
+            layers => {
+                let derived: Vec<&DerivedNames> = layers
+                    .iter()
+                    .filter_map(|layer| match layer {
+                        Layer::Derived(names) => Some(names),
+                        Layer::Owned(_) => None,
+                    })
+                    .collect();
+                let mut direct: BTreeSet<u32> = BTreeSet::new();
+                for layer in layers {
+                    if let Layer::Owned(map) = layer {
+                        direct.extend(map.keys().copied());
+                    }
+                }
+                // More than one index would make the overlap expensive to
+                // settle without resolving every hash. No caller builds that.
+                if derived.len() > 1 {
+                    for hash in self.identifiers() {
+                        *counts.entry(self.status(hash)).or_default() += 1;
+                    }
+                    return counts;
+                }
+                if let Some(names) = derived.first() {
+                    let ambiguous = names.index().ambiguous();
+                    *counts.entry(Status::Unique).or_default() += names.index().len() - ambiguous;
+                    *counts.entry(Status::Ambiguous).or_default() += ambiguous;
+                    // The index already counted the hashes a direct layer also
+                    // names; take those back before resolving them.
+                    for hash in &direct {
+                        match names.index().count(*hash) {
+                            0 => {}
+                            1 => *counts.entry(Status::Unique).or_default() -= 1,
+                            _ => *counts.entry(Status::Ambiguous).or_default() -= 1,
+                        }
+                    }
+                }
+                for hash in &direct {
+                    *counts.entry(self.status(*hash)).or_default() += 1;
+                }
+            }
         }
         counts
     }
 
     /// The candidates for a hash, with the state they establish.
-    pub fn resolve(&self, hash: u32) -> Resolution<'_> {
+    pub fn resolve(&self, hash: u32) -> Resolution {
         let candidates = self.lookup(hash);
-        if candidates.is_empty() {
-            return Resolution::Unresolved;
-        }
-        let mut verified = candidates.iter().filter(|entry| entry.verified());
-        match (verified.next(), verified.next()) {
-            // One established identity; any competing preimage is counted so it
-            // is never lost.
-            (Some(candidate), None) => Resolution::Verified {
-                candidate,
-                alternatives: candidates.len() - 1,
-            },
-            // Two different adjudications for one hash disagree; neither wins.
-            (Some(_), Some(_)) => Resolution::Ambiguous(candidates),
-            (None, _) if candidates.len() == 1 => Resolution::Unique(&candidates[0]),
-            (None, _) => Resolution::Ambiguous(candidates),
+        match status_of(&candidates) {
+            Status::Unresolved => Resolution::Unresolved,
+            Status::Unique => Resolution::Unique(candidates[0].clone()),
+            Status::Ambiguous => Resolution::Ambiguous(candidates),
+            Status::Verified => {
+                let candidate = candidates
+                    .iter()
+                    .find(|entry| entry.verified())
+                    .expect("the status says one candidate is verified");
+                Resolution::Verified {
+                    candidate: candidate.clone(),
+                    alternatives: candidates.len() - 1,
+                }
+            }
         }
     }
 
     /// The catalog as a schema name file: declarations, then one record per
     /// candidate, sorted by hash, then text, then source.
+    ///
+    /// This walks every hash, so a catalog over the built-in tables
+    /// materializes all of it. It is the debug builder's export, not a path a
+    /// document reader takes.
     pub fn to_text(&self) -> String {
+        let all: Vec<(u32, Candidates)> = self
+            .identifiers()
+            .map(|hash| (hash, self.lookup(hash)))
+            .collect();
         let mut records: Vec<(u32, &Candidate, Source)> = Vec::new();
-        for (hash, candidates) in &self.by_hash {
-            for candidate in candidates {
+        for (hash, candidates) in &all {
+            for candidate in candidates.iter() {
                 for source in &candidate.sources {
                     records.push((*hash, candidate, *source));
                 }
@@ -751,7 +1176,7 @@ impl Catalog {
             let primary_text: Vec<&str> = candidates
                 .iter()
                 .filter(|candidate| candidate.sources.contains(&primary))
-                .map(|candidate| candidate.text.as_str())
+                .map(|candidate| candidate.text.as_ref())
                 .collect();
             if let Some(entry) = contributions.get_mut(&primary) {
                 entry.first += 1;
@@ -760,7 +1185,7 @@ impl Catalog {
             for source in naming.iter().skip(1) {
                 let same = candidates.iter().any(|candidate| {
                     candidate.sources.contains(source)
-                        && primary_text.contains(&candidate.text.as_str())
+                        && primary_text.contains(&candidate.text.as_ref())
                 });
                 if let Some(entry) = contributions.get_mut(source) {
                     if same {
@@ -965,7 +1390,7 @@ mod tests {
             Resolution::Ambiguous(candidates) => {
                 let texts: Vec<&str> = candidates
                     .iter()
-                    .map(|candidate| candidate.text.as_str())
+                    .map(|candidate| candidate.text.as_ref())
                     .collect();
                 assert_eq!(texts, [first, second]);
             }
@@ -1074,13 +1499,39 @@ mod tests {
         for index in 0..MAX_CANDIDATES_PER_HASH {
             assert!(catalog.store(
                 hash,
-                &format!("alternative{index}"),
+                Cow::Owned(format!("alternative{index}")),
                 Source::Executable,
                 None
             ));
         }
         assert_eq!(catalog.lookup(hash).len(), MAX_CANDIDATES_PER_HASH);
         assert!(!catalog.insert_adjudicated(hash, "Position", "stated"));
+        assert!(catalog.truncated());
+    }
+
+    #[test]
+    fn an_indexed_layer_respects_the_candidate_cap() {
+        // The cap applies to the catalog, not to a layer, so a text the index
+        // offers for a hash a direct layer already filled is the one dropped.
+        let hash = 0x0c92_8991;
+        let mut local = Catalog::new();
+        for index in 0..MAX_CANDIDATES_PER_HASH {
+            assert!(local.store(
+                hash,
+                Cow::Owned(format!("alternative{index}")),
+                Source::Executable,
+                None
+            ));
+        }
+        assert_eq!(identifier_hash(b"Position"), hash);
+        let table: &'static StringTable =
+            Box::leak(Box::new(StringTable::parse(b"Position\n", false)));
+        let index: &'static crate::schema::index::NameIndex =
+            Box::leak(Box::new(crate::schema::index::NameIndex::build(table)));
+        let mut catalog =
+            Catalog::from_derived(crate::schema::index::DerivedNames::new(table, index));
+        catalog.merge(local);
+        assert_eq!(catalog.lookup(hash).len(), MAX_CANDIDATES_PER_HASH);
         assert!(catalog.truncated());
     }
 

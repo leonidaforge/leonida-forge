@@ -118,10 +118,9 @@ cargo test -p lforge-core --release --test resolver_real_archive -- --ignored
 An explicit run without those variables panics with the missing name. An
 ordinary run reports the test as ignored.
 
-## Known remaining cost
+## Metadata catalog
 
-`NameTables::catalog()` still builds the metadata catalog from every built-in
-name, every path component and every stem. It costs about 1.5–2 s and roughly
-0.4 GiB above the loaded table on this installation. That cost is a derived
-metadata index, not LUT loading; it is not changed here. A future change can
-precompute or borrow that index if a metadata viewer needs a cheaper first paint.
+`NameTables::catalog()` reads one shared index over the loaded table and
+materializes a candidate only when a hash is asked for. The index build and its
+retained memory are documented in
+[`metadata-names.md`](metadata-names.md#catalog-storage).

@@ -1770,7 +1770,7 @@ fn build(inventory: &Inventory, config: &BuildConfig) -> Result<(Catalog, BuildR
                 .filter(|hash| inventory.contains(*hash))
                 .collect::<Vec<u32>>()
             {
-                for candidate in seed.lookup(hash) {
+                for candidate in seed.lookup(hash).iter() {
                     // A seed keeps the provenance it states. Re-attributing it
                     // would credit one source with another's text.
                     for source in &candidate.sources {

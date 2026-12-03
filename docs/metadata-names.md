@@ -16,6 +16,7 @@ in [`metadata-pools.md`](metadata-pools.md).
 | ----- | ---- |
 | `crates/rage9/src/schema/hash.rs` | `Domain` (which hash a name is hashed for) and `identifier_hash`, the case-sensitive Jenkins one-at-a-time |
 | `crates/rage9/src/schema/inventory.rs` | `Inventory`: the identifiers a corpus of decoded documents stores, with category, occurrences, owners and resources |
+| `crates/rage9/src/schema/index.rs` | `NameIndex`: an immutable hash-to-text index over one name table, and `DerivedNames`, the table it belongs to |
 | `crates/rage9/src/schema/catalog.rs` | `Catalog`: candidate texts per hash, their sources, the four states and the coverage arithmetic |
 | `crates/rage9/src/psin/pso.rs` | `Field::auxiliary_kind`, so only a name-bearing word is collected |
 | `crates/core/src/pso.rs`, `crates/core/src/odrp.rs` | the JSON and XML views: a candidate beside the hash, never in place of it |
@@ -26,6 +27,75 @@ Nothing here replaces archive name resolution. `rpf::names` still owns entry
 paths, its LUTs and its resolver; the metadata side reuses `StringTable` for
 input, the shared access layer for opening archives, and adds a domain of its
 own.
+
+## Catalog storage
+
+`Catalog` answers which texts reproduce a hash in the metadata domain. Two
+shapes give the same answer:
+
+| Shape | Built by | Storage |
+| ----- | -------- | ------- |
+| owned | `Catalog::from_table`, `parse`, `insert*` | a `BTreeMap` of candidates |
+| indexed | `Catalog::from_derived` | one read-only layer over `NameIndex` |
+
+`NameIndex::build` walks a table once and stores a sorted record per candidate
+text: the 32-bit identifier hash and the entry position plus byte range of the
+text. The text stays in the table, so a built-in name is never copied. Each
+record is 20 bytes. The built-in tables produce 2,363,729 texts and 981,035
+stored candidates, about 23 MiB including the distinct-hash list.
+
+A catalog is a stack of layers, read in order:
+
+1. direct candidates: a local table, a parsed name file or an insert;
+2. the shared built-in index.
+
+`Catalog::merge` appends a layer. A metadata name file given to `--name-file`
+therefore adds its candidates after the built-in ones, and the candidate order
+inside one hash is what the two-table derivation produced.
+
+### Lifetime and ownership
+
+- The shared index is built from `Builtin::shared().table()` the first time a
+  catalog needs it and is stored next to that table in `core::access`. The
+  stored pair is checked against the table it was built from, so an index
+  cannot answer for a different table.
+- `DerivedNames` pairs the table and the index. `Catalog` holds a copy of the
+  pair, never a borrow of the table, so no lookup depends on a temporary table.
+- A local table is indexed into owned candidates when its catalog is built. Its
+  names never enter the shared index, so they cannot leak between archives.
+
+### Resolution on demand
+
+A lookup reads the index slice for one hash, takes those ranges from the table,
+joins them with any direct layer, drops a repeated text and keeps every source.
+The result is cached per catalog in a `RwLock<HashMap<u32, Candidates>>` and
+shared as an `Arc<[Candidate]>`. Two threads that ask for the same hash may both
+build it; one insert wins and both get equal sets. No lock is held while a table
+is read, so readers cannot deadlock.
+
+The candidate cap applies to the merged set, not to one layer, and a dropped
+candidate sets `truncated` as the owned derivation reports it. The hash budget
+is applied when an index is built, in table order, and when a direct layer is
+filled; a merged catalog counts the union of its layers. That differs from the
+owned derivation only for a corpus above 1,048,576 distinct metadata hashes,
+which the built-in tables are not.
+
+`len` and `status_counts` answer from the index counts without materializing
+anything. A hash a direct layer also names is resolved and recounted, so an
+overlay changes the state of a built-in hash correctly.
+
+### Maintenance
+
+- A change to what counts as a text (a full name, a component, a stem) changes
+  both `Catalog::from_table` and `NameIndex::build`.
+  `the_indexed_catalog_matches_the_owned_derivation` compares the two shapes
+  over a corpus with paths, stems, an empty component, a case pair and a 32-bit
+  collision.
+- The index is derived at run time and is not part of the binary artifact. The
+  artifact format and the canonical LUTs are unchanged.
+- The index holds entry positions, so it must be rebuilt whenever its table
+  changes. `Builtin` is immutable after construction; a different table needs
+  its own index.
 
 ## Domains
 

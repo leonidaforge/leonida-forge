@@ -15,6 +15,7 @@ use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_binary::Source;
@@ -177,15 +178,38 @@ impl NameTables {
 
     /// Every name both tables apply, local first, as a metadata name catalog.
     ///
-    /// This is the derivation `Catalog::from_table` already performed on the
-    /// merged table; it now reads each table once without building the merge.
+    /// The local table is indexed into owned candidates, because it is small
+    /// and belongs to this archive. The built-in tables are read through one
+    /// index of the process, built the first time a catalog needs it and shared
+    /// after that, so opening another document does not re-index a million
+    /// names or copy their text.
     pub fn catalog(&self) -> lforge_rage9::schema::Catalog {
+        let builtin = self.builtin();
         let mut catalog = lforge_rage9::schema::Catalog::from_table(&self.table);
-        catalog.merge(lforge_rage9::schema::Catalog::from_table(
-            self.builtin().table(),
-        ));
+        catalog.merge(lforge_rage9::schema::Catalog::from_derived(builtin_names(
+            builtin,
+        )));
         catalog
     }
+}
+
+/// The identifier index over the shared built-in tables, built once per
+/// process.
+///
+/// The pairing of a table and an index is what a derived layer reads, so the
+/// index is stored with the table it was built from. Every caller reaches the
+/// tables through [`Builtin::shared`], so there is one pair.
+fn builtin_names(builtin: &'static Builtin) -> lforge_rage9::schema::DerivedNames {
+    static INDEX: OnceLock<(&'static StringTable, lforge_rage9::schema::NameIndex)> =
+        OnceLock::new();
+    let table = builtin.table();
+    let (indexed, index) =
+        INDEX.get_or_init(|| (table, lforge_rage9::schema::NameIndex::build(table)));
+    debug_assert!(
+        std::ptr::eq(*indexed, table),
+        "the built-in index belongs to one table"
+    );
+    lforge_rage9::schema::DerivedNames::new(indexed, index)
 }
 
 fn sidecar_path(archive: &Path) -> PathBuf {
@@ -1623,5 +1647,21 @@ mod tests {
             std::ptr::eq(builtin, tables.builtin()),
             "the table is read once"
         );
+    }
+
+    #[test]
+    fn a_metadata_catalog_reads_one_shared_index() {
+        let first = load_name_tables(std::path::Path::new("none.rpf"), &[])
+            .expect("an archive with no local table");
+        let second = load_name_tables(std::path::Path::new("none.rpf"), &[])
+            .expect("an archive with no local table");
+        let left = first.catalog();
+        let right = second.catalog();
+        assert!(!left.is_empty(), "the built-in tables name something");
+        // Both catalogs read the same derived layer, so the second neither
+        // indexed the built-in tables nor copied their text.
+        assert_eq!(left, right);
+        let hash = left.identifiers().next().expect("a named hash");
+        assert_eq!(left.lookup(hash).to_vec(), right.lookup(hash).to_vec());
     }
 }
