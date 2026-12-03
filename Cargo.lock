@@ -2668,6 +2668,7 @@ dependencies = [
  "lforge-renderer",
  "lforge-scene",
  "lforge-texture",
+ "lforge-world",
  "roxmltree 0.21.2",
  "rusqlite",
  "serde",
@@ -2798,6 +2799,18 @@ dependencies = [
  "lforge-rage9",
  "log",
  "tempfile",
+]
+
+[[package]]
+name = "lforge-world"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "lforge-core",
+ "lforge-rage9",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

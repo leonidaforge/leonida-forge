@@ -79,6 +79,13 @@ impl CliError {
         }
     }
 
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: 2,
+        }
+    }
+
     pub fn partial(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),

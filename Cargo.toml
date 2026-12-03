@@ -12,6 +12,7 @@ members = [
     "crates/scene",
     "crates/text",
     "crates/texture",
+    "crates/world",
     "examples/animation-consumer",
     "examples/skinning-consumer",
 ]
@@ -34,6 +35,7 @@ lforge-rage9 = { path = "crates/rage9" }
 lforge-scene = { path = "crates/scene" }
 lforge-text = { path = "crates/text" }
 lforge-texture = { path = "crates/texture" }
+lforge-world = { path = "crates/world" }
 
 bcdec_rs = "0.2.1"
 bytemuck = { version = "1.25", features = ["derive"] }
