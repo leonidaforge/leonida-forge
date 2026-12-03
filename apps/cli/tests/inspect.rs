@@ -274,6 +274,18 @@ fn rbf0() -> Vec<u8> {
     bytes
 }
 
+fn rbf0_bound(extra: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; 16 * 1024 * 1024 + extra];
+    bytes[..4].copy_from_slice(b"RBF0");
+    bytes
+}
+
+fn gfx_bound(extra: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; 64 * 1024 * 1024 + extra];
+    bytes[..4].copy_from_slice(b"GFX\x2A");
+    bytes
+}
+
 #[test]
 fn binary_inspect_parses_an_rbf0_document() {
     let temp = tempfile::tempdir().unwrap();
@@ -387,23 +399,52 @@ fn binary_inspect_reports_an_rbf0_body_failure() {
 }
 
 #[test]
-fn binary_inspect_reports_a_limit_as_not_parsed() {
+fn public_inspect_reports_rbf0_bounds_and_not_parsed() {
     let temp = tempfile::tempdir().unwrap();
-    let mut bytes = b"RBF0".to_vec();
-    bytes.resize(16 * 1024 * 1024 + 1, 0);
-    let path = write(temp.path(), "large.bin", &bytes);
+    let exact = write(temp.path(), "rbf0-exact.bin", &rbf0_bound(0));
+    let output = inspect_row(&exact, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let document = json(&output);
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
+    assert_eq!(document["outcome"], "invalid");
+    assert_eq!(document["failure"]["stage"], "structure");
+    assert_eq!(document["structure"]["valid"], false);
 
-    let output = inspect_row(&path, &[]);
-    assert!(output.status.success(), "{}", common::stderr(&output));
+    let over = write(temp.path(), "rbf0-over.bin", &rbf0_bound(1));
+    let output = inspect_row(&over, &[]);
+    assert_eq!(output.status.code(), Some(0));
     let document = json(&output);
     assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
     assert_eq!(document["outcome"], "not_parsed");
     assert_eq!(document["failure"]["stage"], "limit");
     assert_eq!(document["structure"]["parsed"], false);
     assert!(document["structure"].get("valid").is_none());
+    assert_eq!(document["structure"]["limit"]["field"], "payload_bytes");
+    assert_eq!(
+        document["structure"]["limit"]["value"],
+        16 * 1024 * 1024u64 + 1
+    );
     assert_eq!(document["structure"]["limit"]["bound"], 16 * 1024 * 1024u64);
 
-    let listing = run(&["archive", "ls", path.to_str().unwrap(), "--json"]);
+    let debug = run(&[
+        "debug",
+        "archive",
+        "inspect",
+        over.to_str().unwrap(),
+        "--row",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(debug.status.code(), Some(1));
+    let document = json(&debug);
+    assert_eq!(document["schema"], "leonida-forge.format-inspection/4");
+    assert_eq!(document["outcome"], "not_parsed");
+    assert_eq!(document["failure_stage"], "limit");
+    assert_eq!(document["structure"]["parsed"], false);
+    assert!(document["structure"].get("valid").is_none());
+    assert_eq!(document["structure"]["limit"]["bound"], 16 * 1024 * 1024u64);
+
+    let listing = run(&["archive", "ls", over.to_str().unwrap(), "--json"]);
     let listing: Value = serde_json::from_slice(&listing.stdout).unwrap();
     let entry = listing["entries"][0]["path"].as_str().unwrap().to_string();
     let text = run(&["archive", "inspect", entry.as_str()]);
@@ -411,6 +452,53 @@ fn binary_inspect_reports_a_limit_as_not_parsed() {
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(stdout.contains("failure:"), "{stdout}");
     assert!(stdout.contains("at limit"), "{stdout}");
+}
+
+#[test]
+fn public_inspect_reports_gfx_bounds_and_not_parsed() {
+    let temp = tempfile::tempdir().unwrap();
+    let exact = write(temp.path(), "gfx-exact.bin", &gfx_bound(0));
+    let output = inspect_row(&exact, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let document = json(&output);
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
+    assert_eq!(document["outcome"], "invalid");
+    assert_eq!(document["failure"]["stage"], "header");
+    assert_eq!(document["structure"]["valid"], false);
+
+    let over = write(temp.path(), "gfx-over.bin", &gfx_bound(1));
+    let output = inspect_row(&over, &[]);
+    assert_eq!(output.status.code(), Some(0));
+    let document = json(&output);
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
+    assert_eq!(document["outcome"], "not_parsed");
+    assert_eq!(document["failure"]["stage"], "limit");
+    assert_eq!(document["structure"]["parsed"], false);
+    assert!(document["structure"].get("valid").is_none());
+    assert_eq!(document["structure"]["limit"]["field"], "payload_bytes");
+    assert_eq!(
+        document["structure"]["limit"]["value"],
+        64 * 1024 * 1024u64 + 1
+    );
+    assert_eq!(document["structure"]["limit"]["bound"], 64 * 1024 * 1024u64);
+
+    let debug = run(&[
+        "debug",
+        "archive",
+        "inspect",
+        over.to_str().unwrap(),
+        "--row",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(debug.status.code(), Some(1));
+    let document = json(&debug);
+    assert_eq!(document["schema"], "leonida-forge.format-inspection/4");
+    assert_eq!(document["outcome"], "not_parsed");
+    assert_eq!(document["failure_stage"], "limit");
+    assert_eq!(document["structure"]["parsed"], false);
+    assert!(document["structure"].get("valid").is_none());
+    assert_eq!(document["structure"]["limit"]["bound"], 64 * 1024 * 1024u64);
 }
 
 #[test]

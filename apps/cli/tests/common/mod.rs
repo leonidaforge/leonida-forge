@@ -333,6 +333,34 @@ fn assemble_inner(specs: &[Spec], companions: &[(Vec<u8>, u64)], selector: u8) -
     bytes
 }
 
+/// An archive whose rows all point at one payload. The payload base is larger
+/// than the default so a test can build thousands of rows without changing a
+/// production limit. Test-only fixture.
+pub fn assemble_shared_payload(rows: usize, payload: &[u8], type_id: u8) -> Vec<u8> {
+    const SHARED_PAYLOADS: usize = 0x40000;
+    let location = record_a(
+        payload.len().div_ceil(16) as u32,
+        (SHARED_PAYLOADS / 16) as u32,
+        payload.len() as u64,
+        0,
+        type_id,
+    );
+    let zero8 = [0u8; 8];
+    let zero1 = [0u8; 1];
+    let zero4 = [0u8; 4];
+    let columns = vec![
+        Column::new(keys::LOCATION_A, 16, &[&location[..]], &vec![Some(0); rows]),
+        Column::new(keys::CHUNK_TABLE, 8, &[&zero8[..]], &vec![None; rows]),
+        Column::new(keys::PAYLOAD_TRANSFORM, 1, &[&zero1[..]], &vec![None; rows]),
+        Column::new(keys::READ_SOURCE, 4, &[&zero4[..]], &vec![None; rows]),
+    ];
+    let mut bytes = Build::default().build(&columns);
+    assert!(bytes.len() <= SHARED_PAYLOADS);
+    bytes.resize(SHARED_PAYLOADS, 0);
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
 pub fn decode(bytes: &[u8]) -> Metadata {
     Stored::read(&mut Cursor::new(bytes), 1 << 20)
         .unwrap()

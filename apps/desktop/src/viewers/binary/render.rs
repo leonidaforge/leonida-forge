@@ -8,6 +8,7 @@ use gpui::{
 };
 use lforge_binary::{Endian, Utf8Preview};
 
+use super::format::NoticeKind;
 use super::{
     BinaryInspector, CloseWindow, CopyHex, Drag, Escape, Find, FindNext, FindPrevious, GoToOffset,
     Hash, KEY_CONTEXT, Menu, SearchMode, State,
@@ -956,13 +957,12 @@ impl BinaryInspector {
                             .child(div().flex_1().min_w_0().truncate().child(value.clone())),
                     );
                 }
-                if let Some(error) = &report.error {
-                    block = block.child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme::ERROR))
-                            .child(error.clone()),
-                    );
+                if let Some((kind, text)) = report.notice() {
+                    let color = match kind {
+                        NoticeKind::Error => theme::ERROR,
+                        NoticeKind::Limit => theme::TEXT_MUTED,
+                    };
+                    block = block.child(div().text_xs().text_color(rgb(color)).child(text));
                 }
                 block
             }))

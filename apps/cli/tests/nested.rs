@@ -8,7 +8,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Output;
 
-use common::{assemble, deflate, lforge, spec, stderr, write_archive, zip_entries};
+use common::{
+    assemble, assemble_shared_payload, deflate, lforge, spec, stderr, write_archive, zip_entries,
+};
 use serde_json::Value;
 use zip::write::SimpleFileOptions;
 
@@ -731,4 +733,178 @@ fn a_malformed_central_directory_is_reported() {
     ]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("ZIP"), "{}", stderr(&output));
+}
+
+#[test]
+fn traversal_text_names_the_count_each_command_uses() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut leaf = spec(&rbf0(10));
+    leaf.type_id = 1;
+    let child = assemble(&[leaf.clone()], &[]);
+    let root = assemble(&[leaf], &[]);
+    let root = write(temp.path(), "root.rpf", &root);
+
+    let text = |args: &[&str]| {
+        let output = lforge(args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let stdout = text(&[
+        "archive",
+        "search",
+        root.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "0",
+        "--type",
+        "1",
+    ]);
+    assert!(
+        stdout.contains("traversal:   complete (1 archive opened)"),
+        "{stdout}"
+    );
+
+    let stdout = text(&[
+        "archive",
+        "ls",
+        root.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+    ]);
+    assert!(
+        stdout.contains("traversal:   complete (0 nested archives opened)"),
+        "{stdout}"
+    );
+
+    for (rows, ls_line, search_line) in [
+        (1, "1 nested archive opened", "2 archives opened"),
+        (2, "2 nested archives opened", "3 archives opened"),
+    ] {
+        let outer = assemble_shared_payload(rows, &child, 0);
+        let path = write(temp.path(), &format!("outer-{rows}.rpf"), &outer);
+        let stdout = text(&[
+            "archive",
+            "ls",
+            path.to_str().unwrap(),
+            "--recursive",
+            "--depth",
+            "1",
+        ]);
+        assert!(
+            stdout.contains(&format!("traversal:   complete ({ls_line})")),
+            "{stdout}"
+        );
+        let stdout = text(&[
+            "archive",
+            "search",
+            path.to_str().unwrap(),
+            "--recursive",
+            "--depth",
+            "1",
+            "--type",
+            "1",
+        ]);
+        assert!(
+            stdout.contains(&format!("traversal:   complete ({search_line})")),
+            "{stdout}"
+        );
+    }
+}
+
+#[test]
+fn traversal_limit_is_independent_from_output_completeness() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut leaf = spec(&rbf0(12));
+    leaf.type_id = 1;
+    let child = assemble(&[leaf], &[]);
+    let over = assemble_shared_payload(4097, &child, 0);
+    let path = write(temp.path(), "over.rpf", &over);
+
+    let document = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+        "--limit",
+        "5",
+        "--json",
+    ]));
+    assert_eq!(document["total"], 8193);
+    assert_eq!(document["nested_archives"], 4096);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["output_complete"], false);
+
+    let document = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+        "--limit",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(document["returned"], 8193);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["output_complete"], true);
+
+    let text = lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+        "--limit",
+        "5",
+    ]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(
+        String::from_utf8_lossy(&text.stdout)
+            .contains("traversal:   incomplete (a traversal limit was reached)")
+    );
+
+    let document = json(&lforge(&[
+        "archive",
+        "search",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+        "--type",
+        "1",
+        "--limit",
+        "5",
+        "--json",
+    ]));
+    assert_eq!(document["archives"], 4097);
+    assert_eq!(document["matched"], 4096);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["output_complete"], false);
+
+    let document = json(&lforge(&[
+        "archive",
+        "search",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "1",
+        "--type",
+        "1",
+        "--limit",
+        "100000",
+        "--json",
+    ]));
+    assert_eq!(document["returned"], 4096);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["output_complete"], true);
 }

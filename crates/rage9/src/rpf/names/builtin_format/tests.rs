@@ -201,6 +201,24 @@ fn a_missing_merged_entry_fails_the_completeness_check() {
 }
 
 #[test]
+fn duplicate_records_do_not_fail_the_merge() {
+    let key = Key::Key32(joaat(b"alpha"));
+    let mut table = StringTable::default();
+    assert!(table.add(TableEntry {
+        name: "alpha".into(),
+        uses: Use::FILENAME,
+        declared: Some(key),
+    }));
+    assert!(!table.add(TableEntry {
+        name: "alpha".into(),
+        uses: Use::TEXT,
+        declared: Some(key),
+    }));
+    assert!(!table.truncated());
+    assert!(verify_merge(table.truncated(), table.entries().len(), 1).is_ok());
+}
+
+#[test]
 fn an_empty_source_set_is_a_valid_empty_table() {
     let bytes = encode(&[]);
     let decoded = read(bytes).expect("an empty artifact decodes");

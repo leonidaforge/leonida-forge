@@ -11,7 +11,8 @@ use std::sync::atomic::AtomicBool;
 
 use lforge_binary::Source;
 use lforge_core::inspect as recognition;
-use lforge_core::inspect::Summary;
+use lforge_core::inspect::{Outcome, Summary};
+use serde_json::Value;
 
 /// Blocks whose storage class is read for a report.
 const SAMPLE_BLOCKS: usize = 8;
@@ -23,8 +24,87 @@ pub(super) struct Report {
     pub support: &'static str,
     /// Label and value pairs, in display order.
     pub fields: Vec<(&'static str, String)>,
-    /// Why the format could not be parsed.
+    /// Why invalid data could not be parsed. `None` for valid data and for a
+    /// payload that was not parsed because a limit applied.
     pub error: Option<String>,
+    /// What the inspection established, carried as a typed state.
+    pub(super) state: State,
+}
+
+/// The inspection state the desktop presents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum State {
+    Valid,
+    Invalid,
+    /// A recognized format was not parsed because a tool limit applied.
+    NotParsed(Limit),
+}
+
+/// The structured limit carried by a `not_parsed` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Limit {
+    field: Option<String>,
+    observed: Option<u64>,
+    bound: Option<u64>,
+    message: String,
+}
+
+/// The visual treatment of a report's notice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NoticeKind {
+    Error,
+    Limit,
+}
+
+impl Report {
+    /// The notice to display, or `None` when the report is valid. Invalid
+    /// data keeps the error treatment. A limit is a separate explanatory
+    /// state, not a malformed-data error.
+    pub(super) fn notice(&self) -> Option<(NoticeKind, String)> {
+        match &self.state {
+            State::Valid => None,
+            State::Invalid => Some((
+                NoticeKind::Error,
+                self.error
+                    .clone()
+                    .unwrap_or_else(|| "the payload is not valid".to_string()),
+            )),
+            State::NotParsed(limit) => Some((NoticeKind::Limit, limit.explanation())),
+        }
+    }
+}
+
+impl Limit {
+    fn explanation(&self) -> String {
+        match (self.field.as_deref(), self.observed, self.bound) {
+            (Some(field), Some(observed), Some(bound)) => {
+                format!("Not parsed: {field} is {observed} bytes, over the {bound}-byte limit")
+            }
+            _ => format!("Not parsed: {}", self.message),
+        }
+    }
+}
+
+fn limit_from(structure: &Value, fallback: Option<String>) -> Limit {
+    let limit = structure.get("limit");
+    Limit {
+        field: limit
+            .and_then(|value| value.get("field"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        observed: limit
+            .and_then(|value| value.get("value"))
+            .and_then(Value::as_u64),
+        bound: limit
+            .and_then(|value| value.get("bound"))
+            .and_then(Value::as_u64),
+        message: structure
+            .get("error")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or(fallback)
+            .unwrap_or_else(|| "the payload was not parsed".to_string()),
+    }
 }
 
 /// Recognises the file's format from its first bytes. `None` when nothing is
@@ -65,7 +145,29 @@ pub(super) fn detect(source: &mut Source) -> Option<Report> {
         name: format.name,
         support: format.support,
         fields,
-        error: report.failure.map(|failure| failure.message),
+        error: if report.outcome() == Outcome::Invalid {
+            report
+                .failure
+                .as_ref()
+                .map(|failure| failure.message.clone())
+        } else {
+            None
+        },
+        state: match report.outcome() {
+            Outcome::Valid => State::Valid,
+            Outcome::Invalid => State::Invalid,
+            Outcome::NotParsed => State::NotParsed(limit_from(
+                &report.structure,
+                report
+                    .failure
+                    .as_ref()
+                    .map(|failure| failure.message.clone()),
+            )),
+            // `detect` returned early unless a format matched, so this state
+            // is unreachable here. Keep it non-successful rather than
+            // inventing a parse.
+            Outcome::Unrecognised => State::Invalid,
+        },
     })
 }
 
@@ -292,6 +394,7 @@ mod tests {
         assert_eq!(report.name, "PSIN");
         assert_eq!(report.support, "structural");
         assert!(report.error.is_none());
+        assert!(report.notice().is_none());
         let fields = report
             .fields
             .iter()
@@ -446,12 +549,37 @@ mod tests {
 
         let report = detect(&mut source).expect("recognised");
         assert_eq!(report.name, "RBF0");
+        assert_eq!(report.state, State::Invalid);
         assert!(report.error.is_some());
+        assert_eq!(
+            report.notice().map(|(kind, _)| kind),
+            Some(NoticeKind::Error)
+        );
         assert!(
             report
                 .fields
                 .contains(&("Header", "versioned (version 1)".to_string()))
         );
+    }
+
+    #[test]
+    fn a_parse_limit_is_not_parsed_not_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.bin");
+        let mut bytes = vec![0u8; 16 * 1024 * 1024 + 1];
+        bytes[..4].copy_from_slice(b"RBF0");
+        std::fs::write(&path, bytes).unwrap();
+        let mut source = Source::open(&path).unwrap();
+
+        let report = detect(&mut source).expect("recognised");
+        assert_eq!(report.name, "RBF0");
+        assert!(matches!(report.state, State::NotParsed(_)));
+        assert!(report.error.is_none());
+        let (kind, text) = report.notice().expect("a limit notice");
+        assert_eq!(kind, NoticeKind::Limit);
+        assert!(text.contains("16777217"), "{text}");
+        assert!(text.contains("16777216"), "{text}");
+        assert!(!text.to_ascii_lowercase().contains("invalid"), "{text}");
     }
 
     #[test]

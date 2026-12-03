@@ -495,6 +495,7 @@ fn ls(
         traversal.truncated,
         traversal.opened,
         &traversal.skipped,
+        true,
     );
     for skipped in &traversal.skipped {
         println!("skipped: {skipped}");
@@ -505,8 +506,16 @@ fn ls(
 /// Prints whether the traversal itself completed, separately from how many
 /// rows the output shows. A skipped branch is incomplete traversal: the
 /// recursion was asked for every entry below the archive and could not read
-/// one. A bound that stopped the traversal is named as such.
-fn print_traversal_state(complete: bool, limit_reached: bool, opened: usize, skipped: &[String]) {
+/// one. A bound that stopped the traversal is named as such. `nested` selects
+/// the noun for `opened`: `archive ls` counts nested archives, while
+/// `archive search` counts every opened archive, roots included.
+fn print_traversal_state(
+    complete: bool,
+    limit_reached: bool,
+    opened: usize,
+    skipped: &[String],
+    nested: bool,
+) {
     if limit_reached {
         println!("traversal:   incomplete (a traversal limit was reached)");
     } else if !skipped.is_empty() {
@@ -515,9 +524,19 @@ fn print_traversal_state(complete: bool, limit_reached: bool, opened: usize, ski
             skipped.len()
         );
     } else {
-        println!("traversal:   complete ({opened} nested archives opened)");
+        println!(
+            "traversal:   complete ({} opened)",
+            opened_archives(opened, nested)
+        );
     }
     debug_assert_eq!(complete, !limit_reached && skipped.is_empty());
+}
+
+/// The count and noun for opened archives, with the singular used for one.
+fn opened_archives(count: usize, nested: bool) -> String {
+    let noun = if nested { "nested archive" } else { "archive" };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{plural}")
 }
 
 /// Appends `entries` to `traversal`, then enters the archives among them when
@@ -766,7 +785,7 @@ fn search(
             row.path.display()
         );
     }
-    print_traversal_state(traversal_complete, truncated, opened, &skipped);
+    print_traversal_state(traversal_complete, truncated, opened, &skipped, false);
     for skipped in &skipped {
         println!("skipped: {skipped}");
     }

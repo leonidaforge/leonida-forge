@@ -62,7 +62,7 @@ struct OpenFile {
     modified: Option<SystemTime>,
     signature: Vec<u8>,
     /// The recognised format, if any.
-    format: Option<format::Report>,
+    format: Option<Box<format::Report>>,
 }
 
 enum State {
@@ -189,7 +189,7 @@ impl BinaryInspector {
             async move {
                 let mut file = files::open_binary_with(&path, &access)?;
                 let signature = lforge_binary::read_at(&mut file.source, 0, SIGNATURE_LEN)?;
-                let format = format::detect(&mut file.source);
+                let format = format::detect(&mut file.source).map(Box::new);
                 io::Result::Ok(OpenFile {
                     source: file.source,
                     modified: file.modified,
