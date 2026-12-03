@@ -1568,6 +1568,29 @@ mod tests {
     }
 
     #[test]
+    fn a_table_a_read_limit_cut_reports_itself() {
+        // A cut read drops the incomplete final line and says so, and a
+        // catalog must not present the result as complete.
+        let table = StringTable::parse(b"Position\nFlags\nfMa", true);
+        assert!(table.truncated());
+        let cut = Catalog::from_table(&table);
+        assert!(cut.truncated());
+
+        let mut merged = Catalog::new();
+        merged.insert("elue", Source::Dictionary);
+        assert!(!merged.truncated());
+        merged.merge(cut);
+        assert!(merged.truncated(), "a merge keeps the incompleteness");
+
+        let source: &'static StringTable =
+            Box::leak(Box::new(StringTable::parse(b"Position\nfMa", true)));
+        let index: &'static crate::schema::index::NameIndex =
+            Box::leak(Box::new(crate::schema::index::NameIndex::build(source)));
+        let derived = Catalog::from_derived(DerivedNames::new(source, index));
+        assert!(derived.truncated(), "the indexed shape reports it as well");
+    }
+
+    #[test]
     fn the_text_form_is_sorted_and_deduplicated() {
         let mut catalog = Catalog::new();
         catalog.insert("Position", Source::Executable);
