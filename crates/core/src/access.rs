@@ -13,7 +13,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,7 +29,9 @@ use lforge_rage9::rpf::metadata::verify::{
 use lforge_rage9::rpf::metadata::{
     Companion, CompanionStatus, Entry as NativeEntry, Error, Metadata, Payload, Stored,
 };
-use lforge_rage9::rpf::names::{Builtin, Key, Lut, MountPrefix, Resolver, StringTable, Types};
+use lforge_rage9::rpf::names::{
+    Builtin, Key, Lut, MountPrefix, NameFileKind, Resolver, StringTable, Types, name_file_kind,
+};
 
 use crate::resource::{EntryId, ResourcePath};
 
@@ -218,25 +220,11 @@ fn sidecar_path(archive: &Path) -> PathBuf {
     archive.with_file_name(name)
 }
 
-fn is_lut(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes)
-        .trim_start()
-        .starts_with("# leonida-forge-lut:")
-}
-
-fn read_bounded(path: &Path) -> Result<(Vec<u8>, bool), String> {
-    let limit =
-        lforge_rage9::rpf::names::table::MAX_BYTES.max(lforge_rage9::rpf::names::lut::MAX_BYTES);
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    let truncated = bytes.len() as u64 > limit;
-    if truncated {
-        bytes.truncate(limit as usize);
-    }
-    Ok((bytes, truncated))
+fn name_file(path: &Path) -> Result<NameFileKind, String> {
+    let file =
+        fs::File::open(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    name_file_kind(BufReader::new(file))
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))
 }
 
 /// Reads the local tables and takes the shared built-in tables. The table next
@@ -276,78 +264,68 @@ fn load_name_tables_mode(
     let mut sources = Vec::new();
     let mut schema = Vec::new();
     for path in paths {
-        let (bytes, truncated) = read_bounded(&path)?;
-        if lforge_rage9::schema::catalog::is_catalog(&bytes) {
-            if !allow_schema {
-                return Err(format!(
-                    "{} is a metadata name file; only the debug name commands read it",
-                    path.display()
-                ));
+        match name_file(&path)? {
+            NameFileKind::Catalog => {
+                if !allow_schema {
+                    return Err(format!(
+                        "{} is a metadata name file; only the debug name commands read it",
+                        path.display()
+                    ));
+                }
+                let catalog = lforge_rage9::schema::Catalog::read(&path)
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+                let verified = catalog
+                    .status_counts()
+                    .get(&lforge_rage9::schema::Status::Verified)
+                    .copied()
+                    .unwrap_or(0);
+                sources.push(NameTableSource {
+                    path: path.clone(),
+                    kind: "schema_names",
+                    namespace: Some("metadata32"),
+                    entries: catalog.candidates(),
+                    verified,
+                    // Nothing is merged into the archive name table.
+                    added: 0,
+                });
+                schema.push((path, catalog));
             }
-            if truncated {
-                return Err(format!(
-                    "{} is larger than the metadata name file limit",
-                    path.display()
-                ));
+            NameFileKind::Lut => {
+                if sidecar {
+                    return Err(format!(
+                        "{} is a LUT; a LUT is only read from the built-in tables and from beside \
+                         the executable, and the table next to an archive is a .names.txt name table",
+                        path.display()
+                    ));
+                }
+                let lut = Lut::read(&path).map_err(|err| format!("{}: {err}", path.display()))?;
+                let entries = lut.entries().len();
+                let verified = lut.verified();
+                let namespace = Some(lut.namespace().namespace());
+                let added = table.merge_lut(&lut);
+                sources.push(NameTableSource {
+                    path,
+                    kind: "lut",
+                    namespace,
+                    entries,
+                    verified,
+                    added,
+                });
             }
-            let catalog = lforge_rage9::schema::Catalog::parse(&bytes)
-                .map_err(|err| format!("{}: {err}", path.display()))?;
-            let verified = catalog
-                .status_counts()
-                .get(&lforge_rage9::schema::Status::Verified)
-                .copied()
-                .unwrap_or(0);
-            sources.push(NameTableSource {
-                path: path.clone(),
-                kind: "schema_names",
-                namespace: Some("metadata32"),
-                entries: catalog.candidates(),
-                verified,
-                // Nothing is merged into the archive name table.
-                added: 0,
-            });
-            schema.push((path, catalog));
-            continue;
-        }
-        if is_lut(&bytes) {
-            if sidecar {
-                return Err(format!(
-                    "{} is a LUT; a LUT is only read from the built-in tables and from beside \
-                     the executable, and the table next to an archive is a .names.txt name table",
-                    path.display()
-                ));
+            NameFileKind::Table => {
+                let part = StringTable::read(&path)
+                    .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+                let entries = part.entries().len();
+                let added = table.merge(part);
+                sources.push(NameTableSource {
+                    path,
+                    kind: "names_txt",
+                    namespace: None,
+                    entries,
+                    verified: 0,
+                    added,
+                });
             }
-            if truncated {
-                return Err(format!(
-                    "{} is larger than the LUT size limit",
-                    path.display()
-                ));
-            }
-            let lut = Lut::parse(&bytes).map_err(|err| format!("{}: {err}", path.display()))?;
-            let entries = lut.entries().len();
-            let verified = lut.verified();
-            let namespace = Some(lut.namespace().namespace());
-            let added = table.merge_lut(&lut);
-            sources.push(NameTableSource {
-                path,
-                kind: "lut",
-                namespace,
-                entries,
-                verified,
-                added,
-            });
-        } else {
-            let part = StringTable::parse(&bytes, truncated);
-            let entries = part.entries().len();
-            let added = table.merge(part);
-            sources.push(NameTableSource {
-                path,
-                kind: "names_txt",
-                namespace: None,
-                entries,
-                verified: 0,
-                added,
-            });
         }
     }
     let local = table.entries().len();

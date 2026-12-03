@@ -16,6 +16,7 @@
 //! the caller's own artifacts.
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,7 +28,8 @@ use lforge_rage9::psin::pso::{
     ArrayElements, Content, Document as PsoDocument, FieldValue, PoolEntry, PoolKind, Record, Value,
 };
 use lforge_rage9::rpf::names::{
-    Limits as StringLimits, StringTable, extract_identifiers, extract_strings,
+    Limits as StringLimits, NameFileKind, StringTable, extract_identifiers, extract_strings,
+    name_file_kind,
 };
 use lforge_rage9::schema::Source as NameSource;
 use lforge_rage9::schema::{Catalog, Category, Coverage, Inventory, Resource};
@@ -288,10 +290,6 @@ const MAX_SPOOL_BYTES: u64 = 1024 * 1024 * 1024;
 const HEAD_BYTES: u64 = 32;
 /// The largest stored inventory this build reads.
 const MAX_INVENTORY_BYTES: u64 = 512 * 1024 * 1024;
-/// The largest name table, name list or seed file this build reads.
-const MAX_NAME_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// How much of a file is read to find its declaration.
-const SNIFF_BYTES: u64 = 4096;
 /// The most one executable section contributes to the metadata source.
 const MAX_SECTION_BYTES: u64 = 64 * 1024 * 1024;
 /// The most an executable contributes over every section.
@@ -1835,8 +1833,8 @@ fn build(inventory: &Inventory, config: &BuildConfig) -> Result<(Catalog, BuildR
     Ok((catalog, reports))
 }
 
-/// Reads a caller's file, refusing one larger than `limit`. Nothing this
-/// workflow reads is streamed through an unbounded allocation.
+/// Reads at most `limit` bytes, without refusing a longer file. Used to read a
+/// stored inventory, which this workflow keeps as one bounded document.
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     use std::io::Read;
 
@@ -1853,44 +1851,33 @@ fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Reads at most `limit` bytes, without refusing a longer file. Used to look at
-/// a file's declaration before choosing the reader for it.
-fn peek(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(limit).read_to_end(&mut bytes))
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    Ok(bytes)
-}
-
 fn read_name_table(path: &Path) -> Result<StringTable, String> {
-    let bytes = read_bounded(path, MAX_NAME_FILE_BYTES)?;
-    Ok(StringTable::parse(&bytes, false))
+    StringTable::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))
 }
 
 fn read_name_list(path: &Path) -> Result<Vec<String>, String> {
-    let bytes = read_bounded(path, MAX_NAME_FILE_BYTES)?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{} is not UTF-8", path.display()))?;
-    Ok(text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-        .collect())
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let mut names = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with('#') {
+            names.push(line.to_string());
+        }
+    }
+    Ok(names)
 }
 
 fn read_names(path: &Path) -> Result<Catalog, String> {
-    // A schema name file goes through the reader that enforces its size limit
-    // and its declared domain. The declaration is looked for far enough in to
-    // survive a caller's own comment lines above it.
-    let head = peek(path, SNIFF_BYTES)?;
-    if lforge_rage9::schema::catalog::is_catalog(&head) {
+    let file = std::fs::File::open(path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let kind = name_file_kind(BufReader::new(file))
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if kind == NameFileKind::Catalog {
         return Catalog::read(path).map_err(|err| format!("{}: {err}", path.display()));
     }
-    let bytes = read_bounded(path, MAX_NAME_FILE_BYTES)?;
-    let table = StringTable::parse(&bytes, false);
+    let table = read_name_table(path)?;
     Ok(Catalog::from_table(&table))
 }
 
@@ -2250,8 +2237,7 @@ fn coverage_json(
         "catalog": {
             "hashes": catalog.len(),
             "candidates": catalog.candidates(),
-            "truncated": catalog.truncated()
-                || reports.is_some_and(|reports| reports.walk.as_ref().is_some_and(|walk| walk.truncated)),
+            "verified": catalog.status_counts().get(&lforge_rage9::schema::Status::Verified).copied().unwrap_or(0),
         },
         "walk": reports.and_then(|reports| reports.walk.as_ref()).map(walk_json),
         "executable": reports

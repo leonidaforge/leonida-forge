@@ -56,6 +56,23 @@ contiguity, source ranges, record ranges, name ranges, UTF-8, class codes, use
 bits, reserved fields and the declared file length. It never reinterprets an
 untrusted pointer. The payload hash is checked in debug builds and by tests.
 
+## Text input
+
+The build generator and every runtime text reader consume records through a
+buffered `BufRead` stream. There is no input byte ceiling, line ceiling or
+entry-count ceiling in `StringTable`, `Catalog` or `Lut`. A record may cross a
+buffer boundary, a final record need not have a newline, and a read error is
+reported as an error rather than EOF. The local table still counts malformed or
+non-UTF-8 records as skipped; the LUT and schema catalog return their
+format-specific errors.
+
+The parser keeps only the entries, keys and texts the table retains. It does not
+keep a second complete copy of the source. `StringTable::parse`,
+`Catalog::parse` and `Lut::parse` remain convenience forms for in-memory input
+and delegate to the same readers. `NameIndex` keeps its `u32` text offsets and
+lengths; a component that cannot be represented is rejected explicitly rather
+than wrapped.
+
 ## Generation and invalidation
 
 `crates/rage9/build.rs` compiles the real parser modules (`keys.rs`, `uses.rs`,

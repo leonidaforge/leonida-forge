@@ -7,7 +7,6 @@ use super::*;
 fn names(lines: &str) -> Catalog {
     Catalog::from_table(&lforge_rage9::rpf::names::StringTable::parse(
         lines.as_bytes(),
-        false,
     ))
 }
 

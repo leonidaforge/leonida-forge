@@ -78,13 +78,14 @@ and a catalog keeps every hash its sources offer, however many that is. The
 owned and indexed shapes therefore name the same set, and an overlay never loses a
 name to a cardinality limit.
 
-The only limits left bound what a table is read from: `StringTable` refuses a
-file above 16 MiB, a line above 4,096 bytes and more than four million entries,
-and a schema name file above 16 MiB. They are read limits, not name limits. A
-table one of them cut reports `StringTable::truncated`, and a catalog derived
-from such a table reports the same through `Catalog::truncated`, so an
-incomplete result is never presented as complete. No catalog-level counter
-drops a valid name, and none sets that flag.
+The name readers stream complete inputs through EOF. `StringTable::read`,
+`Catalog::read` and `Lut::read` do not reject a file by size, skip a record
+by line length or stop at an entry count. The parsers keep their format grammar,
+count malformed records, and return an I/O error instead of presenting a failed
+read as a complete table. An explicit representability check still protects the
+`u32` text offsets and lengths used by `NameIndex`; a text that cannot be
+represented fails rather than wrapping or truncating. No catalog-level counter
+drops a valid name.
 
 A catalog's memory follows the text its tables hold. A text costs one
 sixteen-byte record, and a table of `n` bytes offers fewer than `2n` texts
@@ -348,7 +349,6 @@ through a dependency, so a consumer must read by name, not by position.
   available, so the source is a mechanism with a measured floor, not a survey.
 - The walk enters a nested archive when a row declares the archive type, and
   reports a row it cannot read rather than guessing.
-- Owners and resources are bounded to four per identifier; a hash used in more
-  documents says so only by its occurrence count.
-- Per-format coverage is derived from an identifier's recorded resources, so it
-  is a lower bound for identifiers seen in more than four documents.
+- Owners and resources are kept without a per-identifier cap. The retained
+  `MAX_IDENTIFIERS` and `MAX_RESOURCES` admission caps report their reason.
+- Per-format coverage is derived from all recorded resources for an identifier.

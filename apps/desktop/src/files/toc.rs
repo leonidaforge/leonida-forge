@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -31,8 +31,8 @@ use lforge_rage9::rpf::metadata::{
     ChunkTable, Companion, CompanionStatus, Entry as Row, Error, Metadata, Payload, Stored,
 };
 use lforge_rage9::rpf::names::{
-    self, Builtin, Key, MountPrefix, Name, Resolution, ResolutionSet, Resolver, RowNames,
-    StringTable, Types, builtin,
+    self, Builtin, Key, MountPrefix, Name, NameFileKind, Resolution, ResolutionSet, Resolver,
+    RowNames, StringTable, Types, builtin, name_file_kind,
 };
 
 use super::archive::{Archive, Dependency, Stamp, check_size, file_stamp};
@@ -245,18 +245,10 @@ impl Names {
         let mut problem = None;
         if let Some(file) = &file {
             match read_name_file(file) {
-                Ok((bytes, truncated)) => {
-                    if is_lut(&bytes) {
-                        problem = Some(
-                            "a LUT is only read from the built-in tables and from beside the \
-                             executable; the table next to an archive is a .names.txt name table"
-                                .to_string(),
-                        );
-                    } else {
-                        table.merge(StringTable::parse(&bytes, truncated));
-                    }
+                Ok(part) => {
+                    table.merge(part);
                 }
-                Err(err) => problem = Some(err.to_string()),
+                Err(err) => problem = Some(err),
             }
         }
         if table.entries().is_empty() && builtin.table().entries().is_empty() {
@@ -467,24 +459,17 @@ fn path_parts(path: &Path) -> Option<Vec<&str>> {
     path.iter().map(|part| part.to_str()).collect()
 }
 
-fn read_name_file(path: &Path) -> io::Result<(Vec<u8>, bool)> {
-    let limit = names::table::MAX_BYTES.max(names::lut::MAX_BYTES);
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() as u64 > limit;
-    if truncated {
-        bytes.truncate(limit as usize);
+fn read_name_file(path: &Path) -> Result<StringTable, String> {
+    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    let kind = name_file_kind(BufReader::new(file)).map_err(|err| err.to_string())?;
+    if kind == NameFileKind::Lut {
+        return Err(
+            "a LUT is only read from the built-in tables and from beside the executable; the \
+             table next to an archive is a .names.txt name table"
+                .to_string(),
+        );
     }
-    Ok((bytes, truncated))
-}
-
-fn is_lut(bytes: &[u8]) -> bool {
-    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    String::from_utf8_lossy(bytes)
-        .trim_start()
-        .starts_with("# leonida-forge-lut:")
+    StringTable::read(path).map_err(|err| err.to_string())
 }
 
 /// Maps entry errors to I/O errors: unsupported for encoded entries and
@@ -1268,9 +1253,6 @@ impl Native {
                             "lines were"
                         }
                     ));
-                }
-                if names.table.truncated() {
-                    note.push_str(" The table was cut at its size limit.");
                 }
             }
         }
