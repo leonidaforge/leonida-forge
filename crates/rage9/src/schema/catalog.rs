@@ -37,7 +37,6 @@ use std::fs;
 use std::io::{self, Read};
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::rpf::names::StringTable;
@@ -55,10 +54,6 @@ pub const DOMAIN: &str = "metadata32";
 pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Longer lines are rejected.
 pub const MAX_LINE: usize = 4096;
-/// The most distinct candidate texts one hash keeps.
-pub const MAX_CANDIDATES_PER_HASH: usize = 32;
-/// The most distinct hashes one catalog holds.
-pub const MAX_HASHES: usize = 1 << 20;
 
 const VERSION_MARKER: &str = "# leonida-forge-schema-names:";
 const DOMAIN_MARKER: &str = "# domain:";
@@ -299,7 +294,9 @@ pub struct Catalog {
     layers: Vec<Layer>,
     /// Texts each source offered, whether or not they matched anything.
     scanned: BTreeMap<Source, u64>,
-    truncated: AtomicBool,
+    /// A source table a read limit cut, so names may be missing. Set by
+    /// [`Catalog::from_table`] and propagated by [`Catalog::merge`].
+    truncated: bool,
     /// Candidates materialized per hash. Only a catalog with an indexed layer
     /// fills it; every other catalog answers from its own map.
     cache: RwLock<HashMap<u32, Candidates>>,
@@ -356,7 +353,7 @@ impl Clone for Catalog {
         Self {
             layers: self.layers.clone(),
             scanned: self.scanned.clone(),
-            truncated: AtomicBool::new(self.truncated()),
+            truncated: self.truncated,
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -394,15 +391,15 @@ fn basis_of(source: Source, basis: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Adds one candidate text. `false` means the hash already holds
-/// [`MAX_CANDIDATES_PER_HASH`] distinct texts and this one was dropped, so the
-/// caller can report an incomplete catalog rather than call the hash unique.
+/// Adds one candidate text. Every distinct text is kept: a hash that holds
+/// many of them is ambiguous, not truncated. A repeated text keeps the sources
+/// it was offered by.
 fn add(
     candidates: &mut Vec<Candidate>,
     text: Cow<'static, str>,
     source: Source,
     basis: Option<&str>,
-) -> bool {
+) {
     let basis = basis_of(source, basis);
     if let Some(existing) = candidates.iter_mut().find(|entry| entry.text == text) {
         if !existing.sources.contains(&source) {
@@ -414,17 +411,13 @@ fn add(
         if existing.basis.is_none() {
             existing.basis = basis;
         }
-        return true;
-    }
-    if candidates.len() >= MAX_CANDIDATES_PER_HASH {
-        return false;
+        return;
     }
     candidates.push(Candidate {
         text,
         sources: vec![source],
         basis,
     });
-    true
 }
 
 /// How well a slice of candidates names its hash, without materializing
@@ -465,6 +458,8 @@ impl Catalog {
                 catalog.insert_name(component, Source::Dictionary);
             }
         }
+        // A table a byte or entry limit cut cannot name everything it holds.
+        catalog.truncated = table.truncated();
         catalog
     }
 
@@ -477,54 +472,53 @@ impl Catalog {
         }
     }
 
-    /// Whether a read limit cut the catalog short.
+    /// Whether a source table was cut by a read limit, so some names may be
+    /// missing.
+    ///
+    /// No catalog-level limit sets this. A table is bounded by the byte, line
+    /// and entry limits of its reader, and those are the only ways a valid name
+    /// can be absent from a catalog.
     pub fn truncated(&self) -> bool {
-        self.truncated.load(Ordering::Relaxed)
+        self.truncated
             || self.layers.iter().any(|layer| match layer {
                 Layer::Owned(_) => false,
-                Layer::Derived(names) => names.index().truncated(),
+                Layer::Derived(names) => names.table().truncated(),
             })
     }
 
     /// The distinct hashes with at least one candidate.
     ///
-    /// Each layer applies [`MAX_HASHES`] when it is built. A merged catalog
-    /// counts the union of its layers rather than applying one budget across
-    /// them, which differs from the owned derivation only for a corpus larger
-    /// than the budget itself.
+    /// No hash is excluded by a budget. A merged catalog counts the union of
+    /// its layers.
     pub fn len(&self) -> usize {
         match self.layers.as_slice() {
             [] => 0,
             [Layer::Owned(map)] => map.len(),
             [Layer::Derived(names)] => names.index().len(),
             layers => {
-                let mut hashes: BTreeSet<u32> = BTreeSet::new();
+                let mut hashes: Vec<u32> = Vec::new();
                 let mut derived: Vec<&super::index::NameIndex> = Vec::new();
                 for layer in layers {
                     match layer {
-                        Layer::Owned(map) => {
-                            hashes.extend(map.keys().copied());
-                        }
+                        Layer::Owned(map) => hashes.extend(map.keys().copied()),
                         Layer::Derived(names) => derived.push(names.index()),
                     }
                 }
                 match derived.as_slice() {
-                    [] => hashes.len(),
-                    [index] => {
-                        hashes.len()
-                            + index
-                                .hashes()
-                                .iter()
-                                .filter(|hash| !hashes.contains(hash))
-                                .count()
-                    }
+                    [] => {}
+                    [index] => hashes.extend(index.hashes().iter().copied()),
                     indexes => {
                         for index in indexes {
-                            hashes.extend(index.hashes().iter().copied());
+                            hashes.extend_from_slice(index.hashes());
                         }
-                        hashes.len()
                     }
                 }
+                // Sorted and deduplicated rather than inserted into an ordered
+                // set, so a union of more than a million hashes costs bytes per
+                // hash and not a tree node per hash.
+                hashes.sort_unstable();
+                hashes.dedup();
+                hashes.len()
             }
         }
     }
@@ -536,8 +530,12 @@ impl Catalog {
         })
     }
 
-    /// The candidate texts held, over every hash. A text two layers share is
-    /// counted once.
+    /// The candidate texts the layers hold.
+    ///
+    /// A text an overlay shares with an indexed layer is counted once, because
+    /// a hash an overlay names is materialized together with the indexed texts
+    /// for it. Two indexed layers are counted separately; nothing builds that
+    /// shape.
     pub fn candidates(&self) -> usize {
         match self.layers.as_slice() {
             [] => 0,
@@ -641,27 +639,10 @@ impl Catalog {
         Some(hash)
     }
 
-    /// Stores one candidate. Every insert path goes through here, so the
-    /// hash-count bound applies to all of them and a dropped candidate is
-    /// reported instead of silently changing a hash's state. `false` means the
-    /// candidate was dropped.
-    fn store(
-        &mut self,
-        hash: u32,
-        text: Cow<'static, str>,
-        source: Source,
-        basis: Option<&str>,
-    ) -> bool {
-        let map = self.direct();
-        if !map.contains_key(&hash) && map.len() >= MAX_HASHES {
-            self.truncated.store(true, Ordering::Relaxed);
-            return false;
-        }
-        if !add(map.entry(hash).or_default(), text, source, basis) {
-            self.truncated.store(true, Ordering::Relaxed);
-            return false;
-        }
-        true
+    /// Stores one candidate. Every insert path goes through here, so a hash
+    /// keeps every distinct text it is offered.
+    fn store(&mut self, hash: u32, text: Cow<'static, str>, source: Source, basis: Option<&str>) {
+        add(self.direct().entry(hash).or_default(), text, source, basis);
     }
 
     /// The layer an insert appends to, created when the last layer is not a
@@ -703,15 +684,14 @@ impl Catalog {
             Cow::Owned(text.to_string()),
             Source::Adjudicated,
             Some(basis),
-        )
+        );
+        true
     }
 
     /// Adds every candidate `other` holds, after everything this catalog
     /// already has. Duplicate texts keep both sources.
     pub fn merge(&mut self, other: Catalog) {
-        if other.truncated() {
-            self.truncated.store(true, Ordering::Relaxed);
-        }
+        self.truncated |= other.truncated();
         let Catalog {
             layers, scanned, ..
         } = other;
@@ -798,7 +778,6 @@ impl Catalog {
     /// Reads every layer in order and answers with the candidates for `hash`.
     fn materialize(&self, hash: u32) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
-        let mut dropped = false;
         for layer in &self.layers {
             match layer {
                 Layer::Owned(map) => {
@@ -807,28 +786,21 @@ impl Catalog {
                     };
                     for candidate in candidates {
                         for source in &candidate.sources {
-                            if !add(
+                            add(
                                 &mut out,
                                 candidate.text.clone(),
                                 *source,
                                 candidate.basis.as_deref(),
-                            ) {
-                                dropped = true;
-                            }
+                            );
                         }
                     }
                 }
                 Layer::Derived(names) => {
                     for text in names.index().texts(names.table(), hash) {
-                        if !add(&mut out, text, Source::Dictionary, None) {
-                            dropped = true;
-                        }
+                        add(&mut out, text, Source::Dictionary, None);
                     }
                 }
             }
-        }
-        if dropped {
-            self.truncated.store(true, Ordering::Relaxed);
         }
         out
     }
@@ -1344,6 +1316,20 @@ mod tests {
         catalog
     }
 
+    /// A table and its index with the `'static` lifetime a layer needs.
+    fn leaked(
+        text: &str,
+    ) -> (
+        &'static StringTable,
+        &'static crate::schema::index::NameIndex,
+    ) {
+        let table: &'static StringTable =
+            Box::leak(Box::new(StringTable::parse(text.as_bytes(), false)));
+        let index: &'static crate::schema::index::NameIndex =
+            Box::leak(Box::new(crate::schema::index::NameIndex::build(table)));
+        (table, index)
+    }
+
     #[test]
     fn a_hash_with_no_candidate_is_unresolved() {
         assert_eq!(catalog().status(0x1234_5678), Status::Unresolved);
@@ -1491,48 +1477,94 @@ mod tests {
     }
 
     #[test]
-    fn a_candidate_the_cap_drops_is_not_reported_as_stored() {
-        // `store` is the single path every source goes through, so filling one
-        // hash past the cap is the case an adjudicated insert has to report.
-        let hash = 0x0c92_8991;
-        let mut catalog = Catalog::new();
-        for index in 0..MAX_CANDIDATES_PER_HASH {
-            assert!(catalog.store(
-                hash,
-                Cow::Owned(format!("alternative{index}")),
+    fn every_colliding_text_a_hash_holds_is_kept() {
+        // Only a crafted collision set offers this many texts for one hash, so
+        // the candidates are constructed directly. Nothing caps them: the hash
+        // is ambiguous, every text is resolved and every text is serialized.
+        let hash = 0x18be_d31f;
+        let texts: Vec<String> = (0..40)
+            .map(|index| format!("candidate{index:02}"))
+            .collect();
+        let mut candidates = Vec::new();
+        for text in &texts {
+            add(
+                &mut candidates,
+                Cow::Owned(text.clone()),
                 Source::Executable,
-                None
-            ));
+                None,
+            );
         }
-        assert_eq!(catalog.lookup(hash).len(), MAX_CANDIDATES_PER_HASH);
-        assert!(!catalog.insert_adjudicated(hash, "Position", "stated"));
-        assert!(catalog.truncated());
+        let mut catalog = Catalog::new();
+        catalog.layers = vec![Layer::Owned(BTreeMap::from([(hash, candidates)]))];
+
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog.candidates(), 40);
+        assert_eq!(catalog.status(hash), Status::Ambiguous);
+        assert_eq!(catalog.status_counts()[&Status::Ambiguous], 1);
+        let found = catalog.lookup(hash);
+        let kept: Vec<&str> = found
+            .iter()
+            .map(|candidate| candidate.text.as_ref())
+            .collect();
+        assert_eq!(kept, texts.iter().map(String::as_str).collect::<Vec<_>>());
+
+        let text = catalog.to_text();
+        let records: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+        assert_eq!(records.len(), 40);
+        assert_eq!(
+            records.first().copied(),
+            Some("0x18BED31F\tcandidate00\texecutable")
+        );
+        assert_eq!(
+            records.last().copied(),
+            Some("0x18BED31F\tcandidate39\texecutable")
+        );
+        assert!(!catalog.truncated());
     }
 
     #[test]
-    fn an_indexed_layer_respects_the_candidate_cap() {
-        // The cap applies to the catalog, not to a layer, so a text the index
-        // offers for a hash a direct layer already filled is the one dropped.
-        let hash = 0x0c92_8991;
-        let mut local = Catalog::new();
-        for index in 0..MAX_CANDIDATES_PER_HASH {
-            assert!(local.store(
-                hash,
-                Cow::Owned(format!("alternative{index}")),
-                Source::Executable,
-                None
-            ));
-        }
-        assert_eq!(identifier_hash(b"Position"), hash);
-        let table: &'static StringTable =
-            Box::leak(Box::new(StringTable::parse(b"Position\n", false)));
-        let index: &'static crate::schema::index::NameIndex =
-            Box::leak(Box::new(crate::schema::index::NameIndex::build(table)));
-        let mut catalog =
-            Catalog::from_derived(crate::schema::index::DerivedNames::new(table, index));
-        catalog.merge(local);
-        assert_eq!(catalog.lookup(hash).len(), MAX_CANDIDATES_PER_HASH);
-        assert!(catalog.truncated());
+    fn a_text_two_layers_hold_is_one_candidate_with_both_sources() {
+        // `aqaa` and `elue` reproduce one hash. The direct layer offers the
+        // first, the index offers both, and the later text is not suppressed.
+        let (table, index) = leaked("aqaa\nelue\n");
+        let mut catalog = Catalog::new();
+        assert!(catalog.insert("aqaa", Source::Executable).is_some());
+        catalog.merge(Catalog::from_derived(DerivedNames::new(table, index)));
+
+        assert_eq!(catalog.len(), 1);
+        let candidates = catalog.lookup(0x18be_d31f);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].text, "aqaa");
+        assert_eq!(
+            candidates[0].sources,
+            [Source::Dictionary, Source::Executable]
+        );
+        assert_eq!(candidates[1].text, "elue");
+        assert_eq!(catalog.status(0x18be_d31f), Status::Ambiguous);
+    }
+
+    #[test]
+    fn a_cached_answer_follows_a_mutation() {
+        let (table, index) = leaked("aqaa\n");
+        let mut catalog = Catalog::from_derived(DerivedNames::new(table, index));
+        let collision = 0x18be_d31f;
+        let other = identifier_hash(b"Position");
+        // Cache a hit and a miss.
+        assert_eq!(catalog.status(collision), Status::Unique);
+        assert_eq!(catalog.resolve(other), Resolution::Unresolved);
+        // An insert appends a layer, which must drop both.
+        assert!(catalog.insert("elue", Source::Executable).is_some());
+        assert!(catalog.insert("Position", Source::Executable).is_some());
+        assert_eq!(catalog.status(collision), Status::Ambiguous);
+        assert_eq!(catalog.lookup(collision).len(), 2);
+        assert_eq!(catalog.status(other), Status::Unique);
+        let mut expected = vec![collision, other];
+        expected.sort_unstable();
+        assert_eq!(catalog.identifiers().collect::<Vec<u32>>(), expected);
+        assert_eq!(
+            catalog.status_counts().values().sum::<usize>(),
+            catalog.len()
+        );
     }
 
     #[test]

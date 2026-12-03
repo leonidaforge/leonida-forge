@@ -26,8 +26,14 @@ use std::borrow::Cow;
 use crate::rpf::names::StringTable;
 use crate::rpf::names::table::is_checked_name;
 
-use super::catalog::{MAX_CANDIDATES_PER_HASH, MAX_HASHES};
 use super::hash::identifier_hash;
+
+/// The longest group the index deduplicates by comparing every pair. A hash
+/// with more colliding texts than this is deduplicated by sorting them.
+///
+/// This selects an algorithm, not an admission bound: both paths keep exactly
+/// the distinct texts, in table order, and neither drops one.
+const LINEAR_GROUP: usize = 64;
 
 /// One text of the table, as a range into the name of one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,38 +44,40 @@ struct TextRef {
 }
 
 impl TextRef {
+    /// The text this range holds, borrowed from the table.
+    fn text_of<'a>(&self, table: &'a StringTable) -> &'a str {
+        debug_assert!((self.entry as usize) < table.entries().len());
+        let name = table.entries()[self.entry as usize].name.as_ref();
+        let start = self.start as usize;
+        let end = start + self.len as usize;
+        debug_assert!(end <= name.len(), "a text range stays inside its name");
+        &name[start..end]
+    }
+
     /// The text this range holds. Embedded names borrow the generated
     /// artifact's pool, so a component of one borrows as well and the
     /// candidate keeps no copy.
     fn text<'a>(&self, table: &'a StringTable) -> Cow<'a, str> {
-        let name = &table.entries()[self.entry as usize].name;
-        let start = self.start as usize;
-        let end = start + self.len as usize;
-        match name {
-            Cow::Borrowed(text) => Cow::Borrowed(&text[start..end]),
-            Cow::Owned(text) => Cow::Owned(text[start..end].to_string()),
+        let text = self.text_of(table);
+        match &table.entries()[self.entry as usize].name {
+            Cow::Borrowed(_) => Cow::Borrowed(text),
+            Cow::Owned(_) => Cow::Owned(text.to_string()),
         }
     }
 }
 
 /// One candidate text under the hash it reproduces.
-///
-/// `seq` is where the table offered the text. Sorting by it keeps candidates
-/// in table order and lets the hash budget be settled in table order after the
-/// sort, without a second membership set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct IndexEntry {
     hash: u32,
     text: TextRef,
-    seq: u32,
 }
 
-/// The identifier hashes of one immutable name table, sorted, with the texts
-/// that reproduce each one.
+/// The identifier hashes of one immutable name table, sorted, with every text
+/// that reproduces each one.
 ///
-/// Distinct texts per hash and the same caps
-/// [`Catalog`](super::Catalog) applies are settled when the index is built, so
-/// a lookup never has to filter.
+/// Nothing is capped. A hash keeps every distinct text that reproduces it, and
+/// the index keeps every hash the table offers.
 #[derive(Debug, PartialEq, Eq)]
 pub struct NameIndex {
     /// Sorted by hash, then in the order the table offered the texts.
@@ -78,9 +86,6 @@ pub struct NameIndex {
     hashes: Vec<u32>,
     /// Hashes with more than one distinct text.
     ambiguous: usize,
-    /// A cap dropped a hash or a candidate, as [`Catalog`](super::Catalog)
-    /// would have reported.
-    truncated: bool,
 }
 
 impl NameIndex {
@@ -90,9 +95,13 @@ impl NameIndex {
     /// The work is one pass over the table's names, then one sort. Each name
     /// contributes itself, its stem, and every path component with its stem,
     /// which is exactly what [`Catalog::from_table`](super::Catalog) indexes.
+    ///
+    /// A text costs one sixteen-byte record and no copy of its bytes. The
+    /// count is bounded by the table's own byte limit: a component needs at
+    /// least one byte and a separator, so a table of `n` bytes offers fewer
+    /// than `2n` texts.
     pub fn build(table: &StringTable) -> Self {
         let mut texts: Vec<IndexEntry> = Vec::with_capacity(table.entries().len() * 2);
-        let mut truncated = false;
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(8);
         for (number, entry) in table.entries().iter().enumerate() {
             let entry_number = u32::try_from(number).expect("a table fits a u32 of entries");
@@ -108,20 +117,19 @@ impl NameIndex {
                     hash: identifier_hash(text.as_bytes()),
                     text: TextRef {
                         entry: entry_number,
+                        // A checked text is at most `MAX_LINE` bytes and the
+                        // range is inside the name it came from.
                         start: start as u32,
                         len: len as u32,
                     },
-                    seq: u32::try_from(texts.len()).expect("a table fits a u32 of texts"),
                 });
             }
         }
-        // By hash, and by the order the table offered the texts within one, so
-        // a hash that repeats a text keeps the first, as the owned derivation
-        // does.
-        texts.sort_unstable_by_key(|entry| (entry.hash, entry.seq));
+        // Stable, so the texts of one hash keep the order the table offered
+        // them and a repeated text is recognised as one candidate.
+        texts.sort_by_key(|entry| entry.hash);
         let mut kept: Vec<IndexEntry> = Vec::new();
         let mut hashes: Vec<u32> = Vec::new();
-        let mut first: Vec<u32> = Vec::new();
         let mut ambiguous = 0;
         let mut start = 0;
         while start < texts.len() {
@@ -130,44 +138,25 @@ impl NameIndex {
             while end < texts.len() && texts[end].hash == hash {
                 end += 1;
             }
-            let group = kept.len();
-            for candidate in &texts[start..end] {
-                let repeated = kept[group..]
-                    .iter()
-                    .any(|existing| same_text(table, existing.text, candidate.text));
-                if repeated {
-                    continue;
+            let group = &texts[start..end];
+            let first = kept.len();
+            if group.len() <= LINEAR_GROUP {
+                for candidate in group {
+                    let repeated = kept[first..]
+                        .iter()
+                        .any(|existing| same_text(table, existing.text, candidate.text));
+                    if !repeated {
+                        kept.push(*candidate);
+                    }
                 }
-                if kept.len() - group >= MAX_CANDIDATES_PER_HASH {
-                    truncated = true;
-                    continue;
-                }
-                kept.push(*candidate);
+            } else {
+                push_distinct_by_text(table, group, &mut kept);
             }
             hashes.push(hash);
-            first.push(texts[start].seq);
-            if kept.len() - group > 1 {
+            if kept.len() - first > 1 {
                 ambiguous += 1;
             }
             start = end;
-        }
-        if hashes.len() > MAX_HASHES {
-            // Which hashes were admitted is decided by when they first
-            // appeared, not by hash order, so the budget is settled here.
-            truncated = true;
-            let mut order: Vec<u32> = (0..hashes.len() as u32).collect();
-            order.sort_unstable_by_key(|group| first[*group as usize]);
-            let mut keep = vec![false; hashes.len()];
-            for &group in &order[..MAX_HASHES] {
-                keep[group as usize] = true;
-            }
-            let (kept, hashes, ambiguous) = filter_groups(&kept, &hashes, &keep);
-            return Self {
-                entries: kept,
-                hashes,
-                ambiguous,
-                truncated,
-            };
         }
         // The candidates are fewer than the texts they were derived from, so
         // the growth capacity is given back rather than kept for the process's
@@ -178,7 +167,6 @@ impl NameIndex {
             entries: kept,
             hashes,
             ambiguous,
-            truncated,
         }
     }
 
@@ -199,11 +187,6 @@ impl NameIndex {
     /// The hashes more than one text reproduces.
     pub fn ambiguous(&self) -> usize {
         self.ambiguous
-    }
-
-    /// Whether a cap cut the index short.
-    pub fn truncated(&self) -> bool {
-        self.truncated
     }
 
     /// The distinct hashes, ascending.
@@ -291,35 +274,37 @@ impl std::fmt::Debug for DerivedNames {
 }
 
 fn same_text(table: &StringTable, left: TextRef, right: TextRef) -> bool {
-    left.len == right.len && left.text(table) == right.text(table)
+    left.len == right.len && left.text_of(table) == right.text_of(table)
 }
 
-/// Keeps the groups `keep` marks, in hash order, and recounts the ambiguous
-/// ones.
-fn filter_groups(
-    kept: &[IndexEntry],
-    hashes: &[u32],
-    keep: &[bool],
-) -> (Vec<IndexEntry>, Vec<u32>, usize) {
-    let mut entries: Vec<IndexEntry> = Vec::with_capacity(kept.len());
-    let mut kept_hashes: Vec<u32> = Vec::new();
-    let mut ambiguous = 0;
-    let mut start = 0;
-    for (group, &hash) in hashes.iter().enumerate() {
-        let mut end = start;
-        while end < kept.len() && kept[end].hash == hash {
-            end += 1;
+/// Pushes the distinct texts of one hash, in table order.
+///
+/// A group larger than [`LINEAR_GROUP`] is deduplicated by sorting its texts,
+/// which keeps the work at `n log n` instead of the pairwise comparison's
+/// `n²`. The result is the same set of texts in the same order.
+fn push_distinct_by_text(table: &StringTable, group: &[IndexEntry], kept: &mut Vec<IndexEntry>) {
+    let mut order: Vec<u32> = (0..group.len() as u32).collect();
+    order.sort_unstable_by(|left, right| {
+        let left_text = group[*left as usize].text;
+        let right_text = group[*right as usize].text;
+        left_text
+            .text_of(table)
+            .cmp(right_text.text_of(table))
+            .then_with(|| left.cmp(right))
+    });
+    let mut distinct: Vec<u32> = Vec::with_capacity(order.len());
+    let mut previous: Option<TextRef> = None;
+    for &index in &order {
+        let text = group[index as usize].text;
+        if previous.is_some_and(|previous| same_text(table, previous, text)) {
+            continue;
         }
-        if keep[group] {
-            kept_hashes.push(hash);
-            if end - start > 1 {
-                ambiguous += 1;
-            }
-            entries.extend_from_slice(&kept[start..end]);
-        }
-        start = end;
+        previous = Some(text);
+        distinct.push(index);
     }
-    (entries, kept_hashes, ambiguous)
+    // Back to table order, which is the order the texts were offered in.
+    distinct.sort_unstable();
+    kept.extend(distinct.into_iter().map(|index| group[index as usize]));
 }
 
 /// The byte ranges of one entry name that
@@ -372,6 +357,32 @@ mod tests {
         let table: &'static StringTable = Box::leak(Box::new(table(text)));
         let index: &'static NameIndex = Box::leak(Box::new(NameIndex::build(table)));
         (table, index)
+    }
+
+    /// A table over text that already outlives the test, built the way the
+    /// generated artifact is: no position index and no copy of a name, so a
+    /// million-entry fixture stays affordable.
+    fn borrowed_table(names: impl IntoIterator<Item = &'static str>) -> &'static StringTable {
+        let entries: Vec<crate::rpf::names::TableEntry> = names
+            .into_iter()
+            .map(|name| crate::rpf::names::TableEntry {
+                name: Cow::Borrowed(name),
+                uses: crate::rpf::names::Use::FILENAME,
+                declared: None,
+            })
+            .collect();
+        Box::leak(Box::new(StringTable::from_records(entries)))
+    }
+
+    /// `count` distinct names of a fixed width, one per line.
+    fn names(count: usize) -> String {
+        let mut out = String::with_capacity(count * 10);
+        for index in 0..count {
+            out.push_str("id");
+            out.push_str(&index.to_string());
+            out.push('\n');
+        }
+        out
     }
 
     /// Paths with extensions, shared components, case variants, a known
@@ -549,6 +560,89 @@ mod tests {
         for handle in handles {
             assert_eq!(handle.join().expect("a reader finished"), first);
         }
+    }
+
+    #[test]
+    fn a_large_collision_group_keeps_every_distinct_text_in_table_order() {
+        // A group larger than `LINEAR_GROUP` is deduplicated by sorting. The
+        // duplicate is the last entry, so it can only be recognised after the
+        // sort, and the kept order stays the table's.
+        let source: &'static str = Box::leak(
+            (0..LINEAR_GROUP + 6)
+                .map(|index| format!("t{index:02}\n"))
+                .collect::<String>()
+                .into_boxed_str(),
+        );
+        let table = borrowed_table(source.lines());
+        let group: Vec<IndexEntry> = (0..source.lines().count())
+            .map(|entry| IndexEntry {
+                hash: 0,
+                text: TextRef {
+                    entry: entry as u32,
+                    start: 0,
+                    len: 3,
+                },
+            })
+            .collect();
+        let mut with_duplicate = group.clone();
+        with_duplicate.push(group[10]);
+
+        let mut kept = Vec::new();
+        push_distinct_by_text(table, &with_duplicate, &mut kept);
+        let texts: Vec<&str> = kept.iter().map(|entry| entry.text.text_of(table)).collect();
+        assert_eq!(texts, source.lines().collect::<Vec<&str>>());
+    }
+
+    #[test]
+    fn a_catalog_beyond_the_former_hash_budget_keeps_every_name() {
+        // The removed budget admitted 1,048,576 distinct hashes. This corpus
+        // has more, and the last name is offered after the old cut-off, so a
+        // surviving budget would have dropped it.
+        const COUNT: usize = 1_056_000;
+        let source: &'static str = Box::leak(names(COUNT).into_boxed_str());
+        let table = borrowed_table(source.lines());
+        assert!(!table.truncated());
+        let index: &'static NameIndex = Box::leak(Box::new(NameIndex::build(table)));
+        let mut catalog = Catalog::from_derived(DerivedNames::new(table, index));
+
+        assert!(catalog.len() > 1_048_576, "only {} hashes", catalog.len());
+        assert!(
+            catalog.len() > COUNT - 1_000,
+            "{} of {COUNT} names",
+            catalog.len()
+        );
+        assert!(!catalog.truncated());
+        for name in ["id0", "id528000", "id1055999"] {
+            assert!(
+                catalog.resolves(identifier_hash(name.as_bytes())),
+                "{name} does not resolve"
+            );
+        }
+        let hashes: Vec<u32> = catalog.identifiers().collect();
+        assert_eq!(hashes.len(), catalog.len());
+
+        // An overlay above the old budget: names the index already holds add
+        // nothing, names it does not add exactly their own hashes.
+        let mut overlay = Catalog::new();
+        for name in ["id0", "id1055999", "beyond-table-a", "beyond-table-b"] {
+            assert!(
+                overlay
+                    .insert(name, super::super::Source::Dictionary)
+                    .is_some()
+            );
+        }
+        let added = ["beyond-table-a", "beyond-table-b"]
+            .iter()
+            .filter(|name| catalog.status(identifier_hash(name.as_bytes())) == Status::Unresolved)
+            .count();
+        assert_eq!(added, 2, "the overlay names are new");
+        let before = catalog.len();
+        catalog.merge(overlay);
+        assert_eq!(catalog.len(), before + added);
+        assert!(catalog.len() > 1_048_576);
+        let shared = catalog.lookup(identifier_hash(b"id0"));
+        assert_eq!(shared.len(), 1);
+        assert_eq!(shared[0].sources, [super::super::Source::Dictionary]);
     }
 
     #[test]

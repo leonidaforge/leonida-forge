@@ -41,8 +41,8 @@ shapes give the same answer:
 `NameIndex::build` walks a table once and stores a sorted record per candidate
 text: the 32-bit identifier hash and the entry position plus byte range of the
 text. The text stays in the table, so a built-in name is never copied. Each
-record is 20 bytes. The built-in tables produce 2,363,729 texts and 981,035
-stored candidates, about 23 MiB including the distinct-hash list.
+record is 16 bytes. The built-in tables produce 2,363,729 texts and 981,035
+stored candidates, about 19 MiB including the distinct-hash list.
 
 A catalog is a stack of layers, read in order:
 
@@ -73,12 +73,25 @@ shared as an `Arc<[Candidate]>`. Two threads that ask for the same hash may both
 build it; one insert wins and both get equal sets. No lock is held while a table
 is read, so readers cannot deadlock.
 
-The candidate cap applies to the merged set, not to one layer, and a dropped
-candidate sets `truncated` as the owned derivation reports it. The hash budget
-is applied when an index is built, in table order, and when a direct layer is
-filled; a merged catalog counts the union of its layers. That differs from the
-owned derivation only for a corpus above 1,048,576 distinct metadata hashes,
-which the built-in tables are not.
+Nothing caps admission. A hash keeps every distinct text that reproduces it,
+and a catalog keeps every hash its sources offer, however many that is. The
+owned and indexed shapes therefore name the same set, and an overlay never loses a
+name to a cardinality limit.
+
+The only limits left bound what a table is read from: `StringTable` refuses a
+file above 16 MiB, a line above 4,096 bytes and more than four million entries,
+and a schema name file above 16 MiB. They are read limits, not name limits. A
+table one of them cut reports `StringTable::truncated`, and a catalog derived
+from such a table reports the same through `Catalog::truncated`, so an
+incomplete result is never presented as complete. No catalog-level counter
+drops a valid name, and none sets that flag.
+
+A catalog's memory follows the text its tables hold. A text costs one
+sixteen-byte record, and a table of `n` bytes offers fewer than `2n` texts
+because every component needs a byte and a separator. A pathological table is
+therefore proportional to its own size rather than unbounded. Allocation
+failure is reported as the process's allocator failure, as everywhere else in
+the crate.
 
 `len` and `status_counts` answer from the index counts without materializing
 anything. A hash a direct layer also names is resolved and recounted, so an
