@@ -262,23 +262,30 @@ pub fn discover(
             map_budget_reached = true;
             break;
         }
+        let remaining = limits.max_decoded_bytes.saturating_sub(placement_bytes);
+        if remaining == 0 {
+            diagnostics.placement_byte_budget_reached = true;
+            break;
+        }
         let estimated = entry.logical_size.unwrap_or(0);
-        if placement_bytes.saturating_add(estimated) > limits.max_decoded_bytes {
+        if estimated > remaining {
             diagnostics.placement_byte_budget_reached = true;
             break;
         }
         let resource = ResourceId::from_entry(&scope, &entry);
-        match decode_odrp(&scope, &entry, limits.max_decoded_bytes, &cancel) {
-            Ok(document) => match decode_source_map(&document, resource, entry.display()) {
-                Ok(map) => {
-                    placement_bytes = placement_bytes.saturating_add(estimated.max(1));
-                    diagnostics.maps_decoded += 1;
-                    maps.push(map);
+        match decode_odrp(&scope, &entry, remaining, &cancel) {
+            Ok((document, actual_bytes)) => {
+                placement_bytes = placement_bytes.saturating_add(actual_bytes);
+                match decode_source_map(&document, resource, entry.display()) {
+                    Ok(map) => {
+                        diagnostics.maps_decoded += 1;
+                        maps.push(map);
+                    }
+                    Err(reason) => diagnostics
+                        .placement_failures
+                        .push(format!("{}: {reason}", entry.display())),
                 }
-                Err(reason) => diagnostics
-                    .placement_failures
-                    .push(format!("{}: {reason}", entry.display())),
-            },
+            }
             Err(reason) => diagnostics.placement_failures.push(reason),
         }
     }
@@ -547,25 +554,27 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
                 catalog.diagnostics.depth_reached = true;
             }
             if entry.type_id == Some(74) {
-                let estimated = entry.logical_size.unwrap_or(0);
-                if catalog
-                    .diagnostics
-                    .support_decoded_bytes
-                    .saturating_add(estimated)
-                    > limits.max_support_decoded_bytes
-                {
+                let remaining = limits
+                    .max_support_decoded_bytes
+                    .saturating_sub(catalog.diagnostics.support_decoded_bytes);
+                if remaining == 0 {
                     catalog.diagnostics.support_byte_budget_reached = true;
                     continue;
                 }
-                match decode_odrp(&archive, entry, limits.max_support_decoded_bytes, cancel) {
-                    Ok(document) => {
-                        let (definitions, invalid) = decode_archetypes(&document, resource);
-                        catalog.diagnostics.archetype_tables_decoded += 1;
-                        catalog.diagnostics.archetype_records += definitions.len();
+                let estimated = entry.logical_size.unwrap_or(0);
+                if estimated > remaining {
+                    catalog.diagnostics.support_byte_budget_reached = true;
+                    continue;
+                }
+                match decode_odrp(&archive, entry, remaining, cancel) {
+                    Ok((document, actual_bytes)) => {
                         catalog.diagnostics.support_decoded_bytes = catalog
                             .diagnostics
                             .support_decoded_bytes
-                            .saturating_add(estimated.max(1));
+                            .saturating_add(actual_bytes);
+                        let (definitions, invalid) = decode_archetypes(&document, resource);
+                        catalog.diagnostics.archetype_tables_decoded += 1;
+                        catalog.diagnostics.archetype_records += definitions.len();
                         catalog.diagnostics.support_failures.extend(invalid);
                         for definition in definitions {
                             catalog.archetypes.insert(definition);
@@ -692,7 +701,7 @@ mod tests {
             .iter()
             .find(|entry| entry.row == Some(87))
             .expect("row 87");
-        let document =
+        let (document, _) =
             decode_odrp(&scope, ztyp_entry, 64 * 1024 * 1024, &cancel).expect("ztyp document");
         let (definitions, invalid) =
             decode_archetypes(&document, ResourceId::from_entry(&scope, ztyp_entry));
@@ -791,7 +800,7 @@ mod tests {
             .into_iter()
             .find(|entry| entry.display() == "n03_e04_hd_0_154_182.zmap")
             .expect("terrain map");
-        let document =
+        let (document, _) =
             decode_odrp(&scope, &entry, 64 * 1024 * 1024, &cancel).expect("terrain document");
         let map = decode_source_map(
             &document,

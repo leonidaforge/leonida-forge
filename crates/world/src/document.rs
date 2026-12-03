@@ -11,12 +11,13 @@ pub(crate) fn decode_odrp(
     entry: &ArchiveEntry,
     max_bytes: u64,
     cancel: &AtomicBool,
-) -> Result<odrp::Document, String> {
+) -> Result<(odrp::Document, u64), String> {
     let mut bytes = Vec::new();
     archive
         .write_entry(entry, &mut bytes, max_bytes, cancel)
         .map_err(|err| format!("{}: {err}", entry.display()))?;
-    if bytes.len() as u64 > max_bytes {
+    let decoded_bytes = bytes.len() as u64;
+    if decoded_bytes > max_bytes {
         return Err(format!(
             "{}: decoded payload is over the {max_bytes} byte limit",
             entry.display()
@@ -48,7 +49,7 @@ pub(crate) fn decode_odrp(
     let document = lforge_core::metadata::decode_with_split(&bytes, Some(split))
         .map_err(|err| format!("{}: {err}", entry.display()))?;
     match document {
-        Document::Odrp(document) => Ok(*document),
+        Document::Odrp(document) => Ok((*document, decoded_bytes)),
         other => Err(format!(
             "{}: decoded as {}, not 0DRP",
             entry.display(),
