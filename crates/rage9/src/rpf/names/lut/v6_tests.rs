@@ -244,23 +244,29 @@ fn a_key_the_file_calls_both_named_and_unresolved_is_written_once() {
 }
 
 #[test]
-fn a_text_that_cannot_fit_a_record_line_is_counted_not_dropped() {
+fn a_text_longer_than_the_former_record_limit_round_trips() {
     let key = Key::Hash64(hash64(b"levels/props/a"));
-    let long = "a".repeat(MAX_LINE);
+    let long = format!("levels/props/{}", "a".repeat(5000));
     let table = Lut::stems(
         Class::Hash64,
         [
             (key, "levels/props/a".to_string(), Use::FILENAME),
-            (Key::Hash64(hash64(long.as_bytes())), long, Use::FILENAME),
+            (
+                Key::Hash64(hash64(long.as_bytes())),
+                long.clone(),
+                Use::FILENAME,
+            ),
         ],
     )
     .unwrap();
-    assert_eq!(table.strings().len(), 1);
-    assert_eq!(table.rejected(), 1);
+    assert_eq!(table.strings().len(), 2);
+    assert_eq!(table.rejected(), 0);
     let text = table.to_text();
     assert!(
-        text.lines().all(|line| line.len() <= MAX_LINE),
-        "the writer must not produce a line its reader refuses"
+        text.lines().any(|line| line.len() > 4096),
+        "the writer must keep a record above the former line ceiling"
     );
-    assert!(Lut::parse(text.as_bytes()).is_ok());
+    let parsed = Lut::parse(text.as_bytes()).expect("the writer's output parses");
+    assert_eq!(parsed.strings().len(), 2);
+    assert!(parsed.strings().iter().any(|record| record.text == long));
 }

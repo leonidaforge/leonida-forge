@@ -34,12 +34,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Cursor};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::rpf::names::StringTable;
+use crate::rpf::names::lines::LineReader;
 use crate::rpf::names::table::is_checked_name;
 
 use super::hash::identifier_hash;
@@ -50,10 +51,6 @@ use super::inventory::{Category, Inventory};
 pub const VERSION: u32 = 1;
 /// The domain a schema name file declares.
 pub const DOMAIN: &str = "metadata32";
-/// Larger schema name files are rejected.
-pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Longer lines are rejected.
-pub const MAX_LINE: usize = 4096;
 
 const VERSION_MARKER: &str = "# leonida-forge-schema-names:";
 const DOMAIN_MARKER: &str = "# domain:";
@@ -236,7 +233,6 @@ impl Resolution {
 #[derive(Debug)]
 pub enum CatalogError {
     Io(io::Error),
-    TooLarge { len: u64, limit: u64 },
     Invalid { line: usize, message: String },
 }
 
@@ -244,10 +240,6 @@ impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CatalogError::Io(err) => err.fmt(f),
-            CatalogError::TooLarge { len, limit } => write!(
-                f,
-                "the name file is {len} bytes, larger than the {limit}-byte limit"
-            ),
             CatalogError::Invalid { line, message } => write!(f, "line {line}: {message}"),
         }
     }
@@ -294,9 +286,6 @@ pub struct Catalog {
     layers: Vec<Layer>,
     /// Texts each source offered, whether or not they matched anything.
     scanned: BTreeMap<Source, u64>,
-    /// A source table a read limit cut, so names may be missing. Set by
-    /// [`Catalog::from_table`] and propagated by [`Catalog::merge`].
-    truncated: bool,
     /// Candidates materialized per hash. Only a catalog with an indexed layer
     /// fills it; every other catalog answers from its own map.
     cache: RwLock<HashMap<u32, Candidates>>,
@@ -353,7 +342,6 @@ impl Clone for Catalog {
         Self {
             layers: self.layers.clone(),
             scanned: self.scanned.clone(),
-            truncated: self.truncated,
             cache: RwLock::new(HashMap::new()),
         }
     }
@@ -363,16 +351,13 @@ impl fmt::Debug for Catalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Catalog")
             .field("layers", &self.layers)
-            .field("truncated", &self.truncated())
             .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for Catalog {
     fn eq(&self, other: &Self) -> bool {
-        self.layers == other.layers
-            && self.scanned == other.scanned
-            && self.truncated() == other.truncated()
+        self.layers == other.layers && self.scanned == other.scanned
     }
 }
 
@@ -458,8 +443,6 @@ impl Catalog {
                 catalog.insert_name(component, Source::Dictionary);
             }
         }
-        // A table a byte or entry limit cut cannot name everything it holds.
-        catalog.truncated = table.truncated();
         catalog
     }
 
@@ -470,20 +453,6 @@ impl Catalog {
             layers: vec![Layer::Derived(names)],
             ..Self::default()
         }
-    }
-
-    /// Whether a source table was cut by a read limit, so some names may be
-    /// missing.
-    ///
-    /// No catalog-level limit sets this. A table is bounded by the byte, line
-    /// and entry limits of its reader, and those are the only ways a valid name
-    /// can be absent from a catalog.
-    pub fn truncated(&self) -> bool {
-        self.truncated
-            || self.layers.iter().any(|layer| match layer {
-                Layer::Owned(_) => false,
-                Layer::Derived(names) => names.table().truncated(),
-            })
     }
 
     /// The distinct hashes with at least one candidate.
@@ -691,7 +660,6 @@ impl Catalog {
     /// Adds every candidate `other` holds, after everything this catalog
     /// already has. Duplicate texts keep both sources.
     pub fn merge(&mut self, other: Catalog) {
-        self.truncated |= other.truncated();
         let Catalog {
             layers, scanned, ..
         } = other;
@@ -947,32 +915,29 @@ impl Catalog {
         out
     }
 
-    /// Reads a schema name file. Oversized files, a wrong domain, malformed
-    /// records and an adjudicated record that does not reproduce its hash are
-    /// errors.
+    /// Reads a complete schema name file. A wrong domain, malformed records and
+    /// an adjudicated record that does not reproduce its hash are errors.
     pub fn read(path: &Path) -> Result<Self, CatalogError> {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(CatalogError::TooLarge {
-                len: bytes.len() as u64,
-                limit: MAX_BYTES,
-            });
-        }
-        Self::parse(&bytes)
+        Self::parse_reader(BufReader::new(fs::File::open(path)?))
     }
 
+    /// Parses a complete byte slice. A slice cannot fail to read, so this
+    /// convenience form delegates to [`Catalog::parse_reader`].
     pub fn parse(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        Self::parse_reader(Cursor::new(bytes))
+    }
+
+    /// Parses records from `reader` through EOF. A record has no line-size
+    /// ceiling. I/O errors are returned, never treated as EOF.
+    pub fn parse_reader<R: BufRead>(reader: R) -> Result<Self, CatalogError> {
         let mut version = None;
         let mut domain = None;
         let mut catalog = Self::new();
-        for (number, raw) in bytes.split(|&byte| byte == b'\n').enumerate() {
-            let line_number = number + 1;
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let text = std::str::from_utf8(line).map_err(|_| invalid(line_number, "not UTF-8"))?;
+        let mut lines = LineReader::new(reader);
+        let mut buffer = Vec::new();
+        while let Some(line_number) = lines.read_line(&mut buffer)? {
+            let text =
+                std::str::from_utf8(&buffer).map_err(|_| invalid(line_number, "not UTF-8"))?;
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
@@ -1001,7 +966,7 @@ impl Catalog {
                         ),
                     ));
                 }
-                domain = Some(declared);
+                domain = Some(declared.to_string());
                 continue;
             }
             if trimmed.starts_with('#') {
@@ -1011,12 +976,6 @@ impl Catalog {
                 return Err(invalid(
                     line_number,
                     "the version and domain declarations must come before the first record",
-                ));
-            }
-            if trimmed.len() > MAX_LINE {
-                return Err(invalid(
-                    line_number,
-                    &format!("the line is longer than {MAX_LINE} bytes"),
                 ));
             }
             let fields: Vec<&str> = trimmed.split('\t').collect();
@@ -1323,8 +1282,7 @@ mod tests {
         &'static StringTable,
         &'static crate::schema::index::NameIndex,
     ) {
-        let table: &'static StringTable =
-            Box::leak(Box::new(StringTable::parse(text.as_bytes(), false)));
+        let table: &'static StringTable = Box::leak(Box::new(StringTable::parse(text.as_bytes())));
         let index: &'static crate::schema::index::NameIndex =
             Box::leak(Box::new(crate::schema::index::NameIndex::build(table)));
         (table, index)
@@ -1519,7 +1477,6 @@ mod tests {
             records.last().copied(),
             Some("0x18BED31F\tcandidate39\texecutable")
         );
-        assert!(!catalog.truncated());
     }
 
     #[test]
@@ -1568,26 +1525,24 @@ mod tests {
     }
 
     #[test]
-    fn a_table_a_read_limit_cut_reports_itself() {
-        // A cut read drops the incomplete final line and says so, and a
-        // catalog must not present the result as complete.
-        let table = StringTable::parse(b"Position\nFlags\nfMa", true);
-        assert!(table.truncated());
-        let cut = Catalog::from_table(&table);
-        assert!(cut.truncated());
-
-        let mut merged = Catalog::new();
-        merged.insert("elue", Source::Dictionary);
-        assert!(!merged.truncated());
-        merged.merge(cut);
-        assert!(merged.truncated(), "a merge keeps the incompleteness");
+    fn a_final_table_record_without_a_newline_is_included() {
+        let table = StringTable::parse(b"Position\nFlags\nfMa");
+        assert_eq!(table.entries().len(), 3);
+        let catalog = Catalog::from_table(&table);
+        assert!(matches!(
+            catalog.resolve(identifier_hash(b"fMa")),
+            Resolution::Unique(_)
+        ));
 
         let source: &'static StringTable =
-            Box::leak(Box::new(StringTable::parse(b"Position\nfMa", true)));
+            Box::leak(Box::new(StringTable::parse(b"Position\nfMa")));
         let index: &'static crate::schema::index::NameIndex =
             Box::leak(Box::new(crate::schema::index::NameIndex::build(source)));
         let derived = Catalog::from_derived(DerivedNames::new(source, index));
-        assert!(derived.truncated(), "the indexed shape reports it as well");
+        assert!(matches!(
+            derived.resolve(identifier_hash(b"fMa")),
+            Resolution::Unique(_)
+        ));
     }
 
     #[test]
@@ -1609,7 +1564,7 @@ mod tests {
 
     #[test]
     fn a_name_table_offers_its_components_and_stems() {
-        let table = StringTable::parse(b"data/effects/vfxglassinfo.zmt\n", false);
+        let table = StringTable::parse(b"data/effects/vfxglassinfo.zmt\n");
         let catalog = Catalog::from_table(&table);
         assert_eq!(
             catalog.lookup(identifier_hash(b"vfxglassinfo"))[0].text,

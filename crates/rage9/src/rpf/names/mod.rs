@@ -13,6 +13,7 @@
 //! executable build e95020b2.
 
 use std::collections::HashMap;
+use std::io::{self, BufRead};
 
 use super::metadata::{Entry, Error, Metadata};
 
@@ -22,6 +23,7 @@ pub mod extract;
 pub mod harvest;
 pub mod index;
 mod keys;
+pub(crate) mod lines;
 pub mod lut;
 pub mod reference;
 pub mod resolve;
@@ -29,6 +31,9 @@ pub mod suffix;
 pub mod table;
 pub mod uses;
 mod verify;
+
+#[cfg(test)]
+mod streaming_tests;
 
 pub use builtin::Builtin;
 pub use extract::{
@@ -40,13 +45,53 @@ pub use harvest::{
 };
 pub use index::{HashIndex, Occurrence};
 pub use keys::{Class, Key, fold, hash64, joaat};
-pub use lut::{Lut, LutEntry, LutError, LutString};
+pub use lut::{Lut, LutEntry, LutError, LutString, is_lut};
 pub use resolve::{
     CandidateOutcome, CandidateResult, CandidateSource, Name, Namespace, Resolution, ResolutionSet,
     Resolver, RowNames,
 };
 pub use table::{IndexedTable, StringTable, TableEntry};
 pub use uses::Use;
+
+/// The three text formats accepted as an external name file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameFileKind {
+    /// A versioned LUT with hash and text records.
+    Lut,
+    /// A metadata schema name file.
+    Catalog,
+    /// A local `.names.txt` table.
+    Table,
+}
+
+/// Detects the name-file format from its first declaration.
+///
+/// Blank and comment lines before the declaration are skipped. The caller
+/// passes a reader opened for detection and opens the file again for parsing,
+/// so detection never consumes the stream a parser needs.
+pub fn name_file_kind<R: BufRead>(reader: R) -> io::Result<NameFileKind> {
+    let mut lines = lines::LineReader::new(reader);
+    let mut buffer = Vec::new();
+    while lines.read_line(&mut buffer)?.is_some() {
+        let line = buffer.as_slice();
+        let text = String::from_utf8_lossy(line);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if crate::schema::catalog::is_catalog(line) {
+            return Ok(NameFileKind::Catalog);
+        }
+        if is_lut(line) {
+            return Ok(NameFileKind::Lut);
+        }
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        return Ok(NameFileKind::Table);
+    }
+    Ok(NameFileKind::Table)
+}
 
 /// The type ID of nested archives, extension `rpf`.
 pub const RPF_TYPE: u8 = 0;

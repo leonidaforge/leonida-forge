@@ -185,18 +185,12 @@ fn the_generated_artifact_is_deterministic() {
 
 #[test]
 fn a_complete_merge_passes_the_completeness_check() {
-    assert!(verify_merge(false, 2, 2).is_ok());
-}
-
-#[test]
-fn a_truncated_merge_fails_the_completeness_check() {
-    let error = verify_merge(true, 2, 2).expect_err("a truncated merge is a build failure");
-    assert!(error.contains("entry limit"), "{error}");
+    assert!(verify_merge(2, 2).is_ok());
 }
 
 #[test]
 fn a_missing_merged_entry_fails_the_completeness_check() {
-    let error = verify_merge(false, 1, 2).expect_err("a missing entry is a build failure");
+    let error = verify_merge(1, 2).expect_err("a missing entry is a build failure");
     assert!(error.contains("would not reproduce"), "{error}");
 }
 
@@ -214,8 +208,7 @@ fn duplicate_records_do_not_fail_the_merge() {
         uses: Use::TEXT,
         declared: Some(key),
     }));
-    assert!(!table.truncated());
-    assert!(verify_merge(table.truncated(), table.entries().len(), 1).is_ok());
+    assert!(verify_merge(table.entries().len(), 1).is_ok());
 }
 
 #[test]

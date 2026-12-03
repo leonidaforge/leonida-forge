@@ -58,7 +58,7 @@ use std::fmt;
 
 use super::keys::{Class, Key};
 use super::lut::{Lut, LutEntry, LutString};
-use super::table::{MAX_ENTRIES, StringTable, TableEntry};
+use super::table::{StringTable, TableEntry};
 use super::uses::Use;
 
 pub(crate) const MAGIC: [u8; 8] = *b"LFLUTBIN";
@@ -141,14 +141,9 @@ struct Record<'a> {
 }
 
 /// Checks that the merged table holds every record the sources intended to
-/// add. A duplicate is deliberately not added and is not a loss; reaching
-/// [`MAX_ENTRIES`] is, and so is any count that disagrees with the records.
-fn verify_merge(truncated: bool, merged: usize, expected: usize) -> Result<(), String> {
-    if truncated {
-        return Err(format!(
-            "the merged table reached the {MAX_ENTRIES}-entry limit; the built-in LUT would silently lose names"
-        ));
-    }
+/// add. A duplicate is deliberately not added and is not a loss; any count that
+/// disagrees with the records is.
+fn verify_merge(merged: usize, expected: usize) -> Result<(), String> {
     if merged != expected {
         return Err(format!(
             "the merged table holds {merged} entries, but {expected} records were kept; the built-in LUT would not reproduce the canonical sources"
@@ -254,8 +249,7 @@ pub(crate) fn encode(sources: &[(Class, &Lut)]) -> Vec<u8> {
         .iter()
         .filter(|record| record.name.is_some() && !record.omitted)
         .count();
-    verify_merge(merged.truncated(), merged.entries().len(), expected)
-        .unwrap_or_else(|err| panic!("{err}"));
+    verify_merge(merged.entries().len(), expected).unwrap_or_else(|err| panic!("{err}"));
 
     // Assign one offset per distinct text, in first-use order, so the artifact
     // is deterministic and repeated names are stored once.

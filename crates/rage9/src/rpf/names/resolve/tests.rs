@@ -32,7 +32,7 @@ fn entry(row: u32, type_id: Option<u8>, hash: Option<u64>, key: Option<u32>) -> 
 }
 
 fn parse(text: &str) -> StringTable {
-    StringTable::parse(text.as_bytes(), false)
+    StringTable::parse(text.as_bytes())
 }
 
 fn resolve(table: &StringTable, entries: &[Entry]) -> ResolutionSet {
@@ -721,10 +721,8 @@ fn equal_length_builtin_tables_keep_their_own_answers() {
 fn repeated_and_concurrent_resolution_is_deterministic() {
     let hash = hash64(b"a/b");
     let key = joaat(b"readme");
-    let local = StringTable::parse(
-        format!("a/b.rpf\nkey32:{key:08X}\treadme\nmissing.rpf\n").as_bytes(),
-        false,
-    );
+    let local =
+        StringTable::parse(format!("a/b.rpf\nkey32:{key:08X}\treadme\nmissing.rpf\n").as_bytes());
     let builtin = parse(&format!(
         "hash64:{hash:016X}\ta/b\nkey32:{key:08X}\treadme-builtin"
     ));

@@ -12,6 +12,8 @@ use std::path::PathBuf;
 mod builtin_format;
 #[path = "src/rpf/names/keys.rs"]
 mod keys;
+#[path = "src/rpf/names/lines.rs"]
+mod lines;
 #[allow(dead_code)]
 #[path = "src/rpf/names/lut.rs"]
 mod lut;
@@ -43,9 +45,10 @@ pub mod schema {
 }
 
 /// The sources whose change invalidates the artifact.
-const SOURCES: [&str; 7] = [
+const SOURCES: [&str; 8] = [
     "src/rpf/names/keys.rs",
     "src/rpf/names/uses.rs",
+    "src/rpf/names/lines.rs",
     "src/rpf/names/table.rs",
     "src/rpf/names/verify.rs",
     "src/rpf/names/lut.rs",

@@ -36,10 +36,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Cursor};
 use std::path::Path;
 
-use super::table::{MAX_ENTRIES, MAX_LINE, checked_name};
+use super::lines::LineReader;
+use super::table::checked_name;
 use super::uses::Use;
 use super::verify::verifies;
 use super::{Class, Key, hash64, joaat};
@@ -65,17 +66,28 @@ pub const VERSION_STEMS: u32 = 5;
 /// not. A key with no text leaves both trailing columns empty, because a key
 /// nothing names has no use either.
 pub const VERSION_USES: u32 = 6;
-/// Larger LUT files are rejected. The limit was 16 MiB before the LUT carried
-/// the complete key set. A version 5 file holds one record per named key, so
-/// the largest this installation has produced is 42 MB.
-pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
-/// Unnamed keys one LUT may hold.
-pub const MAX_UNNAMED: usize = 4 << 20;
-/// General string records one LUT may hold.
-pub const MAX_STRINGS: usize = 4 << 20;
 
 const VERSION_MARKER: &str = "# leonida-forge-lut:";
 const NAMESPACE_MARKER: &str = "# namespace:";
+
+/// Whether `bytes` start with a LUT declaration after an optional BOM and
+/// leading blank or comment lines.
+pub fn is_lut(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with(VERSION_MARKER) {
+            return true;
+        }
+        if !trimmed.starts_with('#') {
+            return false;
+        }
+    }
+    false
+}
 /// The only third field a version 3 record may carry.
 const STRING_KIND: &str = "string";
 /// The record kinds a version 4 field may carry.
@@ -87,7 +99,6 @@ const NO_TEXT: &str = "*";
 #[derive(Debug)]
 pub enum LutError {
     Io(io::Error),
-    TooLarge { len: u64, limit: u64 },
     Invalid { line: usize, message: String },
 }
 
@@ -95,10 +106,6 @@ impl fmt::Display for LutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LutError::Io(err) => err.fmt(f),
-            LutError::TooLarge { len, limit } => write!(
-                f,
-                "the LUT is {len} bytes, larger than the {limit}-byte limit"
-            ),
             LutError::Invalid { line, message } => write!(f, "line {line}: {message}"),
         }
     }
@@ -123,13 +130,6 @@ pub fn reproduces(text: &str, key: Key) -> bool {
         Key::Key32(value) => joaat(text.as_bytes()) == value,
         Key::Metadata32(value) => crate::schema::identifier_hash(text.as_bytes()) == value,
     }
-}
-
-/// Whether a version 6 record with this text and use fits the line a reader
-/// will accept: the hash, two tabs and the use field take the rest of it.
-fn fits_record_line(namespace: Class, text: &str, uses: Use) -> bool {
-    let hash = 2 + namespace.width();
-    2 + hash + text.len() + uses.to_field().len() <= MAX_LINE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -173,24 +173,22 @@ pub struct Lut {
 }
 
 impl Lut {
-    /// Reads a LUT. Oversized files, malformed records and missing or
-    /// conflicting declarations are errors.
+    /// Reads a complete LUT. Malformed records and missing or conflicting
+    /// declarations are errors.
     pub fn read(path: &Path) -> Result<Self, LutError> {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err(LutError::TooLarge {
-                len: bytes.len() as u64,
-                limit: MAX_BYTES,
-            });
-        }
-        Self::parse(&bytes)
+        Self::parse_reader(BufReader::new(fs::File::open(path)?))
     }
 
+    /// Parses a complete byte slice. A slice cannot fail to read, so this
+    /// convenience form delegates to [`Lut::parse_reader`].
     pub fn parse(bytes: &[u8]) -> Result<Self, LutError> {
-        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+        Self::parse_reader(Cursor::new(bytes))
+    }
+
+    /// Parses records from `reader` through EOF. A record may cross a buffer
+    /// boundary and has no line-size ceiling. I/O errors are returned, never
+    /// treated as EOF.
+    pub fn parse_reader<R: BufRead>(reader: R) -> Result<Self, LutError> {
         let mut version = None;
         let mut namespace = None;
         let mut entries = Vec::new();
@@ -202,10 +200,11 @@ impl Lut {
         let mut unnamed_seen = HashSet::new();
         let mut duplicates = 0;
         let mut stems = false;
-        for (number, raw) in bytes.split(|&byte| byte == b'\n').enumerate() {
-            let line_number = number + 1;
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
-            let text = std::str::from_utf8(line).map_err(|_| invalid(line_number, "not UTF-8"))?;
+        let mut lines = LineReader::new(reader);
+        let mut buffer = Vec::new();
+        while let Some(line_number) = lines.read_line(&mut buffer)? {
+            let text =
+                std::str::from_utf8(&buffer).map_err(|_| invalid(line_number, "not UTF-8"))?;
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 continue;
@@ -264,9 +263,6 @@ impl Lut {
             let declared_version = version.ok_or_else(|| {
                 invalid(line_number, "a record appears before the format version")
             })?;
-            if line.len() > MAX_LINE {
-                return Err(invalid(line_number, "the line is too long"));
-            }
             let fields: Vec<&str> = text.split('\t').collect();
             if declared_version < VERSION_EVIDENCE && fields.len() > 3 {
                 return Err(invalid(
@@ -313,12 +309,6 @@ impl Lut {
                                 "a record without a text cannot state a use",
                             ));
                         }
-                        if unnamed.len() >= MAX_UNNAMED {
-                            return Err(invalid(
-                                line_number,
-                                &format!("more than {MAX_UNNAMED} unnamed keys"),
-                            ));
-                        }
                         if !unnamed_seen.insert(hash) {
                             duplicates += 1;
                             continue;
@@ -344,12 +334,6 @@ impl Lut {
                         strings[index].uses = strings[index].uses.union(uses);
                         continue;
                     }
-                    if strings.len() >= MAX_STRINGS {
-                        return Err(invalid(
-                            line_number,
-                            &format!("more than {MAX_STRINGS} string records"),
-                        ));
-                    }
                     string_at.insert((hash, text.clone()), strings.len());
                     strings.push(LutString {
                         verified: reproduces(&text, hash),
@@ -366,12 +350,6 @@ impl Lut {
                         ));
                     }
                     let hash = parse_hash(hash.trim(), namespace, line_number)?;
-                    if unnamed.len() >= MAX_UNNAMED {
-                        return Err(invalid(
-                            line_number,
-                            &format!("more than {MAX_UNNAMED} unnamed keys"),
-                        ));
-                    }
                     if !unnamed_seen.insert(hash) {
                         duplicates += 1;
                         continue;
@@ -396,12 +374,6 @@ impl Lut {
                             duplicates += 1;
                             continue;
                         }
-                        if strings.len() >= MAX_STRINGS {
-                            return Err(invalid(
-                                line_number,
-                                &format!("more than {MAX_STRINGS} string records"),
-                            ));
-                        }
                         strings.push(string);
                         continue;
                     }
@@ -415,12 +387,6 @@ impl Lut {
                     if !named_seen.insert(entry.clone()) {
                         duplicates += 1;
                         continue;
-                    }
-                    if entries.len() >= MAX_ENTRIES {
-                        return Err(invalid(
-                            line_number,
-                            &format!("more than {MAX_ENTRIES} entries"),
-                        ));
                     }
                     entries.push(entry);
                 }
@@ -451,12 +417,6 @@ impl Lut {
                     if !string_seen.insert((string.hash, string.text.clone())) {
                         duplicates += 1;
                         continue;
-                    }
-                    if strings.len() >= MAX_STRINGS {
-                        return Err(invalid(
-                            line_number,
-                            &format!("more than {MAX_STRINGS} string records"),
-                        ));
                     }
                     strings.push(string);
                 }
@@ -492,12 +452,6 @@ impl Lut {
                                 duplicates += 1;
                                 continue;
                             }
-                            if entries.len() >= MAX_ENTRIES {
-                                return Err(invalid(
-                                    line_number,
-                                    &format!("more than {MAX_ENTRIES} entries"),
-                                ));
-                            }
                             entries.push(entry);
                         }
                         STRING_KIND => {
@@ -514,24 +468,12 @@ impl Lut {
                                 duplicates += 1;
                                 continue;
                             }
-                            if strings.len() >= MAX_STRINGS {
-                                return Err(invalid(
-                                    line_number,
-                                    &format!("more than {MAX_STRINGS} string records"),
-                                ));
-                            }
                             strings.push(string);
                         }
                         UNNAMED_KIND if *value == NO_TEXT => {
                             if !unnamed_seen.insert(hash) {
                                 duplicates += 1;
                                 continue;
-                            }
-                            if unnamed.len() >= MAX_UNNAMED {
-                                return Err(invalid(
-                                    line_number,
-                                    &format!("more than {MAX_UNNAMED} unnamed keys"),
-                                ));
                             }
                             unnamed.push(hash);
                         }
@@ -672,9 +614,6 @@ impl Lut {
                 duplicates += 1;
                 continue;
             }
-            if entries.len() >= MAX_ENTRIES {
-                return Err(invalid(0, &format!("more than {MAX_ENTRIES} entries")));
-            }
             entries.push(entry);
         }
         let mut named_keys: HashSet<Key> = entries.iter().map(|entry| entry.hash).collect();
@@ -707,12 +646,6 @@ impl Lut {
                 duplicates += 1;
                 continue;
             }
-            if string_records.len() >= MAX_STRINGS {
-                return Err(invalid(
-                    0,
-                    &format!("more than {MAX_STRINGS} string records"),
-                ));
-            }
             named_keys.insert(hash);
             string_records.push(record);
         }
@@ -727,9 +660,6 @@ impl Lut {
             }
             if named_keys.contains(&key) || !key_seen.insert(key) {
                 continue;
-            }
-            if keys.len() >= MAX_UNNAMED {
-                return Err(invalid(0, &format!("more than {MAX_UNNAMED} unnamed keys")));
             }
             keys.push(key);
         }
@@ -749,12 +679,11 @@ impl Lut {
     /// A version 6 table: `hash<TAB>text<TAB>use`, where the text reproduces
     /// the key as written.
     ///
-    /// A text its own namespace's function does not reproduce, and a text no
-    /// record line can hold, are dropped and counted by [`Lut::rejected`], so no
-    /// reader has to guess which rule a line obeys and no writer can lose a
-    /// record without saying so. Texts that differ only by case fold to one key,
-    /// and only the first spelling of each is kept, because they name the same
-    /// thing; the uses of both are kept.
+    /// A text its own namespace's function does not reproduce is dropped and
+    /// counted by [`Lut::rejected`], so no reader has to guess which rule a line
+    /// obeys and no writer can lose a record without saying so. Texts that differ
+    /// only by case fold to one key, and only the first spelling of each is kept,
+    /// because they name the same thing; the uses of both are kept.
     ///
     /// An empty text is an unresolved key: the table states that this
     /// installation stores the key and that no known text reproduces it. Both
@@ -783,9 +712,6 @@ impl Lut {
             }
             if text.is_empty() {
                 if unnamed_seen.insert(hash) {
-                    if unnamed.len() >= MAX_UNNAMED {
-                        return Err(invalid(0, &format!("more than {MAX_UNNAMED} unnamed keys")));
-                    }
                     unnamed.push(hash);
                 } else {
                     duplicates += 1;
@@ -794,10 +720,9 @@ impl Lut {
             }
             let text = checked_name(&text)
                 .ok_or_else(|| invalid(0, "a text is empty or contains controls"))?;
-            // A text this namespace's function does not reproduce, or one that a
-            // record line cannot hold, is dropped and counted rather than
-            // written and contradicted by the file.
-            if !reproduces(&text, hash) || !fits_record_line(namespace, &text, uses) {
+            // A text this namespace's function does not reproduce is dropped and
+            // counted rather than written and contradicted by the file.
+            if !reproduces(&text, hash) {
                 rejected += 1;
                 continue;
             }
@@ -807,9 +732,6 @@ impl Lut {
                 duplicates += 1;
                 records[index].uses = records[index].uses.union(uses);
                 continue;
-            }
-            if records.len() >= MAX_STRINGS {
-                return Err(invalid(0, &format!("more than {MAX_STRINGS} records")));
             }
             folded.insert((hash, text.to_ascii_lowercase()), records.len());
             named.insert(hash);
@@ -899,8 +821,7 @@ impl Lut {
         self.duplicates
     }
 
-    /// Texts a writer did not write because they do not reproduce their key or
-    /// cannot fit on a record line.
+    /// Texts a writer did not write because they do not reproduce their key.
     pub fn rejected(&self) -> usize {
         self.rejected
     }

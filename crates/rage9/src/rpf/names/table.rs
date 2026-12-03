@@ -19,23 +19,13 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Cursor};
 use std::path::Path;
 
+use super::lines::LineReader;
 use super::lut::Lut;
 use super::uses::Use;
 use super::{Key, fold};
-
-/// Larger tables are not read.
-pub const MAX_BYTES: u64 = 16 * 1024 * 1024;
-/// Longer lines are skipped.
-pub const MAX_LINE: usize = 4096;
-/// At most this many entries are kept.
-///
-/// The embedded tables hold one record per name per hash algorithm, and the
-/// archive paths alone are close to a million, so the cap has to hold every
-/// namespace at once rather than one table's worth.
-pub const MAX_ENTRIES: usize = 4 << 20;
 
 /// One parsed line.
 ///
@@ -63,7 +53,6 @@ pub struct StringTable {
     seen: Option<HashMap<(String, Option<Key>), usize>>,
     skipped: usize,
     duplicates: usize,
-    truncated: bool,
 }
 
 impl PartialEq for StringTable {
@@ -73,7 +62,6 @@ impl PartialEq for StringTable {
         self.entries == other.entries
             && self.skipped == other.skipped
             && self.duplicates == other.duplicates
-            && self.truncated == other.truncated
     }
 }
 
@@ -155,41 +143,33 @@ impl IndexedTable {
 }
 
 impl StringTable {
-    /// Reads at most [`MAX_BYTES`] from `path`. The file is only read, never
+    /// Reads the complete table from `path`. The file is only read, never
     /// written.
     pub fn read(path: &Path) -> io::Result<Self> {
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        let truncated = bytes.len() as u64 > MAX_BYTES;
-        if truncated {
-            bytes.truncate(MAX_BYTES as usize);
-        }
-        Ok(Self::parse(&bytes, truncated))
+        Self::parse_reader(BufReader::new(fs::File::open(path)?))
     }
 
-    /// Parses `bytes`. `truncated` says that they are only the start of a
-    /// larger file, so a final line without a newline is incomplete and is
-    /// dropped.
-    pub fn parse(bytes: &[u8], truncated: bool) -> Self {
-        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    /// Parses a complete byte slice. A slice cannot fail to read, so this
+    /// convenience form delegates to [`StringTable::parse_reader`].
+    pub fn parse(bytes: &[u8]) -> Self {
+        Self::parse_reader(Cursor::new(bytes)).expect("reading a byte slice cannot fail")
+    }
+
+    /// Parses records from `reader` through EOF.
+    ///
+    /// A line has no size ceiling. Invalid UTF-8, control-bearing names and
+    /// malformed mappings are skipped and counted, matching the local table's
+    /// existing format. I/O errors are returned, never treated as EOF.
+    pub fn parse_reader<R: BufRead>(reader: R) -> io::Result<Self> {
         let mut table = Self {
             seen: Some(HashMap::new()),
-            truncated,
             ..Self::default()
         };
-        let mut parts: Vec<&[u8]> = bytes.split(|&byte| byte == b'\n').collect();
-        if truncated && parts.last().is_some_and(|line| !line.is_empty()) {
-            parts.pop();
-        }
-        for raw in parts {
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let mut lines = LineReader::new(reader);
+        let mut buffer = Vec::new();
+        while lines.read_line(&mut buffer)?.is_some() {
+            let line = buffer.as_slice();
             if line.is_empty() || line[0] == b'#' {
-                continue;
-            }
-            if line.len() > MAX_LINE {
-                table.skipped += 1;
                 continue;
             }
             let Ok(text) = std::str::from_utf8(line) else {
@@ -202,7 +182,7 @@ impl StringTable {
             };
             table.add(entry);
         }
-        table
+        Ok(table)
     }
 
     /// Builds a table that is already unique, without the position index.
@@ -236,13 +216,9 @@ impl StringTable {
     }
 
     /// Adds one entry. Returns `false` when the name is already present for the
-    /// same key or the entry limit is reached. A repeat states an additional
-    /// use, which is merged; duplicates and truncation are counted.
+    /// same key. A repeat states an additional use, which is merged; duplicates
+    /// are counted.
     pub fn add(&mut self, entry: TableEntry) -> bool {
-        if self.entries.len() >= MAX_ENTRIES {
-            self.truncated = true;
-            return false;
-        }
         self.enable_positions();
         let key = (entry.name.as_ref().to_string(), entry.declared);
         let seen = self.seen.as_ref().expect("positions were built above");
@@ -270,7 +246,6 @@ impl StringTable {
         }
         self.skipped += other.skipped;
         self.duplicates += other.duplicates;
-        self.truncated |= other.truncated;
         added
     }
 
@@ -322,8 +297,8 @@ impl StringTable {
             .copied()
     }
 
-    /// Lines that were not valid entries: malformed, too long, not UTF-8 or
-    /// controlled bytes.
+    /// Lines that were not valid entries: malformed, not UTF-8 or controlled
+    /// bytes.
     pub fn skipped(&self) -> usize {
         self.skipped
     }
@@ -331,11 +306,6 @@ impl StringTable {
     /// Valid lines dropped because the same entry appeared earlier.
     pub fn duplicates(&self) -> usize {
         self.duplicates
-    }
-
-    /// Whether the byte or entry limit cut the input short.
-    pub fn truncated(&self) -> bool {
-        self.truncated
     }
 
     pub fn candidates(&self) -> usize {
@@ -401,7 +371,7 @@ pub(crate) fn checked_name(name: &str) -> Option<String> {
 /// of runs and keeps almost none of them, so the decision must not allocate.
 pub(crate) fn is_checked_name(name: &str) -> bool {
     let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > MAX_LINE {
+    if bytes.is_empty() {
         return false;
     }
     if bytes.is_ascii() {

@@ -43,6 +43,16 @@ struct TextRef {
     len: u32,
 }
 
+/// A reference only when its entry, offset and length fit the index's `u32`
+/// representation. A larger name fails explicitly at the call site.
+fn text_ref(entry: u32, start: usize, len: usize) -> Option<TextRef> {
+    Some(TextRef {
+        entry,
+        start: u32::try_from(start).ok()?,
+        len: u32::try_from(len).ok()?,
+    })
+}
+
 impl TextRef {
     /// The text this range holds, borrowed from the table.
     fn text_of<'a>(&self, table: &'a StringTable) -> &'a str {
@@ -115,13 +125,8 @@ impl NameIndex {
                 }
                 texts.push(IndexEntry {
                     hash: identifier_hash(text.as_bytes()),
-                    text: TextRef {
-                        entry: entry_number,
-                        // A checked text is at most `MAX_LINE` bytes and the
-                        // range is inside the name it came from.
-                        start: start as u32,
-                        len: len as u32,
-                    },
+                    text: text_ref(entry_number, start, len)
+                        .expect("a name component exceeds the index representation"),
                 });
             }
         }
@@ -349,7 +354,7 @@ mod tests {
     use super::*;
 
     fn table(text: &str) -> StringTable {
-        StringTable::parse(text.as_bytes(), false)
+        StringTable::parse(text.as_bytes())
     }
 
     /// A table and its index with the `'static` lifetime a derived layer needs.
@@ -499,7 +504,6 @@ mod tests {
         let (table, index) = leaked("");
         let catalog = Catalog::from_derived(DerivedNames::new(table, index));
         assert!(catalog.is_empty());
-        assert!(!catalog.truncated());
         assert_eq!(catalog.len(), 0);
         assert_eq!(catalog.candidates(), 0);
         assert_eq!(catalog.resolve(0x0c92_8991), Resolution::Unresolved);
@@ -601,7 +605,6 @@ mod tests {
         const COUNT: usize = 1_056_000;
         let source: &'static str = Box::leak(names(COUNT).into_boxed_str());
         let table = borrowed_table(source.lines());
-        assert!(!table.truncated());
         let index: &'static NameIndex = Box::leak(Box::new(NameIndex::build(table)));
         let mut catalog = Catalog::from_derived(DerivedNames::new(table, index));
 
@@ -611,7 +614,6 @@ mod tests {
             "{} of {COUNT} names",
             catalog.len()
         );
-        assert!(!catalog.truncated());
         for name in ["id0", "id528000", "id1055999"] {
             assert!(
                 catalog.resolves(identifier_hash(name.as_bytes())),
@@ -655,5 +657,12 @@ mod tests {
         assert_eq!(first, second);
         let hash = identifier_hash(b"fMass");
         assert_eq!(first.lookup(hash).to_vec(), second.lookup(hash).to_vec());
+    }
+
+    #[test]
+    fn a_text_offset_that_does_not_fit_u32_is_refused() {
+        assert!(text_ref(0, u32::MAX as usize, 1).is_some());
+        #[cfg(target_pointer_width = "64")]
+        assert!(text_ref(0, u32::MAX as usize + 1, 1).is_none());
     }
 }

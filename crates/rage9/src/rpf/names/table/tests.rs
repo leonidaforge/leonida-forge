@@ -1,7 +1,7 @@
 use super::*;
 
 fn parse(text: &str) -> StringTable {
-    StringTable::parse(text.as_bytes(), false)
+    StringTable::parse(text.as_bytes())
 }
 
 #[test]
@@ -15,7 +15,6 @@ fn parses_candidate_paths_and_mappings() {
     );
     assert_eq!(table.skipped(), 0);
     assert_eq!(table.duplicates(), 0);
-    assert!(!table.truncated());
     assert_eq!(table.candidates(), 1);
     assert_eq!(table.mappings(), 2);
     assert_eq!(
@@ -51,8 +50,7 @@ fn keeps_plain_lines_as_candidate_paths() {
 
 #[test]
 fn skips_malformed_lines_without_guessing() {
-    let long = "x".repeat(MAX_LINE + 1);
-    let table = parse(&format!(
+    let table = parse(
         "good.rpf\n\
          hash64:nothex\tname\n\
          sha256:0011\tname\n\
@@ -60,12 +58,20 @@ fn skips_malformed_lines_without_guessing() {
          hash64:0x1\ttwo\ttabs\n\
          hash64:0x1\t\n\
          path\twith\ttab\n\
-         bad\u{7f}byte\n\
-         {long}\n"
-    ));
+         bad\u{7f}byte\n",
+    );
     assert_eq!(table.entries().len(), 1);
     assert_eq!(table.entries()[0].name, "good.rpf");
-    assert_eq!(table.skipped(), 8);
+    assert_eq!(table.skipped(), 7);
+}
+
+#[test]
+fn keeps_a_valid_line_longer_than_the_former_limit() {
+    let long = format!("path/{}.rpf", "x".repeat(5000));
+    let table = parse(&format!("{long}\n"));
+    assert_eq!(table.skipped(), 0);
+    assert_eq!(table.entries().len(), 1);
+    assert_eq!(table.entries()[0].name, long);
 }
 
 #[test]
@@ -76,7 +82,7 @@ fn rejects_invalid_utf8_and_controls() {
     bytes.extend_from_slice(b"esc\x1bname\n");
     bytes.extend_from_slice("c1\u{9b}name\n".as_bytes());
     bytes.extend_from_slice("bidi\u{202e}name\n".as_bytes());
-    let table = StringTable::parse(&bytes, false);
+    let table = StringTable::parse(&bytes);
     assert_eq!(table.entries().len(), 1);
     assert_eq!(table.skipped(), 5);
 }
@@ -97,11 +103,10 @@ fn drops_exact_duplicates_and_keeps_distinct_spellings() {
 }
 
 #[test]
-fn cuts_a_truncated_input_at_a_complete_line() {
-    let table = StringTable::parse(b"one.rpf\ntwo", true);
-    assert!(table.truncated());
-    assert_eq!(table.entries().len(), 1);
-    assert_eq!(table.entries()[0].name, "one.rpf");
+fn keeps_a_final_record_without_a_newline() {
+    let table = StringTable::parse(b"one.rpf\ntwo");
+    assert_eq!(table.entries().len(), 2);
+    assert_eq!(table.entries()[1].name, "two");
 }
 
 #[test]
@@ -130,7 +135,7 @@ fn merges_luts_and_tables_without_duplicates() {
 }
 
 #[test]
-fn reads_a_bounded_file() {
+fn reads_a_complete_file() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("names.txt");
     std::fs::write(&path, "one.rpf\r\ntwo.rpf\r\n").unwrap();
