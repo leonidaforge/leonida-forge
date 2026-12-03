@@ -46,14 +46,22 @@ fn rejects_noise_controls_and_long_runs() {
 fn deduplicates_per_source_and_respects_the_limit() {
     let found = strings(b"synthetic/a.bin\0synthetic/a.bin\0synthetic/b.bin\0");
     assert_eq!(found, ["synthetic/a.bin", "synthetic/b.bin"]);
+    let exact = Limits {
+        max_strings: 2,
+        ..Limits::default()
+    };
+    let (found, truncated) =
+        extract_strings_with_status(b"synthetic/a.bin\0synthetic/b.bin\0", exact);
+    assert_eq!(found.len(), 2);
+    assert!(!truncated, "an input at the limit is not cut");
     let limits = Limits {
         max_strings: 1,
         ..Limits::default()
     };
-    assert_eq!(
-        extract_strings(b"synthetic/a.bin\0synthetic/b.bin\0", limits).len(),
-        1
-    );
+    let (found, truncated) =
+        extract_strings_with_status(b"synthetic/a.bin\0synthetic/b.bin\0", limits);
+    assert_eq!(found.len(), 1);
+    assert!(truncated, "a candidate beyond the limit is reported");
 }
 
 #[test]

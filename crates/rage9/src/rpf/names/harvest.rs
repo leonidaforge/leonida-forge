@@ -81,6 +81,14 @@ enum Shape {
 
 /// Extracts candidate path-like strings from `bytes`.
 pub fn extract_strings(bytes: &[u8], limits: Limits) -> Vec<String> {
+    extract_strings_with_status(bytes, limits).0
+}
+
+/// Extracts candidate path-like strings and reports whether `limits` cut the
+/// result short. A caller that reports completeness must use this form: the
+/// list alone cannot tell an input with exactly `max_strings` candidates from
+/// one that had more.
+pub fn extract_strings_with_status(bytes: &[u8], limits: Limits) -> (Vec<String>, bool) {
     extract(bytes, limits, Shape::Path)
 }
 
@@ -88,15 +96,16 @@ pub fn extract_strings(bytes: &[u8], limits: Limits) -> Vec<String> {
 /// different acceptance rule. Used for metadata schema names, which are bare
 /// words such as `CTuningFile` or `fMass`.
 pub fn extract_identifiers(bytes: &[u8], limits: Limits) -> Vec<String> {
-    extract(bytes, limits, Shape::Identifier)
+    extract(bytes, limits, Shape::Identifier).0
 }
 
-fn extract(bytes: &[u8], limits: Limits, shape: Shape) -> Vec<String> {
+fn extract(bytes: &[u8], limits: Limits, shape: Shape) -> (Vec<String>, bool) {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    scan_utf8(bytes, limits, shape, &mut seen, &mut out);
-    scan_utf16le(bytes, limits, shape, &mut seen, &mut out);
-    out
+    let mut truncated = false;
+    scan_utf8(bytes, limits, shape, &mut seen, &mut out, &mut truncated);
+    scan_utf16le(bytes, limits, shape, &mut seen, &mut out, &mut truncated);
+    (out, truncated)
 }
 
 fn push_candidate(
@@ -105,14 +114,15 @@ fn push_candidate(
     shape: Shape,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
+    truncated: &mut bool,
 ) {
     let trimmed = candidate.trim_matches([' ', '\t']);
-    push_one(trimmed, limits, shape, seen, out);
+    push_one(trimmed, limits, shape, seen, out, truncated);
     // A path may sit inside a longer run; an identifier is one word, so
     // splitting it could only invent text that was not there.
     if shape == Shape::Path && trimmed.contains(' ') {
         for token in trimmed.split_whitespace() {
-            push_one(token, limits, shape, seen, out);
+            push_one(token, limits, shape, seen, out, truncated);
         }
     }
 }
@@ -123,10 +133,8 @@ fn push_one(
     shape: Shape,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
+    truncated: &mut bool,
 ) {
-    if out.len() >= limits.max_strings {
-        return;
-    }
     if candidate.len() < limits.min_len || candidate.len() > limits.max_len {
         return;
     }
@@ -137,9 +145,15 @@ fn push_one(
     if checked_name(candidate).is_none() || !shaped {
         return;
     }
-    if seen.insert(candidate.to_string()) {
-        out.push(candidate.to_string());
+    if seen.contains(candidate) {
+        return;
     }
+    if out.len() >= limits.max_strings {
+        *truncated = true;
+        return;
+    }
+    seen.insert(candidate.to_string());
+    out.push(candidate.to_string());
 }
 
 fn scan_utf8(
@@ -148,14 +162,12 @@ fn scan_utf8(
     shape: Shape,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
+    truncated: &mut bool,
 ) {
     let mut current = String::new();
     let mut overflowed = false;
     let mut i = 0;
     while i < bytes.len() {
-        if out.len() >= limits.max_strings {
-            return;
-        }
         match decode_char(&bytes[i..]) {
             Some((character, len)) if is_name_char(character) => {
                 if !overflowed {
@@ -169,7 +181,7 @@ fn scan_utf8(
             }
             Some((_, len)) => {
                 if !overflowed && !current.is_empty() {
-                    push_candidate(&current, limits, shape, seen, out);
+                    push_candidate(&current, limits, shape, seen, out, truncated);
                 }
                 current.clear();
                 overflowed = false;
@@ -177,7 +189,7 @@ fn scan_utf8(
             }
             None => {
                 if !overflowed && !current.is_empty() {
-                    push_candidate(&current, limits, shape, seen, out);
+                    push_candidate(&current, limits, shape, seen, out, truncated);
                 }
                 current.clear();
                 overflowed = false;
@@ -186,7 +198,7 @@ fn scan_utf8(
         }
     }
     if !overflowed && !current.is_empty() {
-        push_candidate(&current, limits, shape, seen, out);
+        push_candidate(&current, limits, shape, seen, out, truncated);
     }
 }
 
@@ -196,14 +208,12 @@ fn scan_utf16le(
     shape: Shape,
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
+    truncated: &mut bool,
 ) {
     let mut current = String::new();
     let mut overflowed = false;
     let mut i = 0;
     while i + 1 < bytes.len() {
-        if out.len() >= limits.max_strings {
-            return;
-        }
         let low = bytes[i];
         let high = bytes[i + 1];
         if high == 0 && low.is_ascii() && is_name_char(char::from(low)) {
@@ -217,7 +227,7 @@ fn scan_utf16le(
             i += 2;
         } else {
             if !overflowed && !current.is_empty() {
-                push_candidate(&current, limits, shape, seen, out);
+                push_candidate(&current, limits, shape, seen, out, truncated);
             }
             current.clear();
             overflowed = false;
@@ -225,7 +235,7 @@ fn scan_utf16le(
         }
     }
     if !overflowed && !current.is_empty() {
-        push_candidate(&current, limits, shape, seen, out);
+        push_candidate(&current, limits, shape, seen, out, truncated);
     }
 }
 

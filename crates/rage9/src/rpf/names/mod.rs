@@ -36,7 +36,7 @@ pub use extract::{
 };
 pub use harvest::{
     Limits, Variant, VariantKind, candidate_variants, extract_identifiers, extract_strings,
-    hash_variant, path_like,
+    extract_strings_with_status, hash_variant, path_like,
 };
 pub use index::{HashIndex, Occurrence};
 pub use keys::{Class, Key, fold, hash64, joaat};

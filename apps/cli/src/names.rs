@@ -21,7 +21,7 @@ use lforge_rage9::rpf::metadata::{Entry, Error as MetadataError};
 use lforge_rage9::rpf::names::VariantKind;
 use lforge_rage9::rpf::names::{
     Class, HashIndex, Key, Limits as StringLimits, Lut, Occurrence, Types, Variant,
-    candidate_variants, extract_strings, hash_variant,
+    candidate_variants, extract_strings_with_status, hash_variant,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -876,7 +876,7 @@ struct Harvester<'a> {
     executable_bytes: u64,
     strings: usize,
     sensitive: usize,
-    truncated: bool,
+    truncations: BTreeSet<&'static str>,
 }
 
 impl<'a> Harvester<'a> {
@@ -903,8 +903,12 @@ impl<'a> Harvester<'a> {
             executable_bytes: 0,
             strings: 0,
             sensitive: 0,
-            truncated: false,
+            truncations: BTreeSet::new(),
         }
+    }
+
+    fn truncate(&mut self, reason: &'static str) {
+        self.truncations.insert(reason);
     }
 
     fn check_cancel(&self) -> Result<(), String> {
@@ -918,18 +922,18 @@ impl<'a> Harvester<'a> {
     fn payloads(&mut self) -> Result<(), String> {
         for archive in &self.discovery.archives {
             if self.payload_bytes >= self.limits.total_bytes {
-                self.truncated = true;
+                self.truncate("total_bytes");
                 break;
             }
             let mut archive_bytes = 0u64;
             for entry in &archive.entries {
                 self.check_cancel()?;
                 if self.payload_bytes >= self.limits.total_bytes {
-                    self.truncated = true;
+                    self.truncate("total_bytes");
                     break;
                 }
                 if archive_bytes >= self.archive_bytes {
-                    self.truncated = true;
+                    self.truncate("archive_bytes");
                     break;
                 }
                 self.payloads_examined += 1;
@@ -977,7 +981,7 @@ impl<'a> Harvester<'a> {
                 self.payload_bytes += bytes.len() as u64;
                 archive_bytes += bytes.len() as u64;
                 if truncated {
-                    self.truncated = true;
+                    self.truncate("payload_bytes");
                 }
                 let source = SourceRecord {
                     kind: "payload".to_string(),
@@ -987,20 +991,24 @@ impl<'a> Harvester<'a> {
                     authentication: Some(archive.opened.authentication.status().to_string()),
                 };
                 let verified = VerifiedText::of(&bytes, self.cancel);
-                let strings = extract_strings(
+                if self.strings >= self.limits.strings {
+                    self.truncate("strings");
+                    break;
+                }
+                let remaining = self.limits.strings - self.strings;
+                let (strings, cut) = extract_strings_with_status(
                     &bytes,
                     StringLimits {
                         min_len: 4,
                         max_len: 512,
-                        max_strings: self.limits.strings.min(20_000),
+                        max_strings: remaining,
                     },
                 );
+                if cut {
+                    self.truncate("strings");
+                }
                 self.strings += strings.len();
                 for candidate in strings {
-                    if self.strings > self.limits.strings {
-                        self.truncated = true;
-                        break;
-                    }
                     if sensitive_candidate(&candidate) {
                         self.sensitive += 1;
                         continue;
@@ -1018,7 +1026,7 @@ impl<'a> Harvester<'a> {
         for section in view.sections() {
             self.check_cancel()?;
             if self.executable_bytes >= self.limits.total_bytes {
-                self.truncated = true;
+                self.truncate("total_bytes");
                 break;
             }
             if !section.is_initialized() || !section.is_readable() {
@@ -1040,7 +1048,7 @@ impl<'a> Harvester<'a> {
                     .saturating_sub(self.executable_bytes),
             );
             if take < len {
-                self.truncated = true;
+                self.truncate("section_bytes");
             }
             if take == 0 {
                 break;
@@ -1057,20 +1065,24 @@ impl<'a> Harvester<'a> {
                 section: Some(name.clone()),
                 authentication: None,
             };
-            let strings = extract_strings(
+            if self.strings >= self.limits.strings {
+                self.truncate("strings");
+                break;
+            }
+            let remaining = self.limits.strings - self.strings;
+            let (strings, cut) = extract_strings_with_status(
                 &bytes,
                 StringLimits {
                     min_len: 4,
                     max_len: 512,
-                    max_strings: self.limits.strings.min(20_000),
+                    max_strings: remaining,
                 },
             );
+            if cut {
+                self.truncate("strings");
+            }
             self.strings += strings.len();
             for candidate in strings {
-                if self.strings > self.limits.strings {
-                    self.truncated = true;
-                    break;
-                }
                 if sensitive_candidate(&candidate) {
                     self.sensitive += 1;
                     continue;
@@ -1088,7 +1100,7 @@ impl<'a> Harvester<'a> {
         verified_as: Option<&'static str>,
     ) {
         if self.records.len() >= self.limits.matches {
-            self.truncated = true;
+            self.truncate("matches");
             return;
         }
         for variant in candidate_variants(candidate) {
@@ -1103,7 +1115,7 @@ impl<'a> Harvester<'a> {
                         class.namespace().to_string(),
                     ));
                 } else {
-                    self.truncated = true;
+                    self.truncate("hashed");
                 }
                 let mut rows: Vec<Occurrence> = self
                     .discovery
@@ -1225,6 +1237,13 @@ impl<'a> Harvester<'a> {
             .values()
             .filter(|names| names.len() > 1)
             .count();
+        let mut truncations = self.truncations.clone();
+        if self.discovery.truncated {
+            truncations.insert("discovery");
+        }
+        if !self.discovery.skipped.is_empty() {
+            truncations.insert("discovery_skipped");
+        }
         json!({
             "root": root.display().to_string(),
             "executable": executable.display().to_string(),
@@ -1270,7 +1289,8 @@ impl<'a> Harvester<'a> {
                     .collect::<Vec<_>>(),
             },
             "unresolved_rows": self.discovery.index.rows() - self.matched_rows.len(),
-            "truncated": self.truncated,
+            "truncated": !truncations.is_empty(),
+            "truncation": truncations,
         })
     }
 }
@@ -1582,6 +1602,16 @@ fn print_harvest_text(summary: &Value) -> Result<(), String> {
         summary["matches"]["ambiguous_keys"]
     );
     println!("unresolved:  {} rows", summary["unresolved_rows"]);
+    if summary["truncated"] == json!(true) {
+        let reasons = summary["truncation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("truncated:   {reasons}");
+    }
     println!("output:      {}", summary["output"].as_str().unwrap_or("?"));
     Ok(())
 }

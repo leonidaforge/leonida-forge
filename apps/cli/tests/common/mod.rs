@@ -584,11 +584,15 @@ pub fn pe_image(sections: &[(&str, Vec<u8>)], overlay: &[u8]) -> Vec<u8> {
     put_u64(&mut bytes, optional_start + 24, 0x1_4000_0000);
     put_u32(&mut bytes, optional_start + 32, 0x1000);
     put_u32(&mut bytes, optional_start + 36, 0x200);
-    put_u32(
-        &mut bytes,
-        optional_start + 56,
-        0x1000 * (sections.len() as u32 + 1),
-    );
+    let image_end = sections
+        .iter()
+        .enumerate()
+        .map(|(index, (_, data))| {
+            0x1000 * (index as u32 + 1) + align(data.len().max(1), 0x1000) as u32
+        })
+        .max()
+        .unwrap_or(0x2000);
+    put_u32(&mut bytes, optional_start + 56, image_end);
     put_u16(&mut bytes, optional_start + 68, 3);
     put_u32(&mut bytes, optional_start + 108, 0);
     for (index, (name, data)) in sections.iter().enumerate() {

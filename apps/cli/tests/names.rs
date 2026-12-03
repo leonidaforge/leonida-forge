@@ -2,7 +2,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{Spec, assemble, lforge, minimal_pe, spec, write_archive};
+use common::{Spec, assemble, lforge, minimal_pe, pe_image, spec, write_archive};
 use lforge_rage9::rpf::names::{hash64, joaat};
 use serde_json::Value;
 
@@ -192,6 +192,36 @@ fn harvests_payload_text_and_exports_a_lut_that_resolves_again() {
         format!("0x{:016X}", hash64(b"synthetic/asset"))
     );
     assert_eq!(listed[1]["name"], "readme.txt");
+}
+
+#[test]
+fn harvests_more_than_the_former_per_section_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut payload = Vec::new();
+    for index in 0..20_001 {
+        payload.extend_from_slice(format!("synthetic/section{index}.bin\0").as_bytes());
+    }
+    write_archive(temp.path(), "large.rpf", &assemble(&[spec(&payload)], &[]));
+    let executable = temp.path().join("game.exe");
+    std::fs::write(&executable, pe_image(&[(".rdata", payload)], &[])).unwrap();
+    let results = temp.path().join("large.jsonl");
+    let report = json(&lforge(&[
+        "debug",
+        "names",
+        "harvest",
+        temp.path().to_str().unwrap(),
+        "--exe",
+        executable.to_str().unwrap(),
+        "--output",
+        results.to_str().unwrap(),
+        "--json",
+    ]));
+    assert!(
+        report["candidates"]["strings"].as_u64().unwrap() >= 40_002,
+        "{report}"
+    );
+    assert_eq!(report["truncated"], false);
+    assert_eq!(report["truncation"].as_array().unwrap().len(), 0);
 }
 
 #[test]
