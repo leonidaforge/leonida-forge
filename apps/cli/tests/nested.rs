@@ -579,14 +579,73 @@ fn ls_descends_into_a_nested_archive() {
         "--recursive",
         "--json",
     ]));
-    assert_eq!(document["schema"], "leonida-forge.archive-list/3");
+    assert_eq!(document["schema"], "leonida-forge.archive-list/4");
     assert_eq!(document["access"]["mode"], "native");
     assert_eq!(document["nested_archives"], 1);
     assert_eq!(document["total"], 3);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["output_complete"], true);
     let entries = document["entries"].as_array().unwrap();
     assert_eq!(entries[0]["depth"], 0);
     assert_eq!(entries[1]["depth"], 1);
     assert_eq!(entries[2]["depth"], 1);
+}
+
+#[test]
+fn traversal_completeness_is_separate_from_output_completeness() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut leaf = spec(&rbf0(10));
+    leaf.type_id = 1;
+    let mut second = spec(&rbf0(11));
+    second.type_id = 1;
+    let complete = write(temp.path(), "complete.rpf", &assemble(&[leaf, second], &[]));
+
+    // A row the archive declares is an archive but cannot be entered is a
+    // skipped branch: the recursion did not read the scope it was asked for.
+    let mut broken = vec![0u8; 0x40];
+    broken[..4].copy_from_slice(b"9FPR");
+    broken[4..8].copy_from_slice(&0x1000u32.to_le_bytes());
+    let mut broken_row = spec(&broken);
+    broken_row.type_id = 0;
+    let mut after = spec(&rbf0(12));
+    after.type_id = 1;
+    let incomplete = write(
+        temp.path(),
+        "incomplete.rpf",
+        &assemble(&[broken_row, after], &[]),
+    );
+
+    let listing = |archive: &Path, extra: &[&str]| {
+        let mut args = vec!["archive", "ls", archive.to_str().unwrap(), "--recursive"];
+        args.extend_from_slice(extra);
+        args.push("--json");
+        json(&lforge(&args))
+    };
+
+    let document = listing(&complete, &[]);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
+    assert_eq!(document["output_complete"], true);
+
+    let document = listing(&complete, &["--limit", "1"]);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["output_complete"], false);
+
+    let document = listing(&incomplete, &[]);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["traversal_limit_reached"], false);
+    assert_eq!(document["output_complete"], true);
+    assert_eq!(document["skipped"].as_array().unwrap().len(), 1);
+
+    let document = listing(&incomplete, &["--limit", "1"]);
+    assert_eq!(document["traversal_complete"], false);
+    assert_eq!(document["output_complete"], false);
+
+    let output = lforge(&["archive", "ls", incomplete.to_str().unwrap(), "--recursive"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("traversal:   incomplete"), "{stdout}");
+    assert!(stdout.contains("skipped:"), "{stdout}");
 }
 
 #[test]

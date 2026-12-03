@@ -58,12 +58,14 @@ fn lists_native_entries_with_names_and_keys() {
         exe.to_str().unwrap(),
         "--json",
     ]));
-    assert_eq!(value["schema"], "leonida-forge.archive-list/3");
+    assert_eq!(value["schema"], "leonida-forge.archive-list/4");
     assert_eq!(value["access"]["mode"], "native");
     assert_eq!(value["access"]["authenticated"], false);
     assert_eq!(value["total"], 3);
     assert_eq!(value["returned"], 3);
-    assert_eq!(value["truncated"], false);
+    assert_eq!(value["traversal_complete"], true);
+    assert_eq!(value["traversal_limit_reached"], false);
+    assert_eq!(value["output_complete"], true);
     let entries = value["entries"].as_array().unwrap();
     assert_eq!(entries[0]["type_id"], 0);
     assert_eq!(entries[0]["extension"], "rpf");
@@ -115,7 +117,9 @@ fn pagination_bounds_the_listing() {
     assert_eq!(value["total"], 3);
     assert_eq!(value["offset"], 1);
     assert_eq!(value["returned"], 1);
-    assert_eq!(value["truncated"], true);
+    assert_eq!(value["traversal_complete"], true);
+    assert_eq!(value["traversal_limit_reached"], false);
+    assert_eq!(value["output_complete"], false);
     assert_eq!(value["entries"][0]["row"], 1);
 }
 
@@ -224,7 +228,14 @@ fn searches_by_name_hash_type_extension_and_readability() {
     assert_eq!(by_path["matched"], 1);
 
     let all = search(&[]);
+    assert_eq!(all["schema"], "leonida-forge.archive-search/4");
     assert_eq!(all["matched"], 3);
+    assert_eq!(all["traversal_complete"], true);
+    assert_eq!(all["output_complete"], true);
+    let bounded = search(&["--limit", "1"]);
+    assert_eq!(bounded["traversal_complete"], true);
+    assert_eq!(bounded["traversal_limit_reached"], false);
+    assert_eq!(bounded["output_complete"], false);
 }
 
 #[test]
@@ -246,6 +257,9 @@ fn searches_a_directory_of_archives_and_reports_skips() {
     assert_eq!(value["archives"], 1);
     assert_eq!(value["matched"], 1);
     assert_eq!(value["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(value["traversal_complete"], false);
+    assert_eq!(value["traversal_limit_reached"], false);
+    assert_eq!(value["output_complete"], true);
 }
 
 #[test]

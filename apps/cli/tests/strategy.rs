@@ -321,7 +321,8 @@ fn the_exit_codes_distinguish_what_happened() {
     );
     assert!(bounded.status.success(), "{}", stderr(&bounded));
     let document: Value = serde_json::from_slice(&bounded.stdout).unwrap();
-    assert_eq!(document["truncated"], true);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["output_complete"], false);
 
     // One entry written and one unsupported is partial: the run did part of
     // what it was asked to do.

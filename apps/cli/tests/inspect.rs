@@ -154,7 +154,7 @@ fn binary_inspect_reports_an_rds5_container() {
     assert!(output.status.success(), "{}", common::stderr(&output));
 
     let document = json(&output);
-    assert_eq!(document["schema"], "leonida-forge.archive-inspect/3");
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
     assert_eq!(document["format"]["id"], "rds5");
     assert_eq!(document["format"]["support"], "structural");
     let archive = path.to_string_lossy().replace('\\', "/");
@@ -384,6 +384,33 @@ fn binary_inspect_reports_an_rbf0_body_failure() {
             .unwrap()
             .contains("token class 7")
     );
+}
+
+#[test]
+fn binary_inspect_reports_a_limit_as_not_parsed() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut bytes = b"RBF0".to_vec();
+    bytes.resize(16 * 1024 * 1024 + 1, 0);
+    let path = write(temp.path(), "large.bin", &bytes);
+
+    let output = inspect_row(&path, &[]);
+    assert!(output.status.success(), "{}", common::stderr(&output));
+    let document = json(&output);
+    assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
+    assert_eq!(document["outcome"], "not_parsed");
+    assert_eq!(document["failure"]["stage"], "limit");
+    assert_eq!(document["structure"]["parsed"], false);
+    assert!(document["structure"].get("valid").is_none());
+    assert_eq!(document["structure"]["limit"]["bound"], 16 * 1024 * 1024u64);
+
+    let listing = run(&["archive", "ls", path.to_str().unwrap(), "--json"]);
+    let listing: Value = serde_json::from_slice(&listing.stdout).unwrap();
+    let entry = listing["entries"][0]["path"].as_str().unwrap().to_string();
+    let text = run(&["archive", "inspect", entry.as_str()]);
+    assert!(text.status.success(), "{}", common::stderr(&text));
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(stdout.contains("failure:"), "{stdout}");
+    assert!(stdout.contains("at limit"), "{stdout}");
 }
 
 #[test]

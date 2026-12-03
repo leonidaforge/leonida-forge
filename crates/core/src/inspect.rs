@@ -22,10 +22,10 @@ use lforge_rage9::schema::Catalog;
 use lforge_rage9::{adat, edup, kb2, psin};
 use serde_json::{Map, Value, json};
 
-/// The schema of an inspection document. Version 3 names the source trace
-/// `location`; version 2 added `representation` and `failure_stage`. Every
-/// earlier field keeps its meaning.
-pub const SCHEMA: &str = "leonida-forge.format-inspection/3";
+/// The schema of an inspection document. Version 4 adds `outcome`, which
+/// distinguishes a valid payload from an invalid one and from a payload the
+/// tool did not parse because a limit applied.
+pub const SCHEMA: &str = "leonida-forge.format-inspection/4";
 
 /// Bytes read to recognise a format. The metadata resource tag sits at `+0x10`.
 pub const SIGNATURE_LEN: usize = 0x14;
@@ -275,6 +275,45 @@ pub struct Report {
     /// The parsed structure, or `Value::Null` when nothing is recognised.
     pub structure: Value,
     pub failure: Option<Failure>,
+}
+
+/// What an inspection established about the payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The format parsed and its structure is valid.
+    Valid,
+    /// The format was recognised but the bytes are malformed or unsupported.
+    Invalid,
+    /// The format was recognised, but a tool limit stopped the parse before
+    /// the bytes could be judged. This is not an invalid verdict.
+    NotParsed,
+    /// No format signature matched.
+    Unrecognised,
+}
+
+impl Outcome {
+    /// The stable name a document uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Valid => "valid",
+            Outcome::Invalid => "invalid",
+            Outcome::NotParsed => "not_parsed",
+            Outcome::Unrecognised => "unrecognised",
+        }
+    }
+}
+
+impl Report {
+    /// What the inspection established. A limit is never reported as an
+    /// invalid payload.
+    pub fn outcome(&self) -> Outcome {
+        match (&self.format, &self.failure) {
+            (None, _) => Outcome::Unrecognised,
+            (Some(_), Some(failure)) if failure.stage == "limit" => Outcome::NotParsed,
+            (Some(_), Some(_)) => Outcome::Invalid,
+            (Some(_), None) => Outcome::Valid,
+        }
+    }
 }
 
 /// The format whose signature the data starts with, never the file name.
@@ -762,10 +801,19 @@ fn rbf0_structure<R: Read + Seek>(
         let message =
             format!("the payload is {len} bytes, more than the {MAX_RBF0_BYTES} byte parse limit");
         return (
-            json!({ "valid": false, "error": message.clone() }),
+            json!({
+                "parsed": false,
+                "reason": "limit",
+                "limit": {
+                    "field": "payload_bytes",
+                    "value": len,
+                    "bound": MAX_RBF0_BYTES,
+                },
+                "error": message.clone(),
+            }),
             None,
             Some(Failure {
-                stage: "structure",
+                stage: "limit",
                 message,
             }),
         );
@@ -970,10 +1018,19 @@ fn gfx_structure<R: Read + Seek>(
         let message =
             format!("the payload is {len} bytes, more than the {MAX_GFX_BYTES} byte parse limit");
         return (
-            json!({ "valid": false, "error": message.clone() }),
+            json!({
+                "parsed": false,
+                "reason": "limit",
+                "limit": {
+                    "field": "payload_bytes",
+                    "value": len,
+                    "bound": MAX_GFX_BYTES,
+                },
+                "error": message.clone(),
+            }),
             None,
             Some(Failure {
-                stage: "structure",
+                stage: "limit",
                 message,
             }),
         );
@@ -1892,6 +1949,46 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn a_payload_over_the_rbf0_parse_bound_is_not_parsed_not_invalid() {
+        let mut bytes = b"RBF0".to_vec();
+        bytes.resize(SIGNATURE_LEN, 0);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let report = inspect(
+            &mut cursor,
+            MAX_RBF0_BYTES + 1,
+            &Options::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.format.map(|format| format.id), Some("rbf0"));
+        assert_eq!(report.outcome(), Outcome::NotParsed);
+        assert_eq!(report.failure.as_ref().unwrap().stage, "limit");
+        assert_eq!(report.structure["parsed"], false);
+        assert!(report.structure.get("valid").is_none());
+        assert_eq!(report.structure["limit"]["bound"], MAX_RBF0_BYTES);
+    }
+
+    #[test]
+    fn a_payload_over_the_gfx_parse_bound_is_not_parsed_not_invalid() {
+        let mut bytes = b"GFX\x2A".to_vec();
+        bytes.resize(SIGNATURE_LEN, 0);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let report = inspect(
+            &mut cursor,
+            MAX_GFX_BYTES + 1,
+            &Options::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(report.format.map(|format| format.id), Some("gfx"));
+        assert_eq!(report.outcome(), Outcome::NotParsed);
+        assert_eq!(report.failure.as_ref().unwrap().stage, "limit");
+        assert_eq!(report.structure["parsed"], false);
+        assert!(report.structure.get("valid").is_none());
+        assert_eq!(report.structure["limit"]["bound"], MAX_GFX_BYTES);
     }
 
     #[test]

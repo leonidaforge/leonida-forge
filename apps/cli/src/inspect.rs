@@ -812,9 +812,11 @@ fn emit<R: Read + Seek>(
     )
     .map_err(|err| format!("cannot read the signature: {err}"))?;
     let failure_stage = report.failure.as_ref().map(|failure| failure.stage);
+    let outcome = report.outcome();
     let mut document = Map::new();
     document.insert("schema".into(), json!(SCHEMA));
     document.insert("tool".into(), tool_json());
+    document.insert("outcome".into(), json!(outcome.name()));
     document.insert("source".into(), context.source);
     document.insert("location".into(), context.location);
     document.insert("size".into(), json!(len));
@@ -870,6 +872,9 @@ fn print_text(document: &Value) {
         .and_then(Value::as_str)
         .unwrap_or("-");
     println!("format:      {name} ({support})");
+    if let Some(outcome) = map.get("outcome").and_then(Value::as_str) {
+        println!("outcome:     {outcome}");
+    }
     if let Some(format) = map.get("format").and_then(Value::as_object)
         && let Some(detail) = format.get("detail").and_then(Value::as_str)
     {

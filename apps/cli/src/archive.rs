@@ -22,12 +22,14 @@ use crate::output::{self, Target};
 
 /// The schema of an `archive info` document.
 const INFO_SCHEMA: &str = "leonida-forge.archive-info/3";
-/// The schema of an `archive ls` document.
-const LIST_SCHEMA: &str = "leonida-forge.archive-list/3";
-/// The schema of an `archive search` document.
-const SEARCH_SCHEMA: &str = "leonida-forge.archive-search/3";
-/// The schema of an `archive inspect` document.
-const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/3";
+/// The schema of an `archive ls` document. Version 4 separates traversal
+/// completeness from output completeness.
+const LIST_SCHEMA: &str = "leonida-forge.archive-list/4";
+/// The schema of an `archive search` document. Version 4 separates traversal
+/// completeness from output completeness.
+const SEARCH_SCHEMA: &str = "leonida-forge.archive-search/4";
+/// The schema of an `archive inspect` document. Version 4 adds `outcome`.
+const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/4";
 /// The schema of an `archive extract` report.
 const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/3";
 
@@ -441,7 +443,8 @@ fn ls(
     let offset = offset.min(total);
     let limit = limit.unwrap_or(total);
     let shown: Vec<&Row> = traversal.rows[offset..].iter().take(limit).collect();
-    let truncated = traversal.truncated || offset + shown.len() < total;
+    let output_complete = offset + shown.len() == total;
+    let traversal_complete = !traversal.truncated && traversal.skipped.is_empty();
     if json {
         let entries: Vec<Value> = shown
             .iter()
@@ -460,7 +463,9 @@ fn ls(
             "offset": offset,
             "limit": limit,
             "returned": entries.len(),
-            "truncated": truncated,
+            "traversal_complete": traversal_complete,
+            "traversal_limit_reached": traversal.truncated,
+            "output_complete": output_complete,
             "nested_archives": traversal.opened,
             "skipped": traversal.skipped,
             "entries": entries,
@@ -485,10 +490,34 @@ fn ls(
     }
     println!();
     println!("showing {} of {} entries", shown.len(), total);
+    print_traversal_state(
+        traversal_complete,
+        traversal.truncated,
+        traversal.opened,
+        &traversal.skipped,
+    );
     for skipped in &traversal.skipped {
         println!("skipped: {skipped}");
     }
     Ok(())
+}
+
+/// Prints whether the traversal itself completed, separately from how many
+/// rows the output shows. A skipped branch is incomplete traversal: the
+/// recursion was asked for every entry below the archive and could not read
+/// one. A bound that stopped the traversal is named as such.
+fn print_traversal_state(complete: bool, limit_reached: bool, opened: usize, skipped: &[String]) {
+    if limit_reached {
+        println!("traversal:   incomplete (a traversal limit was reached)");
+    } else if !skipped.is_empty() {
+        println!(
+            "traversal:   incomplete ({} branches skipped)",
+            skipped.len()
+        );
+    } else {
+        println!("traversal:   complete ({opened} nested archives opened)");
+    }
+    debug_assert_eq!(complete, !limit_reached && skipped.is_empty());
 }
 
 /// Appends `entries` to `traversal`, then enters the archives among them when
@@ -693,7 +722,8 @@ fn search(
     let matched: Vec<&Row> = rows.iter().filter(|row| filters.matches(row)).collect();
     let total = matched.len();
     let shown: Vec<&&Row> = matched.iter().skip(offset).take(limit).collect();
-    let output_truncated = offset + shown.len() < total;
+    let output_complete = offset + shown.len() == total;
+    let traversal_complete = !truncated && skipped.is_empty();
     if json {
         let entries: Vec<Value> = shown
             .iter()
@@ -712,7 +742,9 @@ fn search(
             "offset": offset,
             "limit": limit,
             "returned": entries.len(),
-            "truncated": output_truncated || truncated,
+            "traversal_complete": traversal_complete,
+            "traversal_limit_reached": truncated,
+            "output_complete": output_complete,
             "skipped": skipped,
             "entries": entries,
         });
@@ -734,11 +766,9 @@ fn search(
             row.path.display()
         );
     }
+    print_traversal_state(traversal_complete, truncated, opened, &skipped);
     for skipped in &skipped {
         println!("skipped: {skipped}");
-    }
-    if truncated {
-        println!("stopped: a traversal limit was reached");
     }
     Ok(())
 }
@@ -803,6 +833,7 @@ impl Inspected {
         json!({
             "representation": representation,
             "bytes": self.bytes,
+            "outcome": self.report.outcome().name(),
             "format": self.report.format.map(|format| format.json()),
             "structure": self.report.structure,
             "failure": self.report.failure.as_ref().map(|failure| json!({
