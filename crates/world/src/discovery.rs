@@ -18,23 +18,97 @@ pub type MapData = SourceMap;
 pub type MapSummary = SourceMapSummary;
 type ScopeComponents = Vec<(String, Option<usize>)>;
 
-/// Hard bounds for one probe.
+/// Hard bounds for one probe. Placement and support traversal have separate
+/// limits; a placement cap never stops support resolution for selected
+/// entities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiscoveryLimits {
+    /// Deepest nested support archive level to visit.
     pub max_depth: usize,
+    /// Most support archives to open, including the root archive.
     pub max_archives: usize,
+    /// Most placement maps to decode.
     pub max_maps: usize,
+    /// Most placement payload bytes to read.
     pub max_decoded_bytes: u64,
+    /// Most support payload bytes to decode as ZTYP tables.
+    pub max_support_decoded_bytes: u64,
 }
 
 impl Default for DiscoveryLimits {
     fn default() -> Self {
         Self {
-            max_depth: 4,
-            max_archives: 64,
+            max_depth: 8,
+            max_archives: 4096,
             max_maps: 256,
             max_decoded_bytes: 64 * 1024 * 1024,
+            max_support_decoded_bytes: 256 * 1024 * 1024,
         }
+    }
+}
+
+/// The archive paths searched for support resources. An empty root list means
+/// the entire root archive tree is in scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportScope {
+    roots: Vec<String>,
+}
+
+impl SupportScope {
+    pub fn all() -> Self {
+        Self { roots: Vec::new() }
+    }
+
+    /// Derives support roots from the placement archive path. A narrow placement
+    /// scope contributes its own directory, its sibling group archive and the
+    /// region's props tree. Name tokens never decide eligibility.
+    pub fn derived(components: &[(String, Option<usize>)]) -> Self {
+        let Some((file, _)) = components.first() else {
+            return Self::all();
+        };
+        let mut roots = Vec::new();
+        let mut parts: Vec<&str> = file.split('/').collect();
+        let file_name = parts.pop().unwrap_or(file);
+        if !parts.is_empty() {
+            let directory = parts.join("/");
+            roots.push(format!("{directory}/"));
+            let stem = file_name
+                .strip_suffix(".rpf")
+                .or_else(|| file_name.strip_suffix(".RPF"))
+                .unwrap_or(file_name);
+            let group = stem.strip_suffix("_metadata").unwrap_or(stem);
+            roots.push(format!("{directory}/{group}.rpf"));
+            if parts.last().is_some_and(|parent| *parent == group) {
+                let mut parent = parts.clone();
+                parent.pop();
+                if !parent.is_empty() {
+                    roots.push(format!("{}/{group}.rpf", parent.join("/")));
+                }
+            }
+            if parts.first() == Some(&"levels") && parts.len() >= 2 {
+                roots.push(format!("levels/{}/props/", parts[1]));
+                roots.push(format!("levels/{}/vegetation/", parts[1]));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        Self { roots }
+    }
+
+    pub fn roots(&self) -> &[String] {
+        &self.roots
+    }
+
+    pub fn description(&self) -> Vec<String> {
+        if self.roots.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            self.roots.clone()
+        }
+    }
+
+    fn includes(&self, path: &str) -> bool {
+        self.roots.is_empty() || self.roots.iter().any(|root| path.starts_with(root))
     }
 }
 
@@ -63,22 +137,39 @@ pub enum DiscoveryOutcome {
     Empty,
 }
 
+impl DiscoveryOutcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Empty => "empty",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DiscoveryDiagnostics {
     pub scope: Option<String>,
+    pub support_scope: Vec<String>,
     pub archives_visited: usize,
     pub archives_opened: usize,
     pub rows_visited: usize,
     pub maps_decoded: usize,
     pub map_failures: Vec<String>,
+    pub placement_failures: Vec<String>,
+    pub support_failures: Vec<String>,
     pub archetype_tables_decoded: usize,
     pub archetype_records: usize,
     pub asset_entries: usize,
     pub decoded_bytes: u64,
+    pub placement_decoded_bytes: u64,
+    pub support_decoded_bytes: u64,
     pub depth_reached: bool,
     pub archive_budget_reached: bool,
     pub map_budget_reached: bool,
     pub byte_budget_reached: bool,
+    pub placement_byte_budget_reached: bool,
+    pub support_byte_budget_reached: bool,
     pub duplicate_assets: usize,
     pub duplicate_archetypes: usize,
     pub map_ms: u128,
@@ -93,6 +184,8 @@ pub struct Catalog {
     pub assets: AssetIndex,
     pub names: NameIndex,
     pub diagnostics: DiscoveryDiagnostics,
+    pub placement_outcome: DiscoveryOutcome,
+    pub support_outcome: DiscoveryOutcome,
     pub outcome: DiscoveryOutcome,
 }
 
@@ -114,9 +207,14 @@ pub fn discover(
     focus: Option<Focus>,
 ) -> Result<Catalog, ProbeError> {
     let started = std::time::Instant::now();
-    if limits.max_archives == 0 || limits.max_maps == 0 || limits.max_decoded_bytes == 0 {
+    if limits.max_archives == 0
+        || limits.max_maps == 0
+        || limits.max_decoded_bytes == 0
+        || limits.max_support_decoded_bytes == 0
+    {
         return Err(ProbeError::InvalidRequest(
-            "depth, archive, map and byte budgets must be greater than zero".to_string(),
+            "depth, archive, map, placement-byte and support-byte budgets must be greater than zero"
+                .to_string(),
         ));
     }
     if limits.max_depth == 0 {
@@ -150,7 +248,7 @@ pub fn discover(
         ..DiscoveryDiagnostics::default()
     };
     let mut maps = Vec::new();
-    let mut decoded_bytes = 0u64;
+    let mut placement_bytes = 0u64;
     let mut map_budget_reached = false;
     let scope_entries = scope.entries(&tables);
     diagnostics.rows_visited += scope_entries.len();
@@ -165,41 +263,55 @@ pub fn discover(
             break;
         }
         let estimated = entry.logical_size.unwrap_or(0);
-        if decoded_bytes.saturating_add(estimated) > limits.max_decoded_bytes {
-            diagnostics.byte_budget_reached = true;
+        if placement_bytes.saturating_add(estimated) > limits.max_decoded_bytes {
+            diagnostics.placement_byte_budget_reached = true;
             break;
         }
         let resource = ResourceId::from_entry(&scope, &entry);
         match decode_odrp(&scope, &entry, limits.max_decoded_bytes, &cancel) {
             Ok(document) => match decode_source_map(&document, resource, entry.display()) {
                 Ok(map) => {
-                    decoded_bytes = decoded_bytes.saturating_add(estimated.max(1));
+                    placement_bytes = placement_bytes.saturating_add(estimated.max(1));
                     diagnostics.maps_decoded += 1;
                     maps.push(map);
                 }
                 Err(reason) => diagnostics
-                    .map_failures
+                    .placement_failures
                     .push(format!("{}: {reason}", entry.display())),
             },
-            Err(reason) => diagnostics.map_failures.push(reason),
+            Err(reason) => diagnostics.placement_failures.push(reason),
         }
     }
 
     diagnostics.map_ms = started.elapsed().as_millis();
+    diagnostics.placement_decoded_bytes = placement_bytes;
+    diagnostics.placement_failures = std::mem::take(&mut diagnostics.map_failures);
+    let support_scope = SupportScope::derived(&components);
+    diagnostics.support_scope = support_scope.description();
+    let placement_outcome = if map_budget_reached
+        || diagnostics.placement_byte_budget_reached
+        || !diagnostics.placement_failures.is_empty()
+    {
+        DiscoveryOutcome::Partial
+    } else {
+        DiscoveryOutcome::Complete
+    };
     let mut catalog = Catalog {
         maps,
         archetypes: ArchetypeIndex::default(),
         assets: AssetIndex::default(),
         names: NameIndex::builtin(),
         diagnostics,
+        placement_outcome,
+        support_outcome: DiscoveryOutcome::Empty,
         outcome: DiscoveryOutcome::Empty,
     };
     if catalog.maps.is_empty() {
         catalog.diagnostics.elapsed_ms = started.elapsed().as_millis();
-        catalog.outcome = if catalog.diagnostics.map_failures.is_empty() {
-            DiscoveryOutcome::Empty
-        } else {
+        catalog.outcome = if catalog.placement_outcome == DiscoveryOutcome::Partial {
             DiscoveryOutcome::Partial
+        } else {
+            DiscoveryOutcome::Empty
         };
         return Ok(catalog);
     }
@@ -219,22 +331,32 @@ pub fn discover(
             cancel: &cancel,
             selected_cells: &selected_cells,
             hints: &hints,
+            scope: &support_scope,
             limits,
         },
         &mut catalog,
     )?;
     catalog.diagnostics.support_ms = support_started.elapsed().as_millis();
-    catalog.diagnostics.decoded_bytes += decoded_bytes;
+    catalog.diagnostics.decoded_bytes =
+        catalog.diagnostics.placement_decoded_bytes + catalog.diagnostics.support_decoded_bytes;
     catalog.diagnostics.map_budget_reached =
         map_budget_reached || catalog.diagnostics.map_budget_reached;
+    catalog.diagnostics.byte_budget_reached = catalog.diagnostics.placement_byte_budget_reached
+        || catalog.diagnostics.support_byte_budget_reached;
+    catalog.support_outcome = if catalog.diagnostics.archive_budget_reached
+        || catalog.diagnostics.depth_reached
+        || catalog.diagnostics.support_byte_budget_reached
+        || !catalog.diagnostics.support_failures.is_empty()
+    {
+        DiscoveryOutcome::Partial
+    } else {
+        DiscoveryOutcome::Complete
+    };
     catalog.diagnostics.duplicate_assets = catalog.assets.duplicates();
     catalog.diagnostics.duplicate_archetypes = catalog.archetypes.duplicates();
     catalog.diagnostics.asset_entries = catalog.assets.len();
-    catalog.outcome = if catalog.diagnostics.archive_budget_reached
-        || catalog.diagnostics.depth_reached
-        || catalog.diagnostics.map_budget_reached
-        || catalog.diagnostics.byte_budget_reached
-        || !catalog.diagnostics.map_failures.is_empty()
+    catalog.outcome = if catalog.placement_outcome == DiscoveryOutcome::Partial
+        || catalog.support_outcome == DiscoveryOutcome::Partial
     {
         DiscoveryOutcome::Partial
     } else {
@@ -360,6 +482,7 @@ struct SupportRequest<'a> {
     cancel: &'a AtomicBool,
     selected_cells: &'a HashSet<String>,
     hints: &'a [String],
+    scope: &'a SupportScope,
     limits: DiscoveryLimits,
 }
 
@@ -371,6 +494,7 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
         cancel,
         selected_cells,
         hints,
+        scope,
         limits,
     } = request;
     let options = AccessOptions {
@@ -393,6 +517,10 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
         entries.sort_by_key(|entry| priority(entry, selected_cells, hints));
         catalog.diagnostics.rows_visited += entries.len();
         for entry in &entries {
+            let path = entry_scope_path(&archive, entry);
+            if !scope.includes(&path) {
+                continue;
+            }
             let resource = ResourceId::from_entry(&archive, entry);
             if !entry.is_archive_type() {
                 catalog.assets.insert(AssetEntry {
@@ -400,7 +528,7 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
                     name: Some(entry.display()),
                     type_id: entry.type_id,
                 });
-            } else if depth < limits.max_depth && should_visit(entry, selected_cells, hints) {
+            } else if depth < limits.max_depth {
                 if visited >= limits.max_archives {
                     catalog.diagnostics.archive_budget_reached = true;
                 } else {
@@ -411,36 +539,39 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
                         }
                         Err(error) => catalog
                             .diagnostics
-                            .map_failures
+                            .support_failures
                             .push(format!("{}: {error}", entry.display())),
                     }
                 }
-            } else if depth >= limits.max_depth && should_visit(entry, selected_cells, hints) {
+            } else {
                 catalog.diagnostics.depth_reached = true;
             }
             if entry.type_id == Some(74) {
                 let estimated = entry.logical_size.unwrap_or(0);
-                if catalog.diagnostics.decoded_bytes.saturating_add(estimated)
-                    > limits.max_decoded_bytes
+                if catalog
+                    .diagnostics
+                    .support_decoded_bytes
+                    .saturating_add(estimated)
+                    > limits.max_support_decoded_bytes
                 {
-                    catalog.diagnostics.byte_budget_reached = true;
+                    catalog.diagnostics.support_byte_budget_reached = true;
                     continue;
                 }
-                match decode_odrp(&archive, entry, limits.max_decoded_bytes, cancel) {
+                match decode_odrp(&archive, entry, limits.max_support_decoded_bytes, cancel) {
                     Ok(document) => {
                         let (definitions, invalid) = decode_archetypes(&document, resource);
                         catalog.diagnostics.archetype_tables_decoded += 1;
                         catalog.diagnostics.archetype_records += definitions.len();
-                        catalog.diagnostics.decoded_bytes = catalog
+                        catalog.diagnostics.support_decoded_bytes = catalog
                             .diagnostics
-                            .decoded_bytes
+                            .support_decoded_bytes
                             .saturating_add(estimated.max(1));
-                        catalog.diagnostics.map_failures.extend(invalid);
+                        catalog.diagnostics.support_failures.extend(invalid);
                         for definition in definitions {
                             catalog.archetypes.insert(definition);
                         }
                     }
-                    Err(reason) => catalog.diagnostics.map_failures.push(reason),
+                    Err(reason) => catalog.diagnostics.support_failures.push(reason),
                 }
             }
         }
@@ -459,16 +590,8 @@ fn entry_name(entry: &ArchiveEntry) -> String {
         .to_ascii_lowercase()
 }
 
-fn should_visit(entry: &ArchiveEntry, selected_cells: &HashSet<String>, hints: &[String]) -> bool {
-    let name = entry_name(entry);
-    let hint_match = hints.iter().any(|hint| name.contains(hint));
-    let cell_match = selected_cells
-        .iter()
-        .any(|cell| name.contains(&cell.to_ascii_lowercase()));
-    if !hints.is_empty() {
-        return hint_match || cell_match;
-    }
-    name.contains("_metadata") || name.contains("/props/") || cell_match
+fn entry_scope_path(archive: &Archive, entry: &ArchiveEntry) -> String {
+    archive.entry_path(entry).components().join("/")
 }
 
 fn priority(entry: &ArchiveEntry, selected_cells: &HashSet<String>, hints: &[String]) -> u8 {
@@ -492,6 +615,44 @@ fn priority(entry: &ArchiveEntry, selected_cells: &HashSet<String>, hints: &[Str
 mod tests {
     use super::*;
     use crate::archetype::{AssetType, decode_archetypes};
+
+    fn scope_of(path: &str) -> SupportScope {
+        SupportScope::derived(&[(path.to_string(), None)])
+    }
+
+    #[test]
+    fn support_scope_derives_sibling_group_and_region_props() {
+        let scope = scope_of("levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf");
+        let roots = scope.roots();
+        assert!(roots.contains(&"levels/americas/props/".to_string()));
+        assert!(roots.contains(&"levels/americas/vegetation/".to_string()));
+        assert!(roots.contains(&"levels/americas/map/environment/island_01/city/sb1/".to_string()));
+        assert!(
+            roots.contains(&"levels/americas/map/environment/island_01/city/sb1.rpf".to_string())
+        );
+        assert!(scope.includes("levels/americas/props/lighting/am_lights_metadata.rpf"));
+        assert!(scope.includes("levels/americas/vegetation/trees/city_trees_metadata.rpf"));
+        assert!(!scope.includes("levels/europe/props/lighting/am_lights_metadata.rpf"));
+        assert!(!scope.includes("levels/americas/map/environment/island_01/city/other.rpf"));
+    }
+
+    #[test]
+    fn an_explicitly_unscoped_support_search_covers_the_root_tree() {
+        let scope = SupportScope::all();
+        assert_eq!(scope.description(), vec!["*".to_string()]);
+        assert!(scope.includes("levels/anything/at/all.rpf"));
+    }
+
+    #[test]
+    fn support_scope_does_not_use_archetype_name_tokens() {
+        let scope = scope_of("levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf");
+        assert!(scope.includes("levels/americas/props/lighting/am_lights_metadata.rpf"));
+        assert!(scope.includes("levels/americas/props/roadside/am_bins_metadata.rpf"));
+        assert!(scope.includes("levels/americas/props/signs/am_signs_metadata.rpf"));
+        // A prop archive with no token from the query is still eligible.
+        assert!(scope.includes("levels/americas/props/vendor/unrelated_metadata.rpf"));
+        assert!(scope.includes("levels/americas/vegetation/trees/city_trees_metadata.rpf"));
+    }
 
     fn game_root() -> Option<PathBuf> {
         std::env::var_os("GTA6_ROOT").map(PathBuf::from)
@@ -557,6 +718,10 @@ mod tests {
             &options,
         )
         .expect("group archive");
+        assert_eq!(
+            group.path.display(),
+            "levels.rpf!levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04.rpf"
+        );
         let mut dictionaries = std::collections::HashMap::new();
         for entry in group.entries(&tables) {
             if let Some(lforge_rage9::rpf::names::Key::Hash64(hash)) = entry.key {
@@ -576,10 +741,16 @@ mod tests {
             .iter()
             .find(|definition| definition.name_hash32 == 0x478E_2B15)
             .expect("target archetype");
-        let target_name = dictionaries
-            .get(&target.drawable_dictionary64.expect("dictionary"))
-            .expect("target dictionary");
+        let target_hash = target.drawable_dictionary64.expect("dictionary");
+        let target_name = dictionaries.get(&target_hash).expect("target dictionary");
         assert_eq!(target_name, "n03_e04_001_slod_children.zdd");
+        let target_entry = group
+            .entries(&tables)
+            .into_iter()
+            .find(|entry| matches!(entry.key, Some(lforge_rage9::rpf::names::Key::Hash64(hash)) if hash == target_hash))
+            .expect("target dictionary row");
+        assert_eq!(target_entry.row, Some(62));
+        assert_eq!(target_entry.type_id, Some(4));
         assert_eq!(
             lforge_rage9::rpf::names::joaat(b"n03_e04_001_lod"),
             0x478E_2B15

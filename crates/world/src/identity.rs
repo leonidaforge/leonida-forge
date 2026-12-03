@@ -59,7 +59,10 @@ impl ResourceId {
     }
 
     pub fn identity(&self) -> String {
-        self.path.identity()
+        match self.type_id {
+            Some(type_id) => format!("{}|type:{type_id}", self.path.identity()),
+            None => self.path.identity(),
+        }
     }
 
     pub fn display(&self) -> String {

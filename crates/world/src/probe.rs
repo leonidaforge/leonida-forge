@@ -9,7 +9,7 @@ use crate::identity::{ResourceId, WorldBuildId};
 use crate::placement::{MapTier, RawPlacement, SourceMap};
 use crate::resolve::{AssetReference, Candidate, resolve_asset};
 use crate::transform::{Transform, TransformError};
-use crate::{Bounds, ProbeError, Resolution, UnsupportedReason};
+use crate::{Bounds, ProbeError, Resolution, UnresolvedReason, UnsupportedReason};
 
 pub const SCHEMA: &str = "leonida-forge.world-probe/1";
 
@@ -38,9 +38,11 @@ impl ProbeRequest {
             || self.limits.max_archives == 0
             || self.limits.max_maps == 0
             || self.limits.max_decoded_bytes == 0
+            || self.limits.max_support_decoded_bytes == 0
         {
             return Err(ProbeError::InvalidRequest(
-                "depth, archive, map and byte budgets must be greater than zero".to_string(),
+                "depth, archive, map, placement-byte and support-byte budgets must be greater than zero"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -163,6 +165,8 @@ pub struct RequestReport {
     pub archive_budget: usize,
     pub map_budget: usize,
     pub decoded_byte_budget: u64,
+    pub placement_byte_budget: u64,
+    pub support_byte_budget: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -172,6 +176,30 @@ pub struct LimitsReport {
     pub map_budget_reached: bool,
     pub byte_budget_reached: bool,
     pub decoded_maps: usize,
+    pub decoded_bytes: u64,
+    pub placement: PlacementLimitsReport,
+    pub support: SupportLimitsReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlacementLimitsReport {
+    pub map_budget: usize,
+    pub decoded_byte_budget: u64,
+    pub map_budget_reached: bool,
+    pub byte_budget_reached: bool,
+    pub decoded_maps: usize,
+    pub decoded_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SupportLimitsReport {
+    pub depth: usize,
+    pub archive_budget: usize,
+    pub decoded_byte_budget: u64,
+    pub depth_reached: bool,
+    pub archive_budget_reached: bool,
+    pub byte_budget_reached: bool,
+    pub archives_visited: usize,
     pub decoded_bytes: u64,
 }
 
@@ -186,6 +214,11 @@ pub struct DiagnosticsReport {
     pub duplicate_assets: usize,
     pub duplicate_archetypes: usize,
     pub map_failures: usize,
+    pub placement_failures: usize,
+    pub support_failures: usize,
+    pub placement_decoded_bytes: u64,
+    pub support_decoded_bytes: u64,
+    pub support_scope: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +226,9 @@ pub struct ProbeReport {
     pub status: ProbeStatus,
     pub build: WorldBuildId,
     pub scope: String,
+    pub support_scope: Vec<String>,
+    pub placement_outcome: DiscoveryOutcome,
+    pub support_outcome: DiscoveryOutcome,
     pub request: RequestReport,
     pub limits: LimitsReport,
     pub maps: Vec<MapReport>,
@@ -216,6 +252,12 @@ impl ProbeReport {
             self.build.executable_sha256
         ));
         output.push_str(&format!("scope: {}\n", self.scope));
+        output.push_str(&format!(
+            "support scope: {} root(s), placement {} / support {}\n",
+            self.support_scope.len(),
+            self.placement_outcome.name(),
+            self.support_outcome.name()
+        ));
         output.push_str(&format!(
             "query: [{:.3}, {:.3}, {:.3}] radius {:.3} m\n",
             self.request.at[0], self.request.at[1], self.request.at[2], self.request.radius
@@ -481,11 +523,15 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
             || !placement.archetype.is_resolved()
             || !placement.transform.is_resolved()
     });
-    let status = if catalog.outcome == DiscoveryOutcome::Partial {
+    let status = if catalog.placement_outcome == DiscoveryOutcome::Partial
+        || catalog.support_outcome == DiscoveryOutcome::Partial
+    {
         ProbeStatus::Partial
+    } else if catalog.placement_outcome == DiscoveryOutcome::Empty {
+        ProbeStatus::Unresolved
     } else if unsupported {
         ProbeStatus::Unsupported
-    } else if unresolved_any || !catalog.diagnostics.map_failures.is_empty() {
+    } else if unresolved_any {
         ProbeStatus::Unresolved
     } else {
         ProbeStatus::Complete
@@ -495,13 +541,18 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
         status,
         build,
         scope: catalog.diagnostics.scope.clone().unwrap_or_default(),
+        support_scope: catalog.diagnostics.support_scope.clone(),
+        placement_outcome: catalog.placement_outcome,
+        support_outcome: catalog.support_outcome,
         request: RequestReport {
             at: request.at,
             radius: request.radius,
             depth: request.limits.max_depth,
             archive_budget: request.limits.max_archives,
             map_budget: request.limits.max_maps,
-            decoded_byte_budget: request.limits.max_decoded_bytes,
+            decoded_byte_budget: request.limits.max_support_decoded_bytes,
+            placement_byte_budget: request.limits.max_decoded_bytes,
+            support_byte_budget: request.limits.max_support_decoded_bytes,
         },
         limits: LimitsReport {
             depth_reached: catalog.diagnostics.depth_reached,
@@ -510,6 +561,24 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
             byte_budget_reached: catalog.diagnostics.byte_budget_reached,
             decoded_maps: catalog.diagnostics.maps_decoded,
             decoded_bytes: catalog.diagnostics.decoded_bytes,
+            placement: PlacementLimitsReport {
+                map_budget: request.limits.max_maps,
+                decoded_byte_budget: request.limits.max_decoded_bytes,
+                map_budget_reached: catalog.diagnostics.map_budget_reached,
+                byte_budget_reached: catalog.diagnostics.placement_byte_budget_reached,
+                decoded_maps: catalog.diagnostics.maps_decoded,
+                decoded_bytes: catalog.diagnostics.placement_decoded_bytes,
+            },
+            support: SupportLimitsReport {
+                depth: request.limits.max_depth,
+                archive_budget: request.limits.max_archives,
+                decoded_byte_budget: request.limits.max_support_decoded_bytes,
+                depth_reached: catalog.diagnostics.depth_reached,
+                archive_budget_reached: catalog.diagnostics.archive_budget_reached,
+                byte_budget_reached: catalog.diagnostics.support_byte_budget_reached,
+                archives_visited: catalog.diagnostics.archives_visited,
+                decoded_bytes: catalog.diagnostics.support_decoded_bytes,
+            },
         },
         maps,
         placements,
@@ -525,9 +594,24 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
             asset_entries: catalog.diagnostics.asset_entries,
             duplicate_assets: catalog.diagnostics.duplicate_assets,
             duplicate_archetypes: catalog.diagnostics.duplicate_archetypes,
-            map_failures: catalog.diagnostics.map_failures.len(),
+            map_failures: catalog.diagnostics.placement_failures.len()
+                + catalog.diagnostics.support_failures.len(),
+            placement_failures: catalog.diagnostics.placement_failures.len(),
+            support_failures: catalog.diagnostics.support_failures.len(),
+            placement_decoded_bytes: catalog.diagnostics.placement_decoded_bytes,
+            support_decoded_bytes: catalog.diagnostics.support_decoded_bytes,
+            support_scope: catalog.diagnostics.support_scope.clone(),
         },
     })
+}
+
+fn support_aware<T>(resolution: Resolution<T>, support_complete: bool) -> Resolution<T> {
+    match resolution {
+        Resolution::Unresolved(_) if !support_complete => {
+            Resolution::Unresolved(UnresolvedReason::SupportIncomplete)
+        }
+        other => other,
+    }
 }
 
 fn resolve_placement(
@@ -541,23 +625,29 @@ fn resolve_placement(
         Err(error) => Resolution::Unsupported(transform_error(error)),
     };
     let archetype_name = catalog.names.resolve(raw.archetype_hash32);
-    let archetype = catalog.archetypes.resolve(raw.archetype_hash32);
-    let asset = match &archetype {
-        Resolution::Resolved(archetype) => resolve_asset(archetype, &catalog.assets),
-        Resolution::Unresolved(reason) => Resolution::Unresolved(*reason),
-        Resolution::Ambiguous(candidates) => {
-            diagnostics.push(Diagnostic {
-                stage: "archetype",
-                reason: "more than one archetype definition matches".to_string(),
-                map: Some(map.resource.clone()),
-                entity: Some(raw.index),
-                hash32: Some(raw.archetype_hash32),
-                name: None,
-            });
-            Resolution::Ambiguous(candidates.clone())
-        }
-        Resolution::Unsupported(reason) => Resolution::Unsupported(reason.clone()),
-    };
+    let archetype = support_aware(
+        catalog.archetypes.resolve(raw.archetype_hash32),
+        catalog.support_outcome == DiscoveryOutcome::Complete,
+    );
+    let asset = support_aware(
+        match &archetype {
+            Resolution::Resolved(archetype) => resolve_asset(archetype, &catalog.assets),
+            Resolution::Unresolved(reason) => Resolution::Unresolved(*reason),
+            Resolution::Ambiguous(candidates) => {
+                diagnostics.push(Diagnostic {
+                    stage: "archetype",
+                    reason: "more than one archetype definition matches".to_string(),
+                    map: Some(map.resource.clone()),
+                    entity: Some(raw.index),
+                    hash32: Some(raw.archetype_hash32),
+                    name: None,
+                });
+                Resolution::Ambiguous(candidates.clone())
+            }
+            Resolution::Unsupported(reason) => Resolution::Unsupported(reason.clone()),
+        },
+        catalog.support_outcome == DiscoveryOutcome::Complete,
+    );
     let hierarchy = if raw.parent_index >= 0 || raw.parent_instance >= 0 {
         HierarchyStatus::ParentPresentNotApplied
     } else {
@@ -750,12 +840,15 @@ impl Serialize for ProbeStatus {
 
 impl Serialize for ProbeReport {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ProbeReport", 12)?;
+        let mut state = serializer.serialize_struct("ProbeReport", 16)?;
         state.serialize_field("schema", SCHEMA)?;
         state.serialize_field("world_state", "sample")?;
         state.serialize_field("status", &self.status)?;
         state.serialize_field("build", &self.build)?;
         state.serialize_field("scope", &self.scope)?;
+        state.serialize_field("support_scope", &self.support_scope)?;
+        state.serialize_field("placement_outcome", self.placement_outcome.name())?;
+        state.serialize_field("support_outcome", self.support_outcome.name())?;
         state.serialize_field("request", &self.request)?;
         state.serialize_field("limits", &self.limits)?;
         state.serialize_field("maps", &self.maps)?;
@@ -780,6 +873,28 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_support_does_not_look_like_an_absent_archetype() {
+        let absent: Resolution<u8> = Resolution::Unresolved(UnresolvedReason::NoArchetype);
+        assert_eq!(
+            support_aware(absent, false),
+            Resolution::Unresolved(UnresolvedReason::SupportIncomplete)
+        );
+        let absent: Resolution<u8> = Resolution::Unresolved(UnresolvedReason::NoArchetype);
+        assert_eq!(
+            support_aware(absent, true),
+            Resolution::Unresolved(UnresolvedReason::NoArchetype)
+        );
+    }
+
+    #[test]
+    fn exit_codes_distinguish_partial_and_complete_unresolved() {
+        assert_eq!(ProbeStatus::Complete.exit_code(), 0);
+        assert_eq!(ProbeStatus::Partial.exit_code(), 3);
+        assert_eq!(ProbeStatus::Unresolved.exit_code(), 4);
+        assert_eq!(ProbeStatus::Unsupported.exit_code(), 5);
+    }
+
+    #[test]
     fn request_validation_rejects_non_finite_and_zero_budgets() {
         let mut request = ProbeRequest {
             archive: PathBuf::from("x"),
@@ -793,6 +908,9 @@ mod tests {
         assert!(request.validate().is_err());
         request.radius = 1.0;
         request.limits.max_archives = 0;
+        assert!(request.validate().is_err());
+        request.limits.max_archives = 1;
+        request.limits.max_support_decoded_bytes = 0;
         assert!(request.validate().is_err());
     }
 
@@ -824,6 +942,7 @@ mod tests {
                 max_archives: 128,
                 max_maps: 8,
                 max_decoded_bytes: 512 * 1024 * 1024,
+                max_support_decoded_bytes: 256 * 1024 * 1024,
             },
         };
         let report = probe(&request).expect("cafe probe");
@@ -838,6 +957,15 @@ mod tests {
         // prop_am_sign_reg_stop_01a and prop_am_cigarette_packet_open_01a,
         // match the names of their decoded archetypes and assets.
         assert_eq!(map.resolved_names, 29);
+        let names = crate::resolve::NameIndex::builtin();
+        assert_eq!(
+            names.resolve(0x2A56_4377),
+            Resolution::Resolved("prop_am_sign_reg_stop_01a".to_string())
+        );
+        assert_eq!(
+            names.resolve(0x1BA7_263C),
+            Resolution::Resolved("prop_am_cigarette_packet_open_01a".to_string())
+        );
         assert_eq!(map.unresolved_placements, 0);
         assert_eq!(map.chairs, 36);
         assert_eq!(map.tables, 18);
@@ -845,10 +973,56 @@ mod tests {
         assert_eq!(report.summary.tables, 18);
         assert_eq!(report.summary.furniture_instances, 54);
         assert_eq!(report.summary.unresolved_furniture_assets, 0);
+        assert_eq!(report.summary.resolved_archetypes, 127);
+        assert_eq!(report.summary.resolved_assets, 97);
+        assert_eq!(report.summary.unresolved_assets, 30);
+        assert_eq!(report.placement_outcome, DiscoveryOutcome::Partial);
+        assert_eq!(report.support_outcome, DiscoveryOutcome::Partial);
+        assert!(
+            report
+                .support_scope
+                .iter()
+                .any(|root| root == "levels/americas/props/")
+        );
         assert_eq!(
             report.build.executable_sha256,
             "e95020b2fa4a721db3df59fdecf75621730ac559d8835252f6c3b658d5a08993"
         );
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_cafe_support_scope_resolves_all_selected_assets() {
+        let Some(root) = game_root() else {
+            eprintln!("GTA6_ROOT is not set; cafe support test skipped");
+            return;
+        };
+        let request = ProbeRequest {
+            archive: scope(
+                &root,
+                "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf",
+            ),
+            at: [1890.0, 1160.0, 4.8],
+            radius: 40.0,
+            executable: Some(root.join("game_scarlett_master.exe")),
+            limits: DiscoveryLimits {
+                max_depth: 8,
+                max_archives: 4096,
+                max_maps: 8,
+                max_decoded_bytes: 512 * 1024 * 1024,
+                max_support_decoded_bytes: 512 * 1024 * 1024,
+            },
+        };
+        let report = probe(&request).expect("cafe support probe");
+        assert_eq!(report.support_outcome, DiscoveryOutcome::Complete);
+        assert_eq!(report.placement_outcome, DiscoveryOutcome::Partial);
+        assert_eq!(report.summary.selected_entities, 127);
+        assert_eq!(report.summary.resolved_archetypes, 127);
+        assert_eq!(report.summary.resolved_assets, 127);
+        assert_eq!(report.summary.unresolved_assets, 0);
+        assert_eq!(report.summary.furniture_instances, 54);
+        assert_eq!(report.summary.unresolved_furniture_assets, 0);
+        assert!(report.unresolved.is_empty());
     }
 
     #[test]
@@ -871,6 +1045,7 @@ mod tests {
                 max_archives: 1,
                 max_maps: 128,
                 max_decoded_bytes: 64 * 1024 * 1024,
+                max_support_decoded_bytes: 64 * 1024 * 1024,
             },
         };
         let report = probe(&request).expect("terrain probe");
@@ -892,5 +1067,36 @@ mod tests {
                 .iter()
                 .any(|placement| placement.position == [1888.0, 1184.0, 3.8125])
         );
+        assert_eq!(report.support_outcome, DiscoveryOutcome::Partial);
+        assert!(report.limits.support.archive_budget_reached);
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_cafe_support_byte_cap_is_reported() {
+        let Some(root) = game_root() else {
+            eprintln!("GTA6_ROOT is not set; cafe byte-cap test skipped");
+            return;
+        };
+        let request = ProbeRequest {
+            archive: scope(
+                &root,
+                "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf",
+            ),
+            at: [1890.0, 1160.0, 4.8],
+            radius: 40.0,
+            executable: Some(root.join("game_scarlett_master.exe")),
+            limits: DiscoveryLimits {
+                max_depth: 8,
+                max_archives: 4096,
+                max_maps: 8,
+                max_decoded_bytes: 512 * 1024 * 1024,
+                max_support_decoded_bytes: 1,
+            },
+        };
+        let report = probe(&request).expect("cafe byte-cap probe");
+        assert_eq!(report.support_outcome, DiscoveryOutcome::Partial);
+        assert!(report.limits.support.byte_budget_reached);
+        assert!(report.summary.unresolved_assets > 0);
     }
 }

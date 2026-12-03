@@ -330,3 +330,153 @@ pub fn resolve_asset(archetype: &Archetype, assets: &AssetIndex) -> Resolution<A
     };
     assets.resolve(kind, hash64)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Bounds;
+    use lforge_core::resource::{EntryId, ResourcePath};
+    use lforge_rage9::rpf::names::Key;
+
+    fn resource(name: &str, key64: Option<u64>, type_id: u8) -> ResourceId {
+        ResourceId {
+            path: ResourcePath::root("levels.rpf").push(EntryId::new(
+                key64.map(Key::Hash64),
+                Some(type_id),
+                Some(name.to_string()),
+            )),
+            row: 0,
+            key32: None,
+            key64,
+            type_id: Some(type_id),
+        }
+    }
+
+    fn asset(name: &str, key64: u64, type_id: u8) -> AssetEntry {
+        AssetEntry {
+            resource: resource(name, Some(key64), type_id),
+            name: Some(name.to_string()),
+            type_id: Some(type_id),
+        }
+    }
+
+    fn asset_in(archive: &str, name: &str, key64: u64, type_id: u8) -> AssetEntry {
+        let path = ResourcePath::root("levels.rpf")
+            .push(EntryId::new(
+                Some(Key::Hash64(0x9000 + u64::from(archive.as_bytes()[0]))),
+                Some(0),
+                Some(archive.to_string()),
+            ))
+            .push(EntryId::new(
+                Some(Key::Hash64(key64)),
+                Some(type_id),
+                Some(name.to_string()),
+            ));
+        AssetEntry {
+            resource: ResourceId {
+                path,
+                row: 0,
+                key32: None,
+                key64: Some(key64),
+                type_id: Some(type_id),
+            },
+            name: Some(name.to_string()),
+            type_id: Some(type_id),
+        }
+    }
+
+    fn definition(
+        name: &str,
+        resource_key: u64,
+        hash32: u32,
+        asset64: u64,
+        bounds: [f32; 6],
+    ) -> ArchetypeDefinition {
+        ArchetypeDefinition {
+            resource: resource(name, Some(resource_key), 74),
+            name_hash32: hash32,
+            name: None,
+            asset_type: AssetType::Fragment,
+            bounds: Bounds {
+                min: [bounds[0], bounds[1], bounds[2]],
+                max: [bounds[3], bounds[4], bounds[5]],
+            },
+            lod_dist: 60.0,
+            fragment_asset64: Some(asset64),
+            drawable_asset64: None,
+            drawable_dictionary64: None,
+        }
+    }
+
+    #[test]
+    fn duplicate_asset_observations_are_not_ambiguous() {
+        let mut index = AssetIndex::default();
+        let entry = asset("prop.zft", 0x1234, 3);
+        index.insert(entry.clone());
+        index.insert(entry);
+        assert_eq!(index.duplicates(), 1);
+        assert_eq!(index.len(), 1);
+        assert!(index.resolve(AssetKind::Fragment, 0x1234).is_resolved());
+    }
+
+    #[test]
+    fn colliding_keys_in_different_type_namespaces_do_not_cross_match() {
+        let mut index = AssetIndex::default();
+        index.insert(asset("fragment.zft", 0x1234, 3));
+        index.insert(asset("drawable.zdr", 0x1234, 2));
+        let fragment = index.resolve(AssetKind::Fragment, 0x1234);
+        let drawable = index.resolve(AssetKind::Drawable, 0x1234);
+        assert_eq!(
+            fragment.as_resolved().map(|value| value.name.as_deref()),
+            Some(Some("fragment.zft"))
+        );
+        assert_eq!(
+            drawable.as_resolved().map(|value| value.name.as_deref()),
+            Some(Some("drawable.zdr"))
+        );
+    }
+
+    #[test]
+    fn conflicting_asset_candidates_stay_ambiguous() {
+        let mut index = AssetIndex::default();
+        index.insert(asset_in("a.rpf", "a.zft", 0x1234, 3));
+        index.insert(asset_in("b.rpf", "b.zft", 0x1234, 3));
+        let result = index.resolve(AssetKind::Fragment, 0x1234);
+        assert!(matches!(result, Resolution::Ambiguous(candidates) if candidates.len() == 2));
+    }
+
+    #[test]
+    fn semantically_equal_duplicate_archetypes_choose_identity_order() {
+        let mut index = ArchetypeIndex::default();
+        let bounds = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        index.insert(definition("z.ztyp", 0x20, 0x55, 0xABC, bounds));
+        index.insert(definition("a.ztyp", 0x10, 0x55, 0xABC, bounds));
+        let result = index.resolve(0x55);
+        assert_eq!(
+            result.as_resolved().map(|value| value.resource.display()),
+            Some("levels.rpf!a.ztyp".to_string())
+        );
+        assert_eq!(index.duplicates(), 1);
+    }
+
+    #[test]
+    fn conflicting_archetypes_stay_ambiguous() {
+        let mut index = ArchetypeIndex::default();
+        index.insert(definition(
+            "a.ztyp",
+            0x10,
+            0x55,
+            0xABC,
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        index.insert(definition(
+            "b.ztyp",
+            0x20,
+            0x55,
+            0xABC,
+            [0.0, 0.0, 0.0, 2.0, 2.0, 2.0],
+        ));
+        let result = index.resolve(0x55);
+        assert!(matches!(result, Resolution::Ambiguous(candidates) if candidates.len() == 2));
+    }
+}

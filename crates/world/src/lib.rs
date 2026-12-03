@@ -1,9 +1,10 @@
 //! Headless world placement resolution.
 //!
 //! The crate resolves a bounded set of ZMAP placements through their ZTYP
-//! archetypes to fragment, drawable or dictionary assets. It does not decode
-//! geometry for every placement, build a persistent index, stream, select LOD
-//! or present a window.
+//! archetypes to fragment, drawable or dictionary assets. Placement decoding
+//! and support traversal have independent limits and completeness outcomes. It
+//! does not decode geometry for every placement, build a persistent index,
+//! stream, select LOD or present a window.
 //!
 //! Native field knowledge lives in the research repository. This crate owns the
 //! typed application model and the explicit resolution outcomes.
@@ -22,6 +23,7 @@ use std::fmt;
 pub use archetype::{Archetype, ArchetypeDefinition, AssetType};
 pub use discovery::{
     Catalog, DiscoveryDiagnostics, DiscoveryLimits, DiscoveryOutcome, Focus, MapData, MapSummary,
+    SupportScope,
 };
 pub use identity::{ResourceId, WorldBuildId};
 pub use placement::{MapTier, RawPlacement, SourceMap, SourceMapSummary};
@@ -91,6 +93,7 @@ pub enum UnresolvedReason {
     AssetNotReadable,
     AssetKindUnsupported,
     BudgetExhausted,
+    SupportIncomplete,
     MapDecodeFailed,
     InvalidEntity,
     InvalidTransform,
@@ -107,6 +110,7 @@ impl UnresolvedReason {
             Self::AssetNotReadable => "the asset entry exists but is not readable",
             Self::AssetKindUnsupported => "the asset kind is recognised but not supported",
             Self::BudgetExhausted => "a discovery budget stopped the search",
+            Self::SupportIncomplete => "the support scope is incomplete",
             Self::MapDecodeFailed => "the placement map did not decode",
             Self::InvalidEntity => "the entity record has an invalid shape",
             Self::InvalidTransform => "the entity transform is not valid",

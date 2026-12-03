@@ -14,7 +14,7 @@ pub enum Command {
         /// A root archive, a directory containing levels.rpf, or a canonical nested archive
         archive_root: PathBuf,
         /// Query position in metres, x,y,z
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         at: String,
         /// Query radius in metres
         #[arg(long)]
@@ -22,17 +22,20 @@ pub enum Command {
         /// A local GTA VI executable, required for a processed table of contents
         #[arg(long = "exe")]
         executable: Option<PathBuf>,
-        /// Deepest nested archive level to visit
-        #[arg(long, default_value_t = 4)]
+        /// Deepest nested support archive level to visit
+        #[arg(long, default_value_t = 8)]
         depth: usize,
-        /// Most nested archives to open
-        #[arg(long, default_value_t = 64)]
+        /// Most support archives to open
+        #[arg(long, default_value_t = 4096)]
         archive_budget: usize,
         /// Most placement maps to decode
         #[arg(long, default_value_t = 256)]
         map_budget: usize,
-        /// Most decoded metadata bytes to read
-        #[arg(long, default_value_t = 64 * 1024 * 1024)]
+        /// Most placement payload bytes to read
+        #[arg(long, default_value_t = 512 * 1024 * 1024)]
+        placement_byte_budget: u64,
+        /// Most support ZTYP payload bytes to read
+        #[arg(long, default_value_t = 256 * 1024 * 1024)]
         decoded_byte_budget: u64,
         /// Print the stable JSON report
         #[arg(long)]
@@ -50,6 +53,7 @@ pub fn run(command: Command) -> Result<(), CliError> {
             depth,
             archive_budget,
             map_budget,
+            placement_byte_budget,
             decoded_byte_budget,
             json,
         } => probe(
@@ -61,7 +65,8 @@ pub fn run(command: Command) -> Result<(), CliError> {
                 max_depth: depth,
                 max_archives: archive_budget,
                 max_maps: map_budget,
-                max_decoded_bytes: decoded_byte_budget,
+                max_decoded_bytes: placement_byte_budget,
+                max_support_decoded_bytes: decoded_byte_budget,
             },
             json,
         ),
