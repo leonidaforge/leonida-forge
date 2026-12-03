@@ -1518,6 +1518,7 @@ fn inventory_json(
         })),
         "lowestIdentifier": inventory.lowest_hash().map(|hash| format!("0x{hash:08X}")),
         "truncated": inventory.truncated(),
+        "truncation": inventory.truncation_reasons(),
         "categories": categories,
         "walk": walk_json(report),
         "storage": storage.map(storage_json),
@@ -1602,7 +1603,19 @@ fn read_inventory(path: &Path) -> Result<Inventory, String> {
         .get("truncated")
         .and_then(Json::as_bool)
         .unwrap_or(false);
-    inventory.restore_totals(generated, generated_range, truncated);
+    let truncation: Vec<&str> = document
+        .get("truncation")
+        .and_then(Json::as_array)
+        .map(|reasons| reasons.iter().filter_map(Json::as_str).collect())
+        .unwrap_or_default();
+    inventory.restore_totals(
+        generated,
+        generated_range,
+        truncated && truncation.is_empty(),
+    );
+    for reason in truncation {
+        inventory.restore_truncation(reason);
+    }
     let identifiers = document
         .get("identifiers")
         .and_then(Json::as_array)
@@ -2154,6 +2167,7 @@ fn inventory_summary(
         })),
         "lowestIdentifier": inventory.lowest_hash().map(|hash| format!("0x{hash:08X}")),
         "truncated": inventory.truncated(),
+        "truncation": inventory.truncation_reasons(),
         "categories": categories,
         "walk": walk_json(report),
         "storage": storage.map(storage_json),
@@ -2283,7 +2297,14 @@ fn print_inventory_text(summary: &Json) -> Result<(), String> {
         }
     }
     if summary["truncated"] == json!(true) {
-        println!("a read limit cut the inventory short");
+        let reasons = summary["truncation"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Json::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("a read limit cut the inventory short: {reasons}");
     }
     println!("wrote {}", summary["output"].as_str().unwrap_or_default());
     Ok(())

@@ -22,7 +22,7 @@
 //! so they are counted but not collected; [`Inventory::generated`] reports how
 //! many were seen.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::psin::pso::{AuxiliaryKind, Enumeration, Field, Structure};
 
@@ -30,15 +30,42 @@ use crate::psin::pso::{AuxiliaryKind, Enumeration, Field, Structure};
 pub const MAX_IDENTIFIERS: usize = 1 << 20;
 /// The most resources one inventory names.
 pub const MAX_RESOURCES: usize = 1 << 18;
-/// The most documents one identifier records.
-pub const MAX_RESOURCES_PER_IDENTIFIER: usize = 4;
-/// The most owning structures one identifier records.
-pub const MAX_OWNERS: usize = 4;
+/// Owner and resource lists switch from a linear scan to a set at this length.
+/// It is an implementation detail of duplicate rejection, not a limit on what
+/// an identifier records.
+const DEDUPE_SET_THRESHOLD: usize = 16;
 /// The low end of the range generated helper structures are numbered from.
 pub const GENERATED_LOW: u32 = 0x100;
 /// The high end of the range generated helper structures are numbered from.
 /// Measured on the decoded population; see `docs/metadata-names.md`.
 pub const GENERATED_HIGH: u32 = 0x1000;
+
+/// Why an inventory is incomplete.
+///
+/// Every variant is an admission bound this build still enforces. A caller
+/// that reports a truncated inventory names these reasons, so a reader can
+/// tell a cut identifier table from a cut resource table or from an upstream
+/// source that was already incomplete when it was stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Truncation {
+    /// [`MAX_IDENTIFIERS`] was reached.
+    Identifiers,
+    /// [`MAX_RESOURCES`] was reached.
+    Resources,
+    /// The stored inventory this one was restored from was already cut short.
+    Source,
+}
+
+impl Truncation {
+    /// The stable name a report uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Truncation::Identifiers => "identifiers",
+            Truncation::Resources => "resources",
+            Truncation::Source => "source",
+        }
+    }
+}
 
 /// Whether a name is a generated helper ordinal rather than a hash.
 pub fn generated(name: u32) -> bool {
@@ -110,12 +137,41 @@ pub struct Identifier {
     pub owners: Vec<u32>,
     /// Indices into [`Inventory::resources`], in first-seen order.
     pub resources: Vec<u32>,
+    /// Membership for `owners` once it is long enough that a linear scan
+    /// would dominate. It never changes the order or the contents.
+    owner_set: Option<HashSet<u32>>,
+    /// The same for `resources`.
+    resource_set: Option<HashSet<u32>>,
 }
 
 impl Identifier {
     /// The categories this identifier was seen in.
     pub fn category_list(&self) -> Vec<Category> {
         self.categories.keys().copied().collect()
+    }
+
+    fn add_owner(&mut self, owner: u32) {
+        push_unique(&mut self.owners, &mut self.owner_set, owner);
+    }
+
+    fn add_resource(&mut self, resource: u32) {
+        push_unique(&mut self.resources, &mut self.resource_set, resource);
+    }
+}
+
+/// Appends `value` unless it is already present. A short list scans linearly;
+/// a long one uses a set so a shared name with thousands of owners or
+/// resources stays linear rather than quadratic. First-seen order is kept.
+fn push_unique(values: &mut Vec<u32>, set: &mut Option<HashSet<u32>>, value: u32) {
+    if values.len() < DEDUPE_SET_THRESHOLD {
+        if !values.contains(&value) {
+            values.push(value);
+        }
+        return;
+    }
+    let seen = set.get_or_insert_with(|| values.iter().copied().collect());
+    if seen.insert(value) {
+        values.push(value);
     }
 }
 
@@ -147,7 +203,7 @@ pub struct Inventory {
     generated_min: Option<u32>,
     generated_max: Option<u32>,
     documents: u64,
-    truncated: bool,
+    truncations: BTreeSet<Truncation>,
 }
 
 impl Inventory {
@@ -193,7 +249,30 @@ impl Inventory {
 
     /// Whether a read limit cut the inventory short.
     pub fn truncated(&self) -> bool {
-        self.truncated
+        !self.truncations.is_empty()
+    }
+
+    /// Every reason the inventory is incomplete, in a stable order. Empty when
+    /// [`Inventory::truncated`] is false.
+    pub fn truncation_reasons(&self) -> Vec<&'static str> {
+        self.truncations
+            .iter()
+            .map(|reason| reason.name())
+            .collect()
+    }
+
+    fn mark_truncated(&mut self, reason: Truncation) {
+        self.truncations.insert(reason);
+    }
+
+    /// Restores a reason a stored inventory named. An unknown spelling is
+    /// recorded as an incomplete source rather than silently dropped.
+    pub fn restore_truncation(&mut self, reason: &str) {
+        match reason {
+            "identifiers" => self.mark_truncated(Truncation::Identifiers),
+            "resources" => self.mark_truncated(Truncation::Resources),
+            _ => self.mark_truncated(Truncation::Source),
+        }
     }
 
     /// The resources the corpus named.
@@ -243,7 +322,7 @@ impl Inventory {
         self.positions.clear();
         for resource in resources {
             if self.resources.len() >= MAX_RESOURCES {
-                self.truncated = true;
+                self.mark_truncated(Truncation::Resources);
                 break;
             }
             if self.positions.contains_key(&resource) {
@@ -261,7 +340,9 @@ impl Inventory {
         self.generated = generated;
         self.generated_min = range.map(|(low, _)| low);
         self.generated_max = range.map(|(_, high)| high);
-        self.truncated |= truncated;
+        if truncated {
+            self.mark_truncated(Truncation::Source);
+        }
     }
 
     /// Records a resource and returns its index for [`Inventory::collect`].
@@ -272,7 +353,7 @@ impl Inventory {
             return Some(*index);
         }
         if self.resources.len() >= MAX_RESOURCES {
-            self.truncated = true;
+            self.mark_truncated(Truncation::Resources);
             return None;
         }
         self.resources.push(resource.clone());
@@ -426,15 +507,11 @@ impl Inventory {
         let Some(entry) = self.identifiers.get_mut(&hash) else {
             return;
         };
-        for owner in owners.iter().take(MAX_OWNERS) {
-            if !entry.owners.contains(owner) {
-                entry.owners.push(*owner);
-            }
+        for owner in owners {
+            entry.add_owner(*owner);
         }
-        for resource in resources.iter().take(MAX_RESOURCES_PER_IDENTIFIER) {
-            if !entry.resources.contains(resource) {
-                entry.resources.push(*resource);
-            }
+        for resource in resources {
+            entry.add_resource(*resource);
         }
     }
 
@@ -467,7 +544,7 @@ impl Inventory {
         count: u64,
     ) {
         if !self.identifiers.contains_key(&hash) && self.identifiers.len() >= MAX_IDENTIFIERS {
-            self.truncated = true;
+            self.mark_truncated(Truncation::Identifiers);
             return;
         }
         let entry = self.identifiers.entry(hash).or_insert_with(|| Identifier {
@@ -476,20 +553,16 @@ impl Inventory {
             categories: BTreeMap::new(),
             owners: Vec::new(),
             resources: Vec::new(),
+            owner_set: None,
+            resource_set: None,
         });
         entry.occurrences += count;
         *entry.categories.entry(category).or_default() += count;
-        if let Some(owner) = owner
-            && !entry.owners.contains(&owner)
-            && entry.owners.len() < MAX_OWNERS
-        {
-            entry.owners.push(owner);
+        if let Some(owner) = owner {
+            entry.add_owner(owner);
         }
-        if let Some(resource) = resource
-            && !entry.resources.contains(&resource)
-            && entry.resources.len() < MAX_RESOURCES_PER_IDENTIFIER
-        {
-            entry.resources.push(resource);
+        if let Some(resource) = resource {
+            entry.add_resource(resource);
         }
         self.occurrences += count;
     }
@@ -645,6 +718,121 @@ mod tests {
         // The two structure definitions are occurrences of the structure name.
         assert_eq!(inventory.get(0xAAAA_AAAA).unwrap().occurrences, 2);
         assert_eq!(inventory.occurrences(), 4);
+    }
+
+    #[test]
+    fn every_owner_and_every_resource_is_kept() {
+        let mut inventory = Inventory::new();
+        let mut expected_owners = Vec::new();
+        for index in 0..8u32 {
+            let owner = 0x2000_0000 + index;
+            expected_owners.push(owner);
+            let resource = inventory
+                .note_resource(Resource {
+                    archive: "data.rpf".to_string(),
+                    row: 100 + index,
+                    format: "pso",
+                })
+                .expect("the resource table is not full");
+            inventory.collect(
+                &[structure(owner, vec![field(0x6098_a50e, 0x0015, 0)])],
+                &[],
+                Some(resource),
+            );
+        }
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.owners, expected_owners);
+        assert_eq!(identifier.resources, (0..8).collect::<Vec<u32>>());
+        assert!(!inventory.truncated());
+    }
+
+    #[test]
+    fn a_repeated_owner_and_resource_is_recorded_once() {
+        let mut inventory = Inventory::new();
+        let resource = inventory.note_resource(resource(7)).unwrap();
+        let structures = vec![structure(0xAAAA_AAAA, vec![field(0x6098_a50e, 0x0015, 0)])];
+        inventory.collect(&structures, &[], Some(resource));
+        inventory.collect(&structures, &[], Some(resource));
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.owners, [0xAAAA_AAAA]);
+        assert_eq!(identifier.resources, [resource]);
+        assert_eq!(identifier.occurrences, 2);
+    }
+
+    #[test]
+    fn a_large_fan_out_keeps_first_seen_order_and_rejects_duplicates() {
+        let mut inventory = Inventory::new();
+        let mut expected_owners = Vec::new();
+        let mut expected_resources = Vec::new();
+        for index in 0..512u32 {
+            let owner = 0x3000_0000 + index;
+            expected_owners.push(owner);
+            let resource = inventory
+                .note_resource(Resource {
+                    archive: "data.rpf".to_string(),
+                    row: index,
+                    format: "pso",
+                })
+                .expect("the resource table is not full");
+            expected_resources.push(resource);
+            inventory.collect(
+                &[structure(owner, vec![field(0x6098_a50e, 0x0015, 0)])],
+                &[],
+                Some(resource),
+            );
+        }
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.owners, expected_owners);
+        assert_eq!(identifier.resources, expected_resources);
+
+        for index in (0..512u32).rev() {
+            let owner = 0x3000_0000 + index;
+            inventory.collect(
+                &[structure(owner, vec![field(0x6098_a50e, 0x0015, 0)])],
+                &[],
+                Some(index),
+            );
+        }
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.owners, expected_owners);
+        assert_eq!(identifier.resources, expected_resources);
+        assert!(!inventory.truncated());
+    }
+
+    #[test]
+    fn restoring_an_identifier_keeps_every_owner_and_resource() {
+        let mut inventory = Inventory::new();
+        let owners: Vec<u32> = (0..8).collect();
+        let resources: Vec<u32> = (0..8).collect();
+        inventory.restore_identifier(0x6098_a50e, &[(Category::Field, 9)], &owners, &resources);
+        let identifier = inventory.get(0x6098_a50e).unwrap();
+        assert_eq!(identifier.owners, owners);
+        assert_eq!(identifier.resources, resources);
+        assert_eq!(identifier.occurrences, 9);
+    }
+
+    #[test]
+    fn a_restored_source_reports_why_it_is_incomplete() {
+        let mut inventory = Inventory::new();
+        inventory.restore_totals(34_004, Some((0x100, 0x120)), true);
+        assert!(inventory.truncated());
+        assert_eq!(inventory.truncation_reasons(), ["source"]);
+    }
+
+    #[test]
+    fn a_full_resource_table_reports_its_reason() {
+        let resources = (0..=MAX_RESOURCES)
+            .map(|row| Resource {
+                archive: "data.rpf".to_string(),
+                row: u32::try_from(row).expect("a row fits a u32"),
+                format: "pso",
+            })
+            .collect();
+        let mut inventory = Inventory::new();
+        inventory.restore(0, resources);
+        assert_eq!(inventory.resources().len(), MAX_RESOURCES);
+        assert!(inventory.truncated());
+        assert_eq!(inventory.truncation_reasons(), ["resources"]);
     }
 
     #[test]
