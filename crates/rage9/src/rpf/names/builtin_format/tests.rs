@@ -179,6 +179,28 @@ fn the_payload_hash_pins_the_write() {
 }
 
 #[test]
+fn the_generated_artifact_is_deterministic() {
+    assert_eq!(sample(), sample());
+}
+
+#[test]
+fn a_complete_merge_passes_the_completeness_check() {
+    assert!(verify_merge(false, 2, 2).is_ok());
+}
+
+#[test]
+fn a_truncated_merge_fails_the_completeness_check() {
+    let error = verify_merge(true, 2, 2).expect_err("a truncated merge is a build failure");
+    assert!(error.contains("entry limit"), "{error}");
+}
+
+#[test]
+fn a_missing_merged_entry_fails_the_completeness_check() {
+    let error = verify_merge(false, 1, 2).expect_err("a missing entry is a build failure");
+    assert!(error.contains("would not reproduce"), "{error}");
+}
+
+#[test]
 fn an_empty_source_set_is_a_valid_empty_table() {
     let bytes = encode(&[]);
     let decoded = read(bytes).expect("an empty artifact decodes");
