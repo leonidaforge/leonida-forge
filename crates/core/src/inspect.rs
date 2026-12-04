@@ -35,8 +35,6 @@ pub const DEFAULT_SAMPLE: usize = 8;
 pub const MAX_SAMPLE: usize = 256;
 /// Block failures listed by `--verify`; the count is always complete.
 const MAX_FAILURES: usize = 20;
-/// Bytes of an RBF0 payload read for structural parsing.
-const MAX_RBF0_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A recognised format and how much of it is parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -797,27 +795,6 @@ fn rbf0_structure<R: Read + Seek>(
     options: &Options,
     cancel: &AtomicBool,
 ) -> (Value, Option<Summary>, Option<Failure>) {
-    if len > MAX_RBF0_BYTES {
-        let message =
-            format!("the payload is {len} bytes, more than the {MAX_RBF0_BYTES} byte parse limit");
-        return (
-            json!({
-                "parsed": false,
-                "reason": "limit",
-                "limit": {
-                    "field": "payload_bytes",
-                    "value": len,
-                    "bound": MAX_RBF0_BYTES,
-                },
-                "error": message.clone(),
-            }),
-            None,
-            Some(Failure {
-                stage: "limit",
-                message,
-            }),
-        );
-    }
     let bytes = match read_bounded(source, len, cancel) {
         Ok(bytes) => bytes,
         Err(message) => {
@@ -866,7 +843,8 @@ fn rbf0_structure<R: Read + Seek>(
     }
 }
 
-/// Reads at most the whole subject from its start, in bounded steps.
+/// Reads at most the whole subject from its start, in bounded steps. The
+/// buffer grows fallibly, so the declared payload size is not a policy cap.
 fn read_bounded<R: Read + Seek>(
     source: &mut R,
     len: u64,
@@ -875,7 +853,11 @@ fn read_bounded<R: Read + Seek>(
     source
         .seek(SeekFrom::Start(0))
         .map_err(|err| err.to_string())?;
-    let mut bytes = Vec::with_capacity(usize::try_from(len.min(1 << 20)).unwrap_or(0));
+    let hint = usize::try_from(len.min(1 << 20)).unwrap_or(0);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(hint)
+        .map_err(|err| format!("cannot allocate the payload buffer: {err}"))?;
     let mut reader = source.take(len);
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -884,7 +866,12 @@ fn read_bounded<R: Read + Seek>(
         }
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) => bytes.extend_from_slice(&buffer[..n]),
+            Ok(n) => {
+                bytes
+                    .try_reserve(n)
+                    .map_err(|err| format!("cannot grow the payload buffer: {err}"))?;
+                bytes.extend_from_slice(&buffer[..n]);
+            }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err.to_string()),
         }
@@ -1005,36 +992,12 @@ fn rbf0_document(document: &rbf0::Statistics, options: &Options) -> Value {
     })
 }
 
-/// The largest GFx payload read for structural parsing.
-const MAX_GFX_BYTES: u64 = 64 * 1024 * 1024;
-
 fn gfx_structure<R: Read + Seek>(
     source: &mut R,
     len: u64,
     options: &Options,
     cancel: &AtomicBool,
 ) -> (Value, Option<Summary>, Option<Failure>) {
-    if len > MAX_GFX_BYTES {
-        let message =
-            format!("the payload is {len} bytes, more than the {MAX_GFX_BYTES} byte parse limit");
-        return (
-            json!({
-                "parsed": false,
-                "reason": "limit",
-                "limit": {
-                    "field": "payload_bytes",
-                    "value": len,
-                    "bound": MAX_GFX_BYTES,
-                },
-                "error": message.clone(),
-            }),
-            None,
-            Some(Failure {
-                stage: "limit",
-                message,
-            }),
-        );
-    }
     let bytes = match read_bounded(source, len, cancel) {
         Ok(bytes) => bytes,
         Err(message) => {
@@ -1952,43 +1915,39 @@ mod tests {
     }
 
     #[test]
-    fn a_payload_over_the_rbf0_parse_bound_is_not_parsed_not_invalid() {
+    fn an_oversized_rbf0_header_is_invalid_not_a_policy_limit() {
         let mut bytes = b"RBF0".to_vec();
         bytes.resize(SIGNATURE_LEN, 0);
         let mut cursor = std::io::Cursor::new(bytes);
         let report = inspect(
             &mut cursor,
-            MAX_RBF0_BYTES + 1,
+            16 * 1024 * 1024 + 1,
             &Options::default(),
             &AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(report.format.map(|format| format.id), Some("rbf0"));
-        assert_eq!(report.outcome(), Outcome::NotParsed);
-        assert_eq!(report.failure.as_ref().unwrap().stage, "limit");
-        assert_eq!(report.structure["parsed"], false);
-        assert!(report.structure.get("valid").is_none());
-        assert_eq!(report.structure["limit"]["bound"], MAX_RBF0_BYTES);
+        assert_eq!(report.outcome(), Outcome::Invalid);
+        assert_ne!(report.failure.as_ref().unwrap().stage, "limit");
+        assert_eq!(report.structure["valid"], false);
     }
 
     #[test]
-    fn a_payload_over_the_gfx_parse_bound_is_not_parsed_not_invalid() {
+    fn an_oversized_gfx_header_is_invalid_not_a_policy_limit() {
         let mut bytes = b"GFX\x2A".to_vec();
         bytes.resize(SIGNATURE_LEN, 0);
         let mut cursor = std::io::Cursor::new(bytes);
         let report = inspect(
             &mut cursor,
-            MAX_GFX_BYTES + 1,
+            64 * 1024 * 1024 + 1,
             &Options::default(),
             &AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(report.format.map(|format| format.id), Some("gfx"));
-        assert_eq!(report.outcome(), Outcome::NotParsed);
-        assert_eq!(report.failure.as_ref().unwrap().stage, "limit");
-        assert_eq!(report.structure["parsed"], false);
-        assert!(report.structure.get("valid").is_none());
-        assert_eq!(report.structure["limit"]["bound"], MAX_GFX_BYTES);
+        assert_eq!(report.outcome(), Outcome::Invalid);
+        assert_ne!(report.failure.as_ref().unwrap().stage, "limit");
+        assert_eq!(report.structure["valid"], false);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use super::store::{InputIdentity, NewHash, Store, status};
 use crate::native::{self, Alternates};
 
 /// The metadata area one archive may have.
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 /// Entries one archive may expose.
 const MAX_ARCHIVE_ENTRIES: u64 = 1 << 20;
 /// Entries between progress lines while one archive is read.

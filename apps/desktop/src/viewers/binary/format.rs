@@ -563,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_limit_is_not_parsed_not_invalid() {
+    fn an_oversized_rbf0_is_invalid_not_a_policy_limit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("large.bin");
         let mut bytes = vec![0u8; 16 * 1024 * 1024 + 1];
@@ -573,13 +573,12 @@ mod tests {
 
         let report = detect(&mut source).expect("recognised");
         assert_eq!(report.name, "RBF0");
-        assert!(matches!(report.state, State::NotParsed(_)));
-        assert!(report.error.is_none());
-        let (kind, text) = report.notice().expect("a limit notice");
-        assert_eq!(kind, NoticeKind::Limit);
-        assert!(text.contains("16777217"), "{text}");
-        assert!(text.contains("16777216"), "{text}");
-        assert!(!text.to_ascii_lowercase().contains("invalid"), "{text}");
+        assert_eq!(report.state, State::Invalid);
+        assert!(report.error.is_some());
+        assert_eq!(
+            report.notice().map(|(kind, _)| kind),
+            Some(NoticeKind::Error)
+        );
     }
 
     #[test]

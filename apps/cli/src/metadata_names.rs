@@ -280,7 +280,7 @@ use crate::output;
 /// The schema of an identifier inventory document.
 const INVENTORY_SCHEMA: &str = "leonida-forge.metadata-identifiers/1";
 /// The largest metadata area one archive may store.
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 /// The largest payload one row may decode to.
 const MAX_PAYLOAD: u64 = 64 * 1024 * 1024;
 /// The most spooled bytes the nested walk may borrow.

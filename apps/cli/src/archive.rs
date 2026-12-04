@@ -33,9 +33,6 @@ const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/4";
 /// The schema of an `archive extract` report.
 const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/3";
 
-/// The largest payload one inspection decodes.
-const MAX_INSPECT: u64 = 512 * 1024 * 1024;
-
 /// The options the whole archive group shares.
 ///
 /// The executable belongs to the group, not to an individual subcommand, so
@@ -911,11 +908,9 @@ fn inspect_entry(
         .map_err(|err| err.to_string())?;
     file.set_len(0).map_err(|err| err.to_string())?;
     let written = if raw {
-        archive.write_raw(entry, file, MAX_INSPECT, &cancel)?
+        archive.write_raw_unbounded(entry, file, &cancel)?
     } else {
-        archive
-            .write_entry(entry, file, MAX_INSPECT, &cancel)?
-            .bytes
+        archive.write_entry_unbounded(entry, file, &cancel)?.bytes
     };
     file.seek(SeekFrom::Start(0))
         .map_err(|err| err.to_string())?;

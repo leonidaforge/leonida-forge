@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::native::{self, Alternates, Authentication, Opened};
 
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 
 /// One opened archive with the name tables applied to its rows.
 pub struct Listing {

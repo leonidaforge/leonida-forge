@@ -23,7 +23,7 @@ use crate::native::{self, Alternates, Opened};
 
 /// The schema of a census document.
 pub const CENSUS_SCHEMA: &str = "leonida-forge.rpf9-census/1";
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 /// Bytes of a decoded head a sample records.
 const SAMPLE_HEAD: usize = 32;
 /// Archive names a combination records before it only counts them.

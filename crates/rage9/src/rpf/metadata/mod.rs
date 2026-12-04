@@ -489,7 +489,13 @@ impl Stored {
             return Err(Error::TooLarge { len, limit });
         }
         source.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::with_capacity(to_usize(len)?);
+        let capacity = to_usize(len)?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(|err| {
+            Error::Io(io::Error::other(format!(
+                "cannot allocate {capacity} bytes for the metadata area: {err}"
+            )))
+        })?;
         source.take(len).read_to_end(&mut bytes)?;
         Self::finish(bytes, payload_end)
     }

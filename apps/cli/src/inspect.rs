@@ -33,7 +33,7 @@ use crate::nested::{self, Selector};
 /// The schema of an inspection document.
 pub const SCHEMA: &str = recognition::SCHEMA;
 /// As in `archive metadata`.
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 /// Blocks and entries shown by default.
 pub const DEFAULT_SAMPLE: usize = recognition::DEFAULT_SAMPLE;
 

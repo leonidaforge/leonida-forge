@@ -391,7 +391,7 @@ fn id(offset: u64) -> String {
 }
 
 /// The largest table-of-contents area one archive access reads.
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 
 /// Bytes read from one resource row.
 const MAX_RECONSTRUCT_BYTES: u64 = 64 * 1024 * 1024;

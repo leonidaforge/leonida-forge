@@ -30,7 +30,7 @@ use crate::native::{self, Alternates, Opened};
 
 /// The schema of every record this command writes.
 pub const SCHEMA: &str = "leonida-forge.encoding-verification/1";
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 const COPY_BUFFER: usize = 1024 * 1024;
 const HEAD_LEN: usize = 64;
 

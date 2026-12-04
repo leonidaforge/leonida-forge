@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::native::{self, Alternates, ContentsState, Opened};
 
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 const MAX_DOCUMENT_REFERENCES: usize = 4096;
 
 /// One explained variant of a reference.

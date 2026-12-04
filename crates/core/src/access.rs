@@ -35,8 +35,10 @@ use lforge_rage9::rpf::names::{
 
 use crate::resource::{EntryId, ResourcePath};
 
-/// The largest table-of-contents area one archive access reads.
-pub const MAX_METADATA: u64 = 256 * 1024 * 1024;
+/// The largest table-of-contents area the RPF9 format can declare. The
+/// length field is a `u32`, so this is a representation bound, not a policy
+/// limit.
+pub const MAX_METADATA: u64 = u32::MAX as u64;
 /// Bytes copied per step while spooling a nested archive.
 const COPY_BUFFER: usize = 1024 * 1024;
 

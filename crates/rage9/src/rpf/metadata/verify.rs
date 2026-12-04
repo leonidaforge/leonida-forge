@@ -26,8 +26,9 @@ use super::signature::{self, SignatureError};
 use super::transform::Error as CipherError;
 use super::{Error as MetadataError, Metadata, Stored, step1_a_span};
 
-/// Larger metadata areas are not read.
-pub const MAX_METADATA: u64 = 256 * 1024 * 1024;
+/// The largest metadata area the format can declare. The length field is a
+/// `u32`, so this is a representation bound, not a policy limit.
+pub const MAX_METADATA: u64 = u32::MAX as u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SignatureOutcome {

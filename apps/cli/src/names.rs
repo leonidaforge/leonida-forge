@@ -73,7 +73,7 @@ impl Extension {
     }
 }
 
-const MAX_METADATA: u64 = 256 * 1024 * 1024;
+const MAX_METADATA: u64 = u32::MAX as u64;
 const MAX_JSONL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_JSONL_LINES: usize = 2_000_000;
 const MAX_PAYLOAD_BYTES: u64 = 8 * 1024 * 1024;
