@@ -345,6 +345,92 @@ fn rejects_content_or_a_table_past_the_file() {
 }
 
 #[test]
+#[ignore = "stress: builds a 4,000,001-descriptor RDS5 container (128 MiB)"]
+fn a_table_keeps_more_than_the_former_descriptor_limit() {
+    const COUNT: u32 = 4_000_001;
+    const RECORDS: u32 = 3;
+    let etpf = up(
+        HEADER_LEN as usize + RECORDS as usize * RECORD_LEN as usize,
+        BLOCK_ALIGN as usize,
+    );
+    let table_len = u64::from(COUNT) * ENTRY_LEN;
+    let content_end = etpf as u64 + ETPF_HEADER_LEN + 2 * table_len;
+    let first_block = up(content_end as usize, ETPF_ALIGN as usize);
+    let len = first_block + 0x100;
+
+    let mut bytes = vec![0u8; len];
+    bytes[..4].copy_from_slice(&MAGIC);
+    set_u32(&mut bytes, 4, RECORDS);
+    set_u32(&mut bytes, 8, 0x1000);
+    set_u32(&mut bytes, 0x0C, VERSIONS[0]);
+    set_u32(
+        &mut bytes,
+        HEADER_LEN as usize,
+        (etpf / OFFSET_UNIT as usize) as u32,
+    );
+    set_u32(
+        &mut bytes,
+        HEADER_LEN as usize + RECORD_LEN as usize,
+        (first_block / OFFSET_UNIT as usize) as u32,
+    );
+    set_u32(
+        &mut bytes,
+        HEADER_LEN as usize + 2 * RECORD_LEN as usize,
+        (len / OFFSET_UNIT as usize) as u32,
+    );
+
+    bytes[etpf..etpf + 4].copy_from_slice(&ETPF_MAGIC);
+    set_u32(&mut bytes, etpf + 4, ETPF_TYPE);
+    set_u32(&mut bytes, etpf + 8, COUNT);
+    set_u32(&mut bytes, etpf + 0x0C, 0);
+    let entry_at = etpf + ETPF_HEADER_LEN as usize + (COUNT as usize - 1) * ENTRY_LEN as usize;
+    for (word, value) in [0x1111_2222u32, 0x3333_4444, 0x5555_6666, 0x7777_8888]
+        .iter()
+        .enumerate()
+    {
+        set_u32(&mut bytes, entry_at + word * 4, *value);
+    }
+    let key_at = etpf + ETPF_HEADER_LEN as usize + table_len as usize + (COUNT as usize - 1) * 8;
+    bytes[key_at..key_at + 8].copy_from_slice(&0xAAAA_BBBB_CCCC_DDDDu64.to_le_bytes());
+
+    let container = read(&bytes).unwrap();
+    assert_eq!(container.entry_count, COUNT);
+    let mut source = Cursor::new(&bytes);
+    let last = container.entries(&mut source, COUNT - 1, 1).unwrap();
+    assert_eq!(last[0].index, COUNT - 1);
+    assert_eq!(
+        last[0].words,
+        [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888]
+    );
+    let keys = container.keys(&mut source).unwrap();
+    assert_eq!(keys.len(), COUNT as usize);
+    assert_eq!(keys[COUNT as usize - 1], 0xAAAA_BBBB_CCCC_DDDD);
+
+    let limits = Limits {
+        max_entries: COUNT - 1,
+        ..Limits::default()
+    };
+    let err = Container::read(
+        &mut Cursor::new(&bytes),
+        bytes.len() as u64,
+        &limits,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("more than the 4000000 limit"), "{err}");
+}
+
+#[test]
+fn the_four_gib_bound_is_the_offset_field_extent() {
+    assert_eq!(
+        (u64::from(OFFSET_MASK) + 1) * OFFSET_UNIT,
+        Limits::default().max_len
+    );
+    assert_eq!(Limits::default().max_len, 4 << 30);
+}
+
+#[test]
 fn an_explicit_entry_limit_is_still_enforced() {
     let bytes = build_standard();
     let limits = Limits {
