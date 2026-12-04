@@ -15,7 +15,6 @@ use lforge_binary::Source;
 
 use super::{Error, Store};
 
-const MAX_DESCRIPTORS: usize = 4_000_000;
 const HEADER_LEN: u64 = 0x10;
 const RECORD_LEN: u64 = 8;
 const ETPF_HEADER_LEN: u64 = 0x10;
@@ -154,10 +153,8 @@ fn scan_keys(path: &Path) -> Result<(Vec<u64>, usize), Error> {
         return Err(Error::NotRds5);
     }
     let records = u32::from_le_bytes(header[4..8].try_into().expect("four bytes")) as usize;
-    if records == 0 || records > MAX_DESCRIPTORS {
-        return Err(Error::Invalid(format!(
-            "the RDS5 record count {records} is outside the limit"
-        )));
+    if records == 0 {
+        return Err(Error::Invalid("the RDS5 record array is empty".to_string()));
     }
     let record_end = HEADER_LEN
         .checked_add(records as u64 * RECORD_LEN)
@@ -176,11 +173,6 @@ fn scan_keys(path: &Path) -> Result<(Vec<u64>, usize), Error> {
         return Err(Error::Invalid("the store has no ETPF block".into()));
     }
     let count = u32::from_le_bytes(chunk[8..12].try_into().expect("four bytes")) as usize;
-    if count > MAX_DESCRIPTORS {
-        return Err(Error::Invalid(format!(
-            "the ETPF descriptor count {count} is outside the limit"
-        )));
-    }
     let table_len = count
         .checked_mul(16)
         .ok_or_else(|| Error::Invalid("the ETPF table size overflows".into()))?;
@@ -200,7 +192,13 @@ fn scan_keys(path: &Path) -> Result<(Vec<u64>, usize), Error> {
         ));
     }
     source.seek(SeekFrom::Start(keys_at))?;
-    let mut raw = vec![0u8; key_len];
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(key_len).map_err(|err| {
+        Error::Io(std::io::Error::other(format!(
+            "cannot allocate the {key_len}-byte key table: {err}"
+        )))
+    })?;
+    raw.resize(key_len, 0);
     source.read_exact(&mut raw)?;
     let keys = raw
         .as_chunks::<8>()
