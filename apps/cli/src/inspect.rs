@@ -632,13 +632,10 @@ fn write_metadata(
         match payload.read_cancellable(&mut buffer, &cancel) {
             Ok(0) => break,
             Ok(read) => {
+                bytes
+                    .try_reserve(read)
+                    .map_err(|err| format!("row {row} cannot grow the payload buffer: {err}"))?;
                 bytes.extend_from_slice(&buffer[..read]);
-                if bytes.len() as u64 > crate::output::MAX_OUTPUT {
-                    return Err(format!(
-                        "row {row} decodes to more than the {} byte limit",
-                        crate::output::MAX_OUTPUT
-                    ));
-                }
             }
             Err(err) => return Err(format!("row {row} cannot be decoded: {err}")),
         }

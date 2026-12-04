@@ -8,9 +8,6 @@
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-/// Caps the bytes written for one output, mirroring the desktop's per-file
-/// read limit.
-pub const MAX_OUTPUT: u64 = 512 * 1024 * 1024;
 /// Decoded bytes copied per step by a pull-based producer.
 pub const BUFFER: usize = 64 * 1024;
 
