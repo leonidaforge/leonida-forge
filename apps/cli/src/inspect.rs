@@ -509,12 +509,6 @@ fn inspect_zip(
         emit(&mut stored, len, Context { source, location }, options)
     } else {
         let len = entry.uncompressed_size;
-        if len > nested::MAX_ARCHIVE_BYTES {
-            return Err(format!(
-                "ZIP entry {index} decodes to {len} bytes, more than the {} byte limit",
-                nested::MAX_ARCHIVE_BYTES
-            ));
-        }
         let mut temp = tempfile::NamedTempFile::new()
             .map_err(|err| format!("cannot create a temporary file: {err}"))?;
         let archive_len = archive.len();
@@ -523,7 +517,7 @@ fn inspect_zip(
             archive_len,
             entry,
             &cancel,
-            nested::MAX_ARCHIVE_BYTES,
+            u64::MAX,
             &mut temp,
         )
         .map_err(|err| format!("ZIP entry {index} cannot be decoded: {err}"))?;
