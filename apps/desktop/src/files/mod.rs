@@ -297,13 +297,17 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
 pub fn read_with(path: &Path, access: &Access) -> io::Result<Vec<u8>> {
     match archive::locate_prepared_with(path, access)? {
         Location::Plain => {
-            archive::check_size(fs::metadata(path)?.len(), archive::MAX_MATERIALIZE)?;
-            fs::read(path)
+            let file = fs::File::open(path)?;
+            let len = file.metadata()?.len();
+            let mut bytes = archive::reserve(len)?;
+            file.take(len).read_to_end(&mut bytes)?;
+            Ok(bytes)
         }
         Location::Archive(archive) => archive::read_all(&archive),
         Location::Inside(archive, inner) => {
-            let mut bytes = Vec::new();
-            archive::copy(&archive, &inner, &mut bytes, archive::MAX_MATERIALIZE)?;
+            let len = archive::declared_len(&archive, &inner)?;
+            let mut bytes = archive::reserve(len)?;
+            archive::copy(&archive, &inner, &mut bytes, len)?;
             Ok(bytes)
         }
     }
@@ -348,9 +352,9 @@ pub struct BinaryFile {
 }
 
 /// Opens a file for random access, without an executable. Files inside
-/// archives are extracted to a temporary file first, within the archive size
-/// limit. Windows deletes the temporary file when its last handle closes, also
-/// when the process exits abnormally.
+/// archives are extracted to a temporary file first, bounded by the length the
+/// archive declares for the entry. Windows deletes the temporary file when its
+/// last handle closes, also when the process exits abnormally.
 #[cfg(test)]
 pub fn open_binary(path: &Path) -> io::Result<BinaryFile> {
     open_binary_with(path, &Access::none())
@@ -368,8 +372,9 @@ pub fn open_binary_with(path: &Path, access: &Access) -> io::Result<BinaryFile> 
     }
     let (file, modified) = match location {
         Location::Inside(archive, inner) => {
+            let len = archive::declared_len(&archive, &inner)?;
             let mut out = io::BufWriter::new(tempfile::tempfile()?);
-            let modified = archive::copy(&archive, &inner, &mut out, archive::MAX_READ)?;
+            let modified = archive::copy(&archive, &inner, &mut out, len)?;
             (out.into_inner().map_err(|err| err.into_error())?, modified)
         }
         Location::Plain | Location::Archive(_) => {
@@ -430,7 +435,6 @@ pub fn export_with(
 fn list_directory(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     let items: Vec<_> = fs::read_dir(dir)?.collect();
-    let many = archive::too_many_to_identify(items.len());
     for item in items {
         let item = match item {
             Ok(item) => item,
@@ -446,23 +450,21 @@ fn list_directory(dir: &Path) -> io::Result<Vec<Entry>> {
             Ok(file_type) if file_type.is_symlink() => fs::metadata(&path),
             _ => item.metadata(),
         };
-        entries.push(entry_from_metadata(path, name, metadata, many));
+        entries.push(entry_from_metadata(path, name, metadata));
     }
     Ok(entries)
 }
 
-fn entry_from_metadata(
-    path: PathBuf,
-    name: String,
-    metadata: io::Result<fs::Metadata>,
-    many: bool,
-) -> Entry {
+fn entry_from_metadata(path: PathBuf, name: String, metadata: io::Result<fs::Metadata>) -> Entry {
     let Ok(metadata) = metadata else {
         return Entry::new(name, path, EntryKind::Unavailable, None, None);
     };
     let kind = if metadata.is_dir() {
         EntryKind::Directory
-    } else if metadata.is_file() && archive::is_archive_on_disk(&path, many) {
+    } else if metadata.is_file()
+        && !archive::too_short_for_an_archive(metadata.len())
+        && archive::is_archive_on_disk(&path)
+    {
         EntryKind::Archive
     } else {
         EntryKind::File
@@ -751,13 +753,92 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn read_refuses_a_file_above_the_materialization_limit() {
+    fn reads_a_file_above_the_former_materialization_limit() {
+        // The size the former whole-file ceiling refused. The read reserves the
+        // declared length, so the same file is read in full.
+        let size = 64 * 1024 * 1024 + 1;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("large.bin");
-        let file = fs::File::create(&path).unwrap();
-        file.set_len(archive::MAX_MATERIALIZE + 1).unwrap();
-        let err = read(&path).unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
+        let mut data = vec![0u8; size];
+        data[size - 1] = 7;
+        fs::write(&path, &data).unwrap();
+        let bytes = read(&path).unwrap();
+        assert_eq!(bytes.len(), size);
+        assert_eq!(bytes[size - 1], 7);
+    }
+
+    #[test]
+    fn reads_an_archive_member_above_the_former_materialization_limit() {
+        let size = 64 * 1024 * 1024 + 4096;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.zip");
+        {
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = ::zip::ZipWriter::new(io::BufWriter::new(file));
+            let options = ::zip::write::SimpleFileOptions::default()
+                .compression_method(::zip::CompressionMethod::Stored);
+            zip.start_file("big.bin", options).unwrap();
+            io::copy(&mut io::repeat(0x5A).take(size), &mut zip).unwrap();
+            zip.finish().unwrap();
+        }
+        let bytes = read(&path.join("big.bin")).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+        assert_eq!(bytes[size as usize - 1], 0x5A);
+    }
+
+    #[test]
+    fn lists_an_extensionless_archive_in_a_large_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        // More entries than the former identification ceiling, so a folder's
+        // size no longer decides whether contents are checked.
+        for index in 0..4097 {
+            fs::write(temp.path().join(format!("entry{index}.bin")), b"").unwrap();
+        }
+        let bundle = temp.path().join("bundle");
+        fs::write(&bundle, super::zip::tests::zip_bytes(&[("a.txt", b"x")])).unwrap();
+        let entries = list(temp.path()).unwrap();
+        let found = entries
+            .iter()
+            .find(|entry| entry.name == "bundle")
+            .expect("the archive is listed");
+        assert_eq!(found.kind, EntryKind::Archive);
+        let small = entries
+            .iter()
+            .find(|entry| entry.name == "entry0.bin")
+            .expect("the empty file is listed");
+        assert_eq!(
+            small.kind,
+            EntryKind::File,
+            "a file too short to hold an archive header needs no content check"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes, opens and exports an archive member larger than 512 MiB"]
+    fn opens_and_exports_an_archive_member_above_the_former_read_cap() {
+        // The size the former read and export ceiling refused. Opening spools to
+        // a temporary file and exporting streams to the destination, so the
+        // declared length is the only bound.
+        let size = 512 * 1024 * 1024 + 4096;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("big.zip");
+        {
+            let file = fs::File::create(&path).unwrap();
+            let mut zip = ::zip::ZipWriter::new(io::BufWriter::new(file));
+            let options = ::zip::write::SimpleFileOptions::default()
+                .compression_method(::zip::CompressionMethod::Stored);
+            zip.start_file("big.bin", options).unwrap();
+            io::copy(&mut io::repeat(0xA5).take(size), &mut zip).unwrap();
+            zip.finish().unwrap();
+        }
+        let member = path.join("big.bin");
+        let opened = open_binary(&member).unwrap();
+        assert_eq!(opened.source.len(), size);
+
+        let dest = temp.path().join("out.bin");
+        let written = export(&member, &dest, &AtomicBool::new(false)).unwrap();
+        assert_eq!(written, size);
+        assert_eq!(fs::metadata(&dest).unwrap().len(), size);
     }
 
     fn file(name: &str, size: u64) -> Entry {

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -31,13 +31,6 @@ use lforge_core::resource::{EntryId, ResourcePath};
 use super::executable::Access;
 use super::{Entry, EntryKind, format_size, rpf, zip};
 
-/// Caps what reading or exporting one file from an archive may allocate in
-/// memory or on disk. Browsing into a nested archive is navigation, not a read,
-/// so it is not bounded by this.
-pub const MAX_READ: u64 = 512 * 1024 * 1024;
-/// Largest resource materialized into memory by the generic read helpers.
-/// Larger files must be opened for random access or exported instead.
-pub const MAX_MATERIALIZE: u64 = 64 * 1024 * 1024;
 /// Caps the decompressed archives kept for reuse. Archives still in use stay
 /// alive until they are no longer used.
 const MAX_KEPT: u64 = 2 * 1024 * 1024 * 1024;
@@ -45,10 +38,6 @@ const MAX_KEPT: u64 = 2 * 1024 * 1024 * 1024;
 /// not to push out each other's archives. Eviction is tested on purpose in
 /// `files::eviction` and with small limits in this module's tests.
 const MAX_KEPT_COUNT: usize = if cfg!(test) { 4096 } else { 32 };
-/// In folders with more files, only files with an archive extension are
-/// checked, so listing them does not open every file. Opening any file still
-/// checks its contents.
-const MAX_IDENTIFIED: usize = 4096;
 
 /// Size and modification time of a file on disk.
 pub type Stamp = (u64, Option<SystemTime>);
@@ -488,20 +477,17 @@ pub fn identify_file(path: &Path) -> io::Result<Identified> {
     identify::identify(&mut Source::open(path)?)
 }
 
-/// Whether a file listed on disk is an archive. Only the contents count;
-/// the extension decides whether to look in large folders.
-pub(super) fn is_archive_on_disk(path: &Path, many: bool) -> bool {
-    let hinted = || {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("zip") || ext.eq_ignore_ascii_case("rpf"))
-    };
-    (!many || hinted())
-        && identify_file(path).is_ok_and(|identified| matches!(identified, Identified::Archive(_)))
+/// Whether a file listed on disk is an archive. Only the contents count, so an
+/// archive is never listed as a plain file because of its name or because the
+/// folder holds many entries.
+pub(super) fn is_archive_on_disk(path: &Path) -> bool {
+    identify_file(path).is_ok_and(|identified| matches!(identified, Identified::Archive(_)))
 }
 
-pub(super) fn too_many_to_identify(count: usize) -> bool {
-    count > MAX_IDENTIFIED
+/// Whether a file is too short to hold an archive header, so it cannot be one.
+/// Saves opening entries that are structurally too small to be archives.
+pub(super) fn too_short_for_an_archive(len: u64) -> bool {
+    len < HEAD_LEN as u64
 }
 
 /// What the start of a file in an archive tells about it, without
@@ -509,7 +495,7 @@ pub(super) fn too_many_to_identify(count: usize) -> bool {
 pub fn sniff(archive: &Archive, inner: &Path) -> io::Result<Identified> {
     let len = file_len(archive, inner)?;
     let mut head = Head(Vec::with_capacity(HEAD_LEN));
-    match copy(archive, inner, &mut head, MAX_READ) {
+    match copy(archive, inner, &mut head, u64::MAX) {
         Ok(_) => {}
         Err(err) if err.get_ref().is_some_and(|inner| inner.is::<HeadFull>()) => {}
         Err(err) => return Err(err),
@@ -526,7 +512,7 @@ pub fn classify(
     entry_type: Option<u8>,
 ) -> io::Result<Classification> {
     let mut head = Head(Vec::with_capacity(HEAD_LEN));
-    match copy(archive, inner, &mut head, MAX_READ) {
+    match copy(archive, inner, &mut head, u64::MAX) {
         Ok(_) => {}
         Err(err) if err.get_ref().is_some_and(|inner| inner.is::<HeadFull>()) => {}
         Err(err) => return Err(err),
@@ -541,7 +527,7 @@ pub fn read_head(archive: &Archive, inner: &Path, limit: u64) -> io::Result<Vec<
         bytes: Vec::with_capacity(usize::try_from(limit.min(64 * 1024)).unwrap_or(0)),
         limit,
     };
-    match copy(archive, inner, &mut head, MAX_READ) {
+    match copy(archive, inner, &mut head, u64::MAX) {
         Ok(_) => {}
         Err(err) if err.get_ref().is_some_and(|inner| inner.is::<HeadFull>()) => {}
         Err(err) => return Err(err),
@@ -667,6 +653,10 @@ impl Write for Counting<'_> {
     }
 }
 
+/// Refuses an entry that yields more bytes than the limit it is read with.
+/// Callers pass the length the archive's index declares, so the declared
+/// length is the structural bound; this is not a policy ceiling on valid
+/// content. A caller may pass its own explicit budget instead.
 pub fn check_size(size: u64, limit: u64) -> io::Result<()> {
     if size > limit {
         return Err(io::Error::other(format!(
@@ -675,6 +665,31 @@ pub fn check_size(size: u64, limit: u64) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// Allocates a buffer for `len` bytes. A length the process cannot hold is a
+/// resource error naming the request, not a content verdict and not an abort.
+pub fn reserve(len: u64) -> io::Result<Vec<u8>> {
+    let capacity = usize::try_from(len).map_err(|_| {
+        io::Error::other(format!(
+            "a file of {} bytes cannot be held in memory on this platform",
+            format_size(len)
+        ))
+    })?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity).map_err(|err| {
+        io::Error::other(format!(
+            "not enough memory for the {} byte file: {err}",
+            format_size(len)
+        ))
+    })?;
+    Ok(bytes)
+}
+
+/// The size the archive's index declares for `inner`, which bounds what the
+/// entry can contribute to a reader.
+pub fn declared_len(archive: &Archive, inner: &Path) -> io::Result<u64> {
+    file_len(archive, inner)
 }
 
 /// Opens a file of `parent` that is an archive itself and keeps it.
@@ -872,17 +887,25 @@ fn open_nested(parent: &Archive, inner: &Path) -> io::Result<Archive> {
     kept(parent, inner).ok_or_else(|| needs_prepare(parent.path.join(inner)))
 }
 
-/// Reads a whole archive into memory.
+/// Reads a whole archive into memory, reserving the declared length first so a
+/// length the process cannot hold fails as a resource error instead of aborting
+/// it.
 pub fn read_all(archive: &Archive) -> io::Result<Vec<u8>> {
+    let len = if archive.depth == 1 {
+        fs::metadata(&archive.path)?.len()
+    } else {
+        archive.source.len()
+    };
+    let mut bytes = reserve(len)?;
     if archive.depth == 1 {
-        check_size(fs::metadata(&archive.path)?.len(), MAX_MATERIALIZE)?;
-        return fs::read(&archive.path);
+        File::open(&archive.path)?
+            .take(len)
+            .read_to_end(&mut bytes)?;
+    } else {
+        let mut source = archive.source.clone();
+        source.seek(SeekFrom::Start(0))?;
+        source.take(len).read_to_end(&mut bytes)?;
     }
-    check_size(archive.source.len(), MAX_MATERIALIZE)?;
-    let mut source = archive.source.clone();
-    source.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    io::copy(&mut source, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -909,14 +932,13 @@ pub fn export_to_with(
     out: &mut dyn Write,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
-    export_to_within(path, access, out, MAX_READ, cancel)
+    export_to_within(path, access, out, cancel)
 }
 
 fn export_to_within(
     path: &Path,
     access: &Access,
     out: &mut dyn Write,
-    limit: u64,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
     retry_prepare(
@@ -925,11 +947,10 @@ fn export_to_within(
             let mut counting = Counting { out, written: 0 };
             match location {
                 Location::Inside(archive, inner) => {
-                    copy_cancellable(&archive, &inner, &mut counting, limit, cancel)?;
+                    copy_cancellable(&archive, &inner, &mut counting, u64::MAX, cancel)?;
                 }
                 // A file that is itself an archive: its own bytes, not its contents.
                 Location::Archive(archive) => {
-                    check_size(archive.source.len(), limit)?;
                     let mut source = archive.source.clone();
                     source.seek(SeekFrom::Start(0))?;
                     copy_reader(&mut source, &mut counting, cancel)?;
@@ -1425,8 +1446,10 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "writes and spools a decoded nested archive larger than 512 MiB"]
     fn navigation_spools_a_decoded_nested_archive_above_the_former_read_cap() {
+        // The size the former read ceiling refused. Navigation spools to disk,
+        // so the declared size of a stored archive is what bounds it.
+        let size = 512 * 1024 * 1024 + 1;
         let temp = tempfile::tempdir().unwrap();
-        let size = MAX_READ + 1;
         let inner_path = temp.path().join("inner.zip");
         {
             let file = File::create(&inner_path).unwrap();
@@ -1438,7 +1461,7 @@ pub(crate) mod tests {
             zip.finish().unwrap();
         }
         let inner_len = fs::metadata(&inner_path).unwrap().len();
-        assert!(inner_len > MAX_READ);
+        assert!(inner_len > size);
 
         // The outer archive compresses the inner one, so opening it needs a
         // decoded copy rather than a view.
@@ -1452,7 +1475,7 @@ pub(crate) mod tests {
             io::copy(&mut File::open(&inner_path).unwrap(), &mut zip).unwrap();
             zip.finish().unwrap();
         }
-        assert!(fs::metadata(&outer).unwrap().len() < MAX_READ);
+        assert!(fs::metadata(&outer).unwrap().len() < size);
 
         let nested_path = outer.join("inner.zip");
         prepare(&nested_path, &AtomicBool::new(false)).unwrap();

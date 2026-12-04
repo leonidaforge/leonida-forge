@@ -26,7 +26,7 @@ use std::sync::atomic::AtomicBool;
 use lforge_binary::Source;
 use lforge_core::resource::{self, EntryId, ResourcePath};
 use lforge_rage9::rpf::metadata::transform::{Algorithm, CipherDescriptor};
-use lforge_rage9::rpf::metadata::verify::VerifyReport;
+use lforge_rage9::rpf::metadata::verify::{self, VerifyReport};
 use lforge_rage9::rpf::metadata::{
     ChunkTable, Companion, CompanionStatus, Entry as Row, Error, Metadata, Payload, Stored,
 };
@@ -38,8 +38,6 @@ use lforge_rage9::rpf::names::{
 use super::archive::{Archive, Dependency, Stamp, check_size, file_stamp};
 use super::{Entry, EntryKind, ListingLayout, count, folder, format_bytes_exact, format_size};
 
-/// Larger tables of contents are not read.
-const MAX_METADATA: u64 = 64 * 1024 * 1024;
 pub const NAMES_SUFFIX: &str = ".names.txt";
 /// The folder that holds the rows a matched relative path cannot place.
 pub const UNNAMED: &str = "Unnamed Entries";
@@ -583,7 +581,15 @@ impl Native {
         }
         #[cfg(test)]
         tests::FULL_READS.with(|reads| reads.set(reads.get() + 1));
-        let stored = Stored::read(&mut source, MAX_METADATA).map_err(unreadable)?;
+        // The metadata length field decides how large the area can be, and the
+        // reader reserves it fallibly, so no policy ceiling applies here.
+        let stored = Stored::read(&mut source, verify::MAX_METADATA).map_err(|err| match err {
+            Error::TooLarge { len, limit } => Unreadable::Malformed(Arc::from(format!(
+                "The table of contents declares {len} bytes, above the {limit} bytes the archive \
+                 metadata area can address."
+            ))),
+            err => unreadable(err),
+        })?;
         let metadata = stored.decode().map_err(|err| match err {
             Error::Transformed(_) => Unreadable::Processed(Arc::from(
                 "The table of contents is processed before use, and a local executable is needed \
