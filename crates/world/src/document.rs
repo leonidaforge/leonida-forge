@@ -14,7 +14,7 @@ pub(crate) fn decode_odrp(
 ) -> Result<(odrp::Document, u64), String> {
     let mut bytes = Vec::new();
     archive
-        .write_entry(entry, &mut bytes, max_bytes, cancel)
+        .write_entry(entry, &mut bytes, Some(max_bytes), cancel)
         .map_err(|err| format!("{}: {err}", entry.display()))?;
     let decoded_bytes = bytes.len() as u64;
     if decoded_bytes > max_bytes {

@@ -500,24 +500,17 @@ pub enum RawState {
 }
 
 /// What a walk may spend on nested archives.
-#[derive(Debug, Clone, Copy)]
+///
+/// The default is no byte budget. Callers that investigate with an explicit
+/// budget keep one; the archive commands do not invent one.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct NestedLimits {
-    /// The largest archive one row may store.
-    pub max_nested_bytes: u64,
-    /// The most spooled bytes one run may borrow.
-    pub max_spool_bytes: u64,
+    /// The largest archive one row may store, when the caller sets a budget.
+    pub max_nested_bytes: Option<u64>,
+    /// The most spooled bytes one run may borrow, when the caller sets one.
+    pub max_spool_bytes: Option<u64>,
     /// The bytes this run has spooled so far.
     pub spooled: u64,
-}
-
-impl Default for NestedLimits {
-    fn default() -> Self {
-        Self {
-            max_nested_bytes: 2 * 1024 * 1024 * 1024,
-            max_spool_bytes: 64 * 1024 * 1024 * 1024,
-            spooled: 0,
-        }
-    }
 }
 
 /// Why an entry that should hold an archive could not be opened as one.
@@ -613,13 +606,16 @@ pub fn nested_source(
         .payload(&opened.source, alternates)
         .map_err(|err| failed(format!("row {}: {err}", entry.row)))?;
     let size = payload.len();
-    if size > limits.max_nested_bytes {
+    if limits.max_nested_bytes.is_some_and(|limit| size > limit) {
         return Err(failed(format!(
             "row {} stores an archive of {size} bytes, over the nested-archive limit",
             entry.row
         )));
     }
-    if limits.spooled.saturating_add(size) > limits.max_spool_bytes {
+    if limits
+        .max_spool_bytes
+        .is_some_and(|limit| limits.spooled.saturating_add(size) > limit)
+    {
         return Err(NestedError::SpoolBudget { size });
     }
     let source = spool_payload(&mut payload, cancel, size)
@@ -698,6 +694,16 @@ pub fn raw_state(entry: &NativeEntry, source: &Source, alternates: &[Option<Sour
 pub struct ScanLimits {
     pub max_depth: usize,
     pub max_archives: usize,
+}
+
+impl ScanLimits {
+    /// No caller-imposed bound: walk the whole directory tree.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_depth: usize::MAX,
+            max_archives: usize::MAX,
+        }
+    }
 }
 
 /// Every `.rpf` file under `root`, sorted, with whether a limit cut the walk
@@ -1190,17 +1196,19 @@ impl Archive {
         self.path.push(entry.id.clone())
     }
 
-    /// Writes the decoded bytes of `entry` to `writer`, within `max_bytes`.
+    /// Writes the decoded bytes of `entry` to `writer`, within an optional
+    /// caller budget.
     ///
     /// The entry is decoded through the storage its table of contents
     /// declares and, where the executable supplied a key state, through the
     /// payload transform. A storage or transform this build cannot decode
-    /// fails explicitly.
+    /// fails explicitly. `None` means the writer streams the complete entry;
+    /// the caller owns the output destination.
     pub fn write_entry(
         &self,
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
-        max_bytes: u64,
+        max_bytes: Option<u64>,
         cancel: &AtomicBool,
     ) -> Result<WrittenContent, String> {
         let native = &entry.native;
@@ -1219,33 +1227,36 @@ impl Archive {
             },
             Err(err) => return Err(err.to_string()),
         };
-        if payload.len() > max_bytes {
+        if max_bytes.is_some_and(|limit| payload.len() > limit) {
             return Err(format!(
-                "the entry holds {} bytes, more than the {max_bytes} byte output limit",
-                payload.len()
+                "the entry holds {} bytes, more than the {} byte output limit",
+                payload.len(),
+                max_bytes.unwrap_or_default()
             ));
         }
         copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent { bytes })
     }
 
     /// Writes the entry's bytes as stored, when the storage keeps them
-    /// contiguous. This is the stored representation, not the decoded one, and
-    /// it is available only for a native entry whose storage supports it.
+    /// contiguous, within the same optional caller budget. This is the stored
+    /// representation, not the decoded one, and it is available only for a
+    /// native entry whose storage supports it.
     pub fn write_raw(
         &self,
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
-        max_bytes: u64,
+        max_bytes: Option<u64>,
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
         let native = &entry.native;
         let view = native
             .raw_source(&self.source, self.alternates.sources())
             .map_err(|err| err.to_string())?;
-        if view.len() > max_bytes {
+        if max_bytes.is_some_and(|limit| view.len() > limit) {
             return Err(format!(
-                "the entry stores {} bytes, more than the {max_bytes} byte output limit",
-                view.len()
+                "the entry stores {} bytes, more than the {} byte output limit",
+                view.len(),
+                max_bytes.unwrap_or_default()
             ));
         }
         let mut reader = view;

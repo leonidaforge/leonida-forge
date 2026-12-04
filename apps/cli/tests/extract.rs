@@ -85,6 +85,22 @@ fn only_file(dir: &Path) -> PathBuf {
 }
 
 #[test]
+#[ignore = "writes a 513 MiB synthetic payload"]
+fn extraction_streams_a_payload_above_the_former_output_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = executable(temp.path());
+    let size = 513 * 1024 * 1024;
+    let archive_bytes = assemble(&[spec(&vec![0xA5; size])], &[]);
+    let archive = write_archive(temp.path(), "large.rpf", &archive_bytes);
+    drop(archive_bytes);
+    let output = temp.path().join("large-out");
+    let run = extract_one(&archive, &exe, 0, &output, &["--json"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let file = only_file(&output);
+    assert_eq!(std::fs::metadata(file).unwrap().len(), size as u64);
+}
+
+#[test]
 fn exports_a_stored_entry() {
     let temp = tempfile::tempdir().unwrap();
     let archive = write_archive(

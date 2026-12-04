@@ -1243,8 +1243,8 @@ fn walk_archive(
             break;
         }
         let nested_limits = native::NestedLimits {
-            max_nested_bytes: MAX_METADATA,
-            max_spool_bytes: MAX_SPOOL_BYTES,
+            max_nested_bytes: Some(MAX_METADATA),
+            max_spool_bytes: Some(MAX_SPOOL_BYTES),
             spooled: 0,
         };
         match native::open_nested(
