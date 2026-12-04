@@ -157,12 +157,16 @@ fn binary_inspect_reports_an_rds5_container() {
     assert_eq!(document["schema"], "leonida-forge.archive-inspect/4");
     assert_eq!(document["format"]["id"], "rds5");
     assert_eq!(document["format"]["support"], "structural");
-    let archive = path.to_string_lossy().replace('\\', "/");
+    // The runner's temporary directory may use an 8.3 short name while the
+    // CLI reports the canonical spelling. The archive file name identifies the
+    // row without depending on that machine-specific prefix.
+    let archive = path.file_name().unwrap().to_string_lossy();
+    let entry = document["entry"]["path"]
+        .as_str()
+        .unwrap()
+        .replace('\\', "/");
     assert!(
-        document["entry"]["path"]
-            .as_str()
-            .unwrap()
-            .starts_with(&archive),
+        entry.contains(archive.as_ref()),
         "the inspected entry must be the row that was written: {document}"
     );
     let structure = &document["structure"];
