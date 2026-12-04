@@ -26,6 +26,7 @@ pub(crate) fn upload(
     texture
         .validate()
         .map_err(|reason| Error::Texture(format!("{}: {reason}", texture.name)))?;
+    check_device(device, texture)?;
     if compressed_supported(texture.format, device.features())
         && compressed_aligned(texture.format, texture.width, texture.height)
     {
@@ -33,6 +34,28 @@ pub(crate) fn upload(
     } else {
         upload_decoded(device, queue, texture)
     }
+}
+
+/// Refuses a level the device cannot hold, naming the capability it exceeds.
+/// The source is valid; it is this device that cannot sample it.
+fn check_device(device: &wgpu::Device, texture: &Texture) -> Result<(), Error> {
+    let limits = device.limits();
+    if texture.width > limits.max_texture_dimension_2d
+        || texture.height > limits.max_texture_dimension_2d
+    {
+        return Err(Error::Texture(format!(
+            "{}: {} x {} exceeds the device texture limit of {}",
+            texture.name, texture.width, texture.height, limits.max_texture_dimension_2d
+        )));
+    }
+    let bytes = texture.data.len() as u64;
+    if bytes > limits.max_buffer_size {
+        return Err(Error::Texture(format!(
+            "{}: {bytes} bytes exceed the device buffer limit of {}",
+            texture.name, limits.max_buffer_size
+        )));
+    }
+    Ok(())
 }
 
 /// WebGPU requires a block-compressed texture's dimensions to be whole block
@@ -80,7 +103,14 @@ fn create_texture(
     height: u32,
     format: wgpu::TextureFormat,
     data: &[u8],
-) -> GpuTexture {
+) -> Result<GpuTexture, Error> {
+    let bytes = data.len() as u64;
+    let max_buffer = device.limits().max_buffer_size;
+    if bytes > max_buffer {
+        return Err(Error::Texture(format!(
+            "{label}: {bytes} bytes exceed the device buffer limit of {max_buffer}"
+        )));
+    }
     let texture = device.create_texture_with_data(
         queue,
         &wgpu::TextureDescriptor {
@@ -100,9 +130,9 @@ fn create_texture(
         wgpu::util::TextureDataOrder::LayerMajor,
         data,
     );
-    GpuTexture {
+    Ok(GpuTexture {
         view: texture.create_view(&Default::default()),
-    }
+    })
 }
 
 fn upload_compressed(
@@ -111,7 +141,7 @@ fn upload_compressed(
     texture: &Texture,
 ) -> Result<GpuTexture, Error> {
     let format = wgpu_format(texture.format);
-    Ok(create_texture(
+    create_texture(
         device,
         queue,
         &texture.name,
@@ -119,7 +149,7 @@ fn upload_compressed(
         texture.height,
         format,
         &texture.data,
-    ))
+    )
 }
 
 /// Expands block-compressed data to RGBA8 for adapters without BC support.
@@ -129,11 +159,11 @@ fn upload_compressed(
 /// [`lforge_scene::Texture`] and applies the BC5 normal-map Z interpretation;
 /// `lforge-texture` owns source reconstruction and image visualization, and
 /// the renderer must not depend on the RAGE parsers.
-fn decode_rgba8(texture: &Texture) -> Result<Vec<u8>, Error> {
+fn decode_rgba8(texture: &Texture, max_edge: u32) -> Result<Vec<u8>, Error> {
     let (width, height) = (texture.width as usize, texture.height as usize);
-    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+    if width == 0 || height == 0 || width > max_edge as usize || height > max_edge as usize {
         return Err(Error::Texture(format!(
-            "{}: unsupported decode size {width}x{height}",
+            "{}: unsupported decode size {width}x{height} for this device",
             texture.name
         )));
     }
@@ -300,7 +330,7 @@ fn upload_decoded(
 ) -> Result<GpuTexture, Error> {
     if !texture.format.is_compressed() {
         let format = wgpu_format(texture.format);
-        return Ok(create_texture(
+        return create_texture(
             device,
             queue,
             &texture.name,
@@ -308,15 +338,15 @@ fn upload_decoded(
             texture.height,
             format,
             &texture.data,
-        ));
+        );
     }
-    let rgba = decode_rgba8(texture)?;
+    let rgba = decode_rgba8(texture, device.limits().max_texture_dimension_2d)?;
     let format = if texture.format.is_srgb() {
         wgpu::TextureFormat::Rgba8UnormSrgb
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
-    Ok(create_texture(
+    create_texture(
         device,
         queue,
         &texture.name,
@@ -324,5 +354,5 @@ fn upload_decoded(
         texture.height,
         format,
         &rgba,
-    ))
+    )
 }

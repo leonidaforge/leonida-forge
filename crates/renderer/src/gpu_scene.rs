@@ -383,7 +383,7 @@ impl GpuScene {
 
         let mut primitives = Vec::new();
         for (index, mesh) in scene.meshes.iter().enumerate() {
-            upload_mesh(device, queue, index, mesh, scene, &mut primitives);
+            upload_mesh(device, queue, index, mesh, scene, &mut primitives)?;
         }
         if primitives.is_empty() {
             return Err(Error::Scene("scene has no drawable primitives".into()));
@@ -666,12 +666,36 @@ fn upload_mesh(
     mesh: &Mesh,
     scene: &Scene,
     out: &mut Vec<GpuPrimitive>,
-) {
+) -> Result<(), Error> {
     let transform = mesh.transform;
     let normal_matrix = Mat3::from_mat4(transform).inverse().transpose();
+    let max_buffer = device.limits().max_buffer_size;
     for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
         if primitive.vertices.is_empty() || primitive.indices.is_empty() {
             continue;
+        }
+        // A draw command counts indices in a `u32`; a longer primitive cannot be
+        // drawn as one call, so it is refused rather than silently shortened.
+        let index_count = u32::try_from(primitive.indices.len()).map_err(|_| {
+            Error::Scene(format!(
+                "{}: {} indices exceed the {} an indexed draw can address",
+                mesh.name,
+                primitive.indices.len(),
+                u32::MAX
+            ))
+        })?;
+        let vertex_bytes = (primitive.vertices.len() as u64)
+            .checked_mul(size_of::<GpuVertex>() as u64)
+            .ok_or_else(|| Error::Scene(format!("{}: vertex data length overflow", mesh.name)))?;
+        let index_bytes = (primitive.indices.len() as u64)
+            .checked_mul(size_of::<u32>() as u64)
+            .ok_or_else(|| Error::Scene(format!("{}: index data length overflow", mesh.name)))?;
+        if vertex_bytes > max_buffer || index_bytes > max_buffer {
+            return Err(Error::Scene(format!(
+                "{}: {vertex_bytes} vertex bytes and {index_bytes} index bytes exceed the \
+                 device buffer limit of {max_buffer}",
+                mesh.name
+            )));
         }
         let vertices: Vec<GpuVertex> = primitive
             .vertices
@@ -708,11 +732,12 @@ fn upload_mesh(
         // draw decision consults the policy per frame.
         let inferred = influences.is_some_and(|influences| influences.inferred());
         let skin = influences
-            .map(|influences| upload_skin(device, queue, &mesh.name, &vertices, influences));
+            .map(|influences| upload_skin(device, queue, &mesh.name, &vertices, influences))
+            .transpose()?;
         out.push(GpuPrimitive {
             vertices: vertex_buffer,
             indices: index_buffer,
-            index_count: primitive.indices.len() as u32,
+            index_count,
             material: primitive.material,
             center,
             mesh: mesh_index,
@@ -721,6 +746,7 @@ fn upload_mesh(
             inferred,
         });
     }
+    Ok(())
 }
 
 fn upload_skin(
@@ -729,7 +755,7 @@ fn upload_skin(
     name: &str,
     vertices: &[GpuVertex],
     influences: &VertexInfluences,
-) -> GpuSkin {
+) -> Result<GpuSkin, Error> {
     let skinned = vertices
         .iter()
         .zip(&influences.per_vertex)
@@ -752,12 +778,19 @@ fn upload_skin(
             }
         })
         .collect::<Vec<_>>();
+    let size = size_of_val(skinned.as_slice()) as u64;
+    let max_buffer = device.limits().max_buffer_size;
+    if size > max_buffer {
+        return Err(Error::Scene(format!(
+            "{name}: {size} skinned vertex bytes exceed the device buffer limit of {max_buffer}"
+        )));
+    }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(name),
-        size: size_of_val(skinned.as_slice()) as u64,
+        size,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&skinned));
-    GpuSkin { vertices: buffer }
+    Ok(GpuSkin { vertices: buffer })
 }

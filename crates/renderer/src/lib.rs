@@ -41,6 +41,9 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum Error {
     Adapter(wgpu::RequestAdapterError),
     Device(wgpu::RequestDeviceError),
+    /// A device operation failed validation or ran out of device memory. The
+    /// message is what the device reported.
+    Gpu(String),
     Readback(wgpu::BufferAsyncError),
     Poll(wgpu::PollError),
     Texture(String),
@@ -53,6 +56,7 @@ impl fmt::Display for Error {
         match self {
             Self::Adapter(err) => write!(f, "no suitable GPU adapter: {err}"),
             Self::Device(err) => write!(f, "failed to create GPU device: {err}"),
+            Self::Gpu(reason) => write!(f, "the GPU refused an operation: {reason}"),
             Self::Readback(err) => write!(f, "failed to read back frame: {err}"),
             Self::Poll(err) => write!(f, "failed to wait for GPU: {err}"),
             Self::Texture(reason) => write!(f, "texture error: {reason}"),
@@ -289,6 +293,9 @@ pub struct Renderer {
     adapter_info: AdapterInfo,
     device: wgpu::Device,
     queue: wgpu::Queue,
+    /// The first problem the device reported without a caller having asked for
+    /// it, such as an upload validation failure or exhausted device memory.
+    device_error: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     material_layout: wgpu::BindGroupLayout,
     pose_layout: wgpu::BindGroupLayout,
     camera: wgpu::Buffer,
@@ -359,7 +366,10 @@ impl Renderer {
         {
             features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
         }
-        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        // Every limit the adapter reports, not the WebGPU baseline: the
+        // baseline caps buffer and texture sizes far below what the device
+        // supports, which would refuse valid resources.
+        let limits = adapter.limits();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("lforge-renderer"),
             required_features: features,
@@ -367,6 +377,17 @@ impl Renderer {
             ..Default::default()
         }))
         .map_err(Error::Device)?;
+        // A refused allocation must reach the caller as an error, not end the
+        // render thread through wgpu's default uncaptured-error panic.
+        let device_error: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let slot = device_error.clone();
+            device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
+                let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
+                slot.get_or_insert_with(|| error.to_string());
+            }));
+        }
 
         let camera_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("camera"),
@@ -570,6 +591,7 @@ impl Renderer {
             adapter_info: adapter.get_info(),
             device,
             queue,
+            device_error,
             material_layout,
             pose_layout,
             camera,
@@ -589,10 +611,32 @@ impl Renderer {
         &self.adapter_info
     }
 
+    /// The limits the device was created with.
+    pub fn limits(&self) -> wgpu::Limits {
+        self.device.limits()
+    }
+
+    /// The first device error reported since the last call, if any. A device
+    /// operation that fails validation or runs out of memory is reported here
+    /// as well as returned by the call that caused it.
+    pub fn take_device_error(&self) -> Option<String> {
+        self.device_error
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+    }
+
+    fn check_device(&self) -> Result<(), Error> {
+        match self.take_device_error() {
+            Some(reason) => Err(Error::Gpu(reason)),
+            None => Ok(()),
+        }
+    }
+
     /// Uploads a scene. The result owns the GPU buffers; dropping it releases
     /// them without affecting other scenes or this renderer.
     pub fn upload_scene(&self, scene: &Scene) -> Result<GpuScene, Error> {
-        GpuScene::upload(
+        let uploaded = GpuScene::upload(
             &self.device,
             &self.queue,
             &self.material_layout,
@@ -600,7 +644,9 @@ impl Renderer {
             &self.sampler,
             &self.fallback,
             scene,
-        )
+        );
+        self.check_device()?;
+        uploaded
     }
 
     /// Applies a pose to an uploaded scene. Only the joint matrices and the
@@ -882,14 +928,21 @@ impl Renderer {
         overlay: Overlay,
     ) -> Result<Frame, Error> {
         let max = self.device.limits().max_texture_dimension_2d;
-        let width = width.clamp(1, max);
-        let height = height.clamp(1, max);
+        if width > max || height > max {
+            return Err(Error::Target(format!(
+                "{width} x {height} is outside 1..={max}"
+            )));
+        }
+        // A frame cannot have a zero dimension; one pixel is the smallest
+        // renderable target and changes nothing else about the request.
+        let width = width.max(1);
+        let height = height.max(1);
         if self
             .target
             .as_ref()
             .is_none_or(|target| (target.width, target.height) != (width, height))
         {
-            self.target = Some(create_target(&self.device, width, height));
+            self.target = Some(create_target(&self.device, width, height)?);
         }
         let target = self.target.as_ref().expect("target was just created");
         self.update_camera(camera, width, height);
@@ -1392,7 +1445,7 @@ fn create_overlay_pipeline(
     })
 }
 
-fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Target {
+fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Result<Target, Error> {
     let size = wgpu::Extent3d {
         width,
         height,
@@ -1420,20 +1473,28 @@ fn create_target(device: &wgpu::Device, width: u32, height: u32) -> Target {
     });
     let padded_bytes_per_row =
         (width * BYTES_PER_PIXEL).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let readback_len = u64::from(padded_bytes_per_row) * u64::from(height);
+    let max_buffer = device.limits().max_buffer_size;
+    if readback_len > max_buffer {
+        return Err(Error::Target(format!(
+            "a {width} x {height} readback needs {readback_len} bytes, above the device's \
+             {max_buffer} byte buffer limit"
+        )));
+    }
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("frame readback"),
-        size: u64::from(padded_bytes_per_row) * u64::from(height),
+        size: readback_len,
         usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    Target {
+    Ok(Target {
         width,
         height,
         color,
         depth_view: depth.create_view(&Default::default()),
         readback,
         padded_bytes_per_row,
-    }
+    })
 }
 
 fn fallback_textures(device: &wgpu::Device, queue: &wgpu::Queue) -> FallbackTextures {

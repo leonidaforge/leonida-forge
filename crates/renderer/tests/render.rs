@@ -528,6 +528,57 @@ fn bc3_srgb_texture_uploads_and_samples() {
 }
 
 #[test]
+fn an_oversized_target_is_refused_rather_than_shrunk() {
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let scene = colored_scene();
+    let uploaded = renderer.upload_scene(&scene).expect("upload");
+    let camera = OrbitCamera::framing(scene.bounds, 1.0);
+    let max = renderer.limits().max_texture_dimension_2d;
+    for (width, height) in [(u32::MAX, 16), (16, u32::MAX), (max + 1, 16)] {
+        match renderer.render(&uploaded, &camera, width, height, Background::DARK) {
+            Err(lforge_renderer::Error::Target(reason)) => {
+                assert!(reason.contains("outside"), "{reason}");
+            }
+            other => panic!("{width} x {height} should be refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_texture_above_the_device_dimension_is_reported() {
+    let Some(renderer) = renderer() else {
+        return;
+    };
+    let max = renderer.limits().max_texture_dimension_2d;
+    let width = max + 1;
+    let mut scene = textured_scene();
+    scene.textures[0] = Texture {
+        name: "too-wide".into(),
+        width,
+        height: 1,
+        format: TextureFormat::Rgba8UnormSrgb,
+        source_mip_levels: 1,
+        data: vec![0xFF; width as usize * 4],
+        source: "synthetic".into(),
+    };
+    // The scene still uploads; the texture that does not fit the device is
+    // reported and the material falls back, instead of a device validation
+    // failure ending the render thread.
+    let uploaded = renderer.upload_scene(&scene).expect("upload");
+    assert!(
+        uploaded
+            .warnings()
+            .iter()
+            .any(|warning| warning.contains("device texture limit")),
+        "warnings: {:?}",
+        uploaded.warnings()
+    );
+    assert!(renderer.take_device_error().is_none());
+}
+
+#[test]
 fn small_compressed_textures_upload_and_sample() {
     let Some(mut renderer) = renderer() else {
         return;
