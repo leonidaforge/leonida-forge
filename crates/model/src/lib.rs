@@ -45,10 +45,6 @@ mod skeleton;
 pub use influence::InfluenceDecode;
 pub use skeleton::{AssociationCompleteness, PlacementCompleteness, SkeletonCompleteness};
 
-/// Largest vertex or index count accepted from one geometry.
-const MAX_VERTICES: usize = 8 << 20;
-const MAX_INDICES: usize = 32 << 20;
-const MAX_MESHLETS: usize = u16::MAX as usize;
 const VERTEX_PREFIX: usize = 0x80;
 const FLOAT_VERTEX_PREFIX: usize = 0x60;
 
@@ -1566,18 +1562,24 @@ fn decode_mesh(
         let stride = if float_positions { 12 } else { 8 };
         (next - position_prefix) / stride
     };
-    if vertex_count == 0 || vertex_count > MAX_VERTICES {
-        return Err(format!("vertex count {vertex_count} is outside the limit"));
+    if vertex_count == 0 {
+        return Err("vertex count is zero".to_string());
     }
     let position_stride = if float_positions { 12 } else { 8 };
+    let position_bytes = vertex_count
+        .checked_mul(position_stride)
+        .ok_or_else(|| "position range overflows".to_string())?;
     let position_end = position_stream
         .offset
-        .checked_add(vertex_count * position_stride)
+        .checked_add(position_bytes)
         .ok_or_else(|| "position range overflows".to_string())?;
     if position_end > declared {
         return Err("position stream runs past the vertex buffer".into());
     }
-    let mut positions = Vec::with_capacity(vertex_count);
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(vertex_count)
+        .map_err(|err| format!("cannot allocate {vertex_count} decoded vertices: {err}"))?;
     if float_positions {
         for index in 0..vertex_count {
             let at = position_stream.offset + index * 12;
@@ -1848,20 +1850,24 @@ fn decode_indices(
     let triangles =
         u32_at(bytes, 4).ok_or_else(|| "index buffer is too short".to_string())? as usize;
     let remaps = u32_at(bytes, 8).ok_or_else(|| "index buffer is too short".to_string())? as usize;
-    if meshlets == 0 || meshlets > MAX_MESHLETS {
-        return Err(format!("meshlet count {meshlets} is not supported"));
+    if meshlets == 0 {
+        return Err("meshlet count is zero".to_string());
     }
-    if triangles == 0 || triangles > MAX_INDICES {
-        return Err(format!(
-            "index triangle count {triangles} is outside the limit"
-        ));
+    if triangles == 0 {
+        return Err("index triangle count is zero".to_string());
     }
     let triangle_start = 0x0C + 16 * meshlets;
+    let triangle_bytes = triangles
+        .checked_mul(4)
+        .ok_or_else(|| "index table size overflows".to_string())?;
     let remap_start = triangle_start
-        .checked_add(triangles * 4)
+        .checked_add(triangle_bytes)
         .ok_or_else(|| "index tables overflow".to_string())?;
+    let remap_bytes = remaps
+        .checked_mul(2)
+        .ok_or_else(|| "index remap table size overflows".to_string())?;
     let end = remap_start
-        .checked_add(remaps * 2)
+        .checked_add(remap_bytes)
         .ok_or_else(|| "index remap table overflows".to_string())?;
     if end > bytes.len() {
         return Err(format!(
@@ -1882,7 +1888,13 @@ fn decode_indices(
         previous = start;
         starts.push(start + wrap);
     }
-    let mut indices = Vec::with_capacity(triangles * 3);
+    let decoded_capacity = triangles
+        .checked_mul(3)
+        .ok_or_else(|| "decoded index count overflows".to_string())?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(decoded_capacity)
+        .map_err(|err| format!("cannot allocate {decoded_capacity} decoded indices: {err}"))?;
     let mut dropped = 0usize;
     for triangle in 0..triangles {
         let Some(word) = u32_at(bytes, triangle_start + triangle * 4) else {
@@ -1916,9 +1928,6 @@ fn decode_indices(
         } else {
             dropped += 1;
         }
-    }
-    if indices.len() > MAX_INDICES {
-        return Err("decoded index count is outside the limit".into());
     }
     Ok((indices, dropped))
 }

@@ -638,3 +638,13 @@ fn a_real_fragment_decodes_into_assembled_components() {
         decoded.completeness
     );
 }
+
+#[test]
+fn a_triangle_count_past_the_former_limit_is_bounded_by_the_buffer() {
+    let mut graphics = vec![0u8; 0x140];
+    let at = 0x100usize;
+    graphics[at..at + 2].copy_from_slice(&1u16.to_le_bytes());
+    graphics[at + 4..at + 8].copy_from_slice(&((32 << 20) + 1u32).to_le_bytes());
+    let err = decode_indices(&graphics, &index_view(), 1).unwrap_err();
+    assert!(err.contains("index tables need"), "{err}");
+}
