@@ -98,6 +98,12 @@ the crate.
 anything. A hash a direct layer also names is resolved and recounted, so an
 overlay changes the state of a built-in hash correctly.
 
+Two revisions given the same overlay path and content produce byte-identical
+document JSON when the overlay does not introduce a different resolved
+spelling. A sampled overlay that repeats names the built-in table already
+resolves is therefore inert: it is parsed and applied, but it does not appear
+as a content difference in the decoded document.
+
 ### Maintenance
 
 - A change to what counts as a text (a full name, a component, a stem) changes
