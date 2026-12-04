@@ -1,6 +1,6 @@
-# Leonida Forge internal Alpha for Windows x64
+# Leonida Forge internal Beta for Windows x64
 
-This is an internal Alpha for exploring GTA VI archives. Unpack the ZIP and run
+This is an internal Beta for exploring GTA VI archives. Unpack the ZIP and run
 either executable. Nothing is installed. Windows 11 x64 is the only
 supported target.
 
@@ -103,7 +103,7 @@ authentic original file.
 
 ## Verification
 
-This Alpha requires no Visual C++ Redistributable. Both executables use the
+This Beta requires no Visual C++ Redistributable. Both executables use the
 static MSVC runtime and import only Windows system DLLs.
 
 ## License and disclaimer

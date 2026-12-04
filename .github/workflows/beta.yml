@@ -1,4 +1,4 @@
-name: Alpha
+name: Beta
 
 on:
   push:
@@ -10,12 +10,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: beta-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    name: Windows x64
+  check:
+    name: Check (Windows x64)
     runs-on: windows-2025
     timeout-minutes: 60
 
@@ -32,6 +36,34 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --locked
 
+  linux-check:
+    name: Check (Linux x64 CLI)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The desktop application is Windows-only. Linux builds and tests the CLI.
+      - run: cargo test -p lforge-cli --locked
+
+  package-windows:
+    name: Package (Windows x64)
+    needs: [check, linux-check]
+    runs-on: windows-2025
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
       - name: Build release binaries
         run: pwsh -NoProfile -File scripts/build-windows-x64.ps1
 
@@ -40,29 +72,25 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-x64-alpha
+          name: windows-x64-beta
           path: |
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
           retention-days: 30
 
-  linux:
-    name: Linux x64
+  package-linux:
+    name: Package (Linux x64)
+    needs: [check, linux-check]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
 
     steps:
       - uses: actions/checkout@v7
 
-      # Install the toolchain pinned in rust-toolchain.toml.
       - run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
-
-      # The desktop application is Windows-only. The Linux pipeline builds and
-      # verifies the CLI, the executable the importer and servers use.
-      - run: cargo test -p lforge-cli --locked
 
       - name: Build release executable
         run: bash scripts/build-linux-x64.sh
@@ -72,7 +100,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: linux-x64-alpha
+          name: linux-x64-beta
           path: |
             dist/*.tar.gz
             dist/*.sha256
@@ -80,9 +108,9 @@ jobs:
           retention-days: 30
 
   publish:
-    name: Publish Alpha Pre-Release
-    needs: [windows, linux]
-    if: github.ref == 'refs/heads/main'
+    name: Publish Beta Pre-Release
+    needs: [check, linux-check, package-windows, package-linux]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
 
     permissions:
@@ -92,20 +120,20 @@ jobs:
       - name: Download Windows build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: windows-x64-alpha
+          name: windows-x64-beta
           path: dist
 
       - name: Download Linux build artifacts
         uses: actions/download-artifact@v4
         with:
-          name: linux-x64-alpha
+          name: linux-x64-beta
           path: dist
 
       - name: Publish GitHub Pre-Release
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: alpha-${{ github.run_number }}-${{ github.run_attempt }}
-          name: Leonida Forge Alpha #${{ github.run_number }}.${{ github.run_attempt }}
+          tag_name: beta-${{ github.run_number }}-${{ github.run_attempt }}
+          name: Leonida Forge Beta #${{ github.run_number }}.${{ github.run_attempt }}
           target_commitish: ${{ github.sha }}
           prerelease: true
           draft: false

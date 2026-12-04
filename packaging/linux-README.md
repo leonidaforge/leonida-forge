@@ -1,6 +1,6 @@
-# Leonida Forge internal Alpha for Linux x64
+# Leonida Forge internal Beta for Linux x64
 
-This is the command-line interface of the internal Alpha for exploring GTA VI
+This is the command-line interface of the internal Beta for exploring GTA VI
 archives. Unpack the tarball and run `./lforge`. Nothing is installed.
 Linux x64 is the only Linux target.
 

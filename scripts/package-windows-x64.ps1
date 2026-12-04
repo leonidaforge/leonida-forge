@@ -1,4 +1,4 @@
-# Builds the Windows x64 Alpha archive from already built release binaries.
+# Builds the Windows x64 Beta archive from already built release binaries.
 # The release build itself sets RUSTFLAGS="-C target-feature=+crt-static".
 
 [CmdletBinding()]

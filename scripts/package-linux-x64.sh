@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packages the Linux x64 Alpha archive from an already built release executable.
+# Packages the Linux x64 Beta archive from an already built release executable.
 set -euo pipefail
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)

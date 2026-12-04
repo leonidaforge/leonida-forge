@@ -21,7 +21,7 @@ GTA VI format research and its evidence live in the research repository. This re
 ## Building
 
 The desktop application builds on Windows 11 x64 only. The CLI also builds on
-Linux x64; the Alpha workflow builds, tests and packages both platforms and
+Linux x64; the Beta workflow checks, tests and packages both platforms and
 publishes them in one pre-release, with `lforge` and its checksum.
 
 Requirements for the desktop application:
