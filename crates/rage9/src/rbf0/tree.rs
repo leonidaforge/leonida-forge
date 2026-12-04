@@ -31,6 +31,18 @@ pub struct Element {
     pub terminated: bool,
 }
 
+impl Drop for Element {
+    fn drop(&mut self) {
+        // A deeply nested document must not drop through the call stack.
+        let mut stack = std::mem::take(&mut self.children);
+        while let Some(node) = stack.pop() {
+            if let Node::Element(mut child) = node {
+                stack.append(&mut child.children);
+            }
+        }
+    }
+}
+
 impl Element {
     /// The body children that are elements.
     pub fn elements(&self) -> impl Iterator<Item = &Element> {

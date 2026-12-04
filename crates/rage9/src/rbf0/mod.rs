@@ -220,14 +220,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            // The deepest document in the validated population nests 35
-            // levels, so the cap leaves room rather than refusing real
-            // payloads.
-            max_depth: 256,
-            max_names: 4096,
-            max_elements: 1 << 20,
-            max_value_len: 1 << 20,
-            max_text: 8 << 20,
+            max_depth: usize::MAX,
+            max_names: usize::MAX,
+            max_elements: usize::MAX,
+            max_value_len: u32::MAX,
+            max_text: usize::MAX,
         }
     }
 }
@@ -449,25 +446,35 @@ pub fn statistics(document: &Document) -> Statistics {
         end: document.end,
         diagnostics: Vec::new(),
     };
-    walk(&document.root, 0, &mut statistics);
+    walk(&document.root, &mut statistics);
     statistics
 }
 
-fn walk(element: &Element, depth: usize, statistics: &mut Statistics) {
-    statistics.objects += 1;
-    statistics.depth = statistics.depth.max(depth);
-    for attribute in &element.attributes {
-        statistics.attributes += 1;
-        count_value(&attribute.value, statistics);
+fn walk(root: &Element, statistics: &mut Statistics) {
+    enum Task<'a> {
+        Element(&'a Element, usize),
+        Node(&'a Node, usize),
     }
-    for node in &element.children {
-        match node {
-            Node::Element(child) => walk(child, depth + 1, statistics),
-            Node::Field(field) => {
+    let mut stack = vec![Task::Element(root, 0)];
+    while let Some(task) = stack.pop() {
+        match task {
+            Task::Element(element, depth) => {
+                statistics.objects += 1;
+                statistics.depth = statistics.depth.max(depth);
+                for attribute in &element.attributes {
+                    statistics.attributes += 1;
+                    count_value(&attribute.value, statistics);
+                }
+                for node in element.children.iter().rev() {
+                    stack.push(Task::Node(node, depth + 1));
+                }
+            }
+            Task::Node(Node::Element(child), depth) => stack.push(Task::Element(child, depth)),
+            Task::Node(Node::Field(field), _) => {
                 statistics.fields += 1;
                 count_value(&field.value, statistics);
             }
-            Node::Text(text) => {
+            Task::Node(Node::Text(text), _) => {
                 statistics.text_nodes += 1;
                 statistics.strings.add(text.declared);
                 if let Some((value, _)) = text.text() {
@@ -605,8 +612,13 @@ impl<'a> Parser<'a> {
         }
         let root = {
             let mut root = Element {
+                index: 0,
                 offset: root_offset,
-                ..Element::default()
+                reserved: 0,
+                attributes: Vec::new(),
+                children: Vec::new(),
+                end: 0,
+                terminated: false,
             };
             match self.element_head(root_token, root_offset, 0, &mut root) {
                 Ok(()) => root,
@@ -656,8 +668,13 @@ impl<'a> Parser<'a> {
                 match type_code(token) {
                     0 => {
                         let mut element = Element {
+                            index: 0,
                             offset,
-                            ..Element::default()
+                            reserved: 0,
+                            attributes: Vec::new(),
+                            children: Vec::new(),
+                            end: 0,
+                            terminated: false,
                         };
                         match self.element_head(token, offset, stack.len(), &mut element) {
                             Ok(()) => {

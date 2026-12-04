@@ -61,15 +61,6 @@ const ENUM_MARKER: [u8; 8] = [0xEE; 8];
 /// A field named this describes an array or map element rather than storage.
 const DESCRIPTOR_NAME: u32 = 0x100;
 
-/// The largest structure table a container may declare.
-pub const MAX_STRUCTURES: usize = 1 << 14;
-/// The largest field count a schema may declare.
-pub const MAX_FIELDS: usize = 1 << 18;
-/// The largest enum table a container may declare.
-pub const MAX_ENUMS: usize = 1 << 14;
-/// The largest enum value count a table may declare.
-pub const MAX_ENUM_VALUES: usize = 1 << 20;
-
 // Type codes with an established width. Anything else is reported, not read.
 const TYPE_BOOL: u16 = 0x01;
 const TYPE_STRUCTURE: u16 = 0x05;
@@ -594,11 +585,6 @@ fn array_headers(bytes: &[u8]) -> Result<Vec<ArrayHeader>, String> {
                 "header {index} states count {count} and capacity {capacity}"
             ));
         }
-        if count > MAX_HEADER_ELEMENTS {
-            return Err(format!(
-                "header {index} states {count} elements, more than {MAX_HEADER_ELEMENTS}"
-            ));
-        }
         if reference == 0 && count != 0 {
             return Err(format!(
                 "header {index} states {count} elements and names no reference"
@@ -934,10 +920,10 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            nodes: 1 << 20,
+            nodes: usize::MAX,
             depth: 16,
-            records: 1 << 18,
-            elements: 1 << 18,
+            records: usize::MAX,
+            elements: usize::MAX,
         }
     }
 }
@@ -1733,8 +1719,6 @@ pub struct ArrayHeader {
 
 /// The largest element count an array header may state before the block stops
 /// reading as a header pool.
-pub const MAX_HEADER_ELEMENTS: u32 = 1 << 20;
-
 /// One instance block.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
@@ -1917,7 +1901,7 @@ pub fn decode_with(payload: &[u8], limits: Limits) -> Result<Document, Error> {
         .descriptors
         .as_ref()
         .ok_or_else(|| malformed("the block table does not solve"))?;
-    if usize::from(table.count) == 0 || table.descriptors.len() != usize::from(table.count) {
+    if table.count == 0 || table.descriptors.len() != table.count {
         return Err(malformed(format!(
             "{} block counts fit the table, so the block layout is ambiguous",
             table.candidates.len()
@@ -2160,11 +2144,6 @@ fn read_structures(payload: &[u8], section: Section) -> Result<Vec<Structure>, E
                 body.len()
             )));
         }
-        if headers.len() >= MAX_STRUCTURES {
-            return Err(Error::Limit(format!(
-                "the schema declares more than {MAX_STRUCTURES} structures"
-            )));
-        }
         headers.push((
             u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
             u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
@@ -2178,16 +2157,7 @@ fn read_structures(payload: &[u8], section: Section) -> Result<Vec<Structure>, E
         return Err(malformed("the structure records do not cover the schema"));
     }
     let mut structures = Vec::with_capacity(headers.len());
-    let mut total = 0usize;
     for (name, signature, flags, size, count) in headers {
-        total = total
-            .checked_add(usize::from(count))
-            .ok_or_else(|| malformed("the field counts overflow"))?;
-        if total > MAX_FIELDS {
-            return Err(Error::Limit(format!(
-                "the schema declares more than {MAX_FIELDS} fields"
-            )));
-        }
         let mut fields = Vec::with_capacity(usize::from(count));
         for _ in 0..count {
             let record = body
@@ -2239,11 +2209,6 @@ fn read_enumerations(payload: &[u8], section: Section) -> Result<Vec<Enumeration
                 body.len()
             )));
         }
-        if headers.len() >= MAX_ENUMS {
-            return Err(Error::Limit(format!(
-                "the table declares more than {MAX_ENUMS} enums"
-            )));
-        }
         headers.push((
             u32::from_le_bytes(record[0..4].try_into().expect("4 bytes")),
             u32::from_le_bytes(record[4..8].try_into().expect("4 bytes")),
@@ -2255,16 +2220,7 @@ fn read_enumerations(payload: &[u8], section: Section) -> Result<Vec<Enumeration
         return Err(malformed("the enum records do not cover the table"));
     }
     let mut enums = Vec::with_capacity(headers.len());
-    let mut total = 0usize;
     for (name, signature, count) in headers {
-        total = total
-            .checked_add(count as usize)
-            .ok_or_else(|| malformed("the enum value counts overflow"))?;
-        if total > MAX_ENUM_VALUES {
-            return Err(Error::Limit(format!(
-                "the table declares more than {MAX_ENUM_VALUES} enum values"
-            )));
-        }
         let mut values = Vec::with_capacity(count as usize);
         for _ in 0..count {
             let record = body

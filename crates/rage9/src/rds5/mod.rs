@@ -130,8 +130,8 @@ impl Default for Limits {
             // The offset field cannot address past 4 GiB; the largest observed
             // file is 2.63 GiB.
             max_len: 4 << 30,
-            max_records: 2_000_000,
-            max_entries: 2_000_000,
+            max_records: u32::MAX,
+            max_entries: u32::MAX,
             max_block_stored: 256 << 20,
             max_block_len: 64 << 20,
             max_total_len: 1 << 30,

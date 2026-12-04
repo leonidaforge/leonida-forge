@@ -23,14 +23,6 @@ use std::fmt;
 pub const MAGIC: [u8; 4] = *b"PSIN";
 /// Header before the pre-section area.
 pub const HEADER_LEN: usize = 8;
-/// Longest section walk accepted.
-pub const MAX_SECTIONS: usize = 96;
-/// Longest pre-section descriptor table accepted.
-pub const MAX_DESCRIPTORS: usize = 1 << 14;
-/// Longest `PMAP` block directory accepted.
-pub const MAX_BLOCKS: usize = 1 << 14;
-/// Longest `PSCH` table accepted.
-pub const MAX_VALUES: usize = 1 << 16;
 /// The checksum seed the research documents.
 pub const CHECKSUM_SEED: u32 = 0x3FAC_7125;
 
@@ -128,10 +120,10 @@ pub struct Descriptor {
 /// The solved `LSCH` descriptor table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DescriptorTable {
-    pub count: u16,
+    pub count: usize,
     pub descriptors: Vec<Descriptor>,
     /// Every count that satisfies the relation. One entry means unique.
-    pub candidates: Vec<u16>,
+    pub candidates: Vec<usize>,
 }
 
 /// One `PMAP` block record.
@@ -326,11 +318,6 @@ fn walk(payload: &[u8], first_offset: u32) -> Result<Vec<Section>, Error> {
     let mut sections = Vec::new();
     let mut at = first_offset as usize;
     while at < payload.len() {
-        if sections.len() >= MAX_SECTIONS {
-            return Err(invalid(format!(
-                "the payload holds more than {MAX_SECTIONS} sections"
-            )));
-        }
         let tag = tag_at(payload, at)
             .ok_or_else(|| invalid(format!("a section tag at {at:#x} is truncated")))?;
         let len = be_u32(payload, at + 4)
@@ -378,70 +365,43 @@ fn lsch_family(payload: &[u8], report: &mut Report) -> Result<(), Error> {
             "an LSCH payload needs a 0x10-byte prefix before its descriptor table",
         ));
     }
-    let mut candidates = Vec::new();
-    let mut tables: Vec<Vec<Descriptor>> = Vec::new();
-    let max_count = ((first as usize).saturating_sub(0x10) / 16).min(MAX_DESCRIPTORS);
-    for count in 0..=max_count {
-        let Some(table) = descriptor_table(payload, count, first) else {
-            // Counts above the first length that does not fit cannot solve.
-            break;
-        };
-        if let Some(table) = table {
-            candidates.push(count as u16);
-            tables.push(table);
-        }
-    }
-    match candidates.len() {
-        0 => {
-            report
-                .issues
-                .push("no descriptor count satisfies the LSCH relation".to_string());
-            Ok(())
-        }
-        1 => {
-            report.descriptors = Some(DescriptorTable {
-                count: candidates[0],
-                descriptors: tables.pop().unwrap_or_default(),
-                candidates,
-            });
-            Ok(())
-        }
-        _ => {
-            report.issues.push(format!(
-                "{} descriptor counts satisfy the LSCH relation: {}",
-                candidates.len(),
-                candidates
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-            report.descriptors = Some(DescriptorTable {
-                count: 0,
-                descriptors: Vec::new(),
-                candidates: candidates.clone(),
-            });
-            Ok(())
-        }
-    }
+    let Some(descriptors) = descriptor_table(payload, first) else {
+        report
+            .issues
+            .push("no descriptor count satisfies the LSCH relation".to_string());
+        return Ok(());
+    };
+    let count = descriptors.len();
+    report.descriptors = Some(DescriptorTable {
+        count,
+        descriptors,
+        candidates: vec![count],
+    });
+    Ok(())
 }
 
-/// Returns `Some(None)` when `count` descriptors fit but do not solve the
-/// relation, `Some(Some(table))` when they solve it, and `None` when the
-/// table cannot be read at all.
-fn descriptor_table(payload: &[u8], count: usize, first: u32) -> Option<Option<Vec<Descriptor>>> {
+/// Solves the LSCH relation in one walk.
+///
+/// `first = 0x10 + 16 * count + sum(align16(len))` grows by at least 16 with
+/// every descriptor, so a valid count is unique. Stop at the first count whose
+/// predicted end reaches `first`; later counts cannot return to it.
+fn descriptor_table(payload: &[u8], first: u32) -> Option<Vec<Descriptor>> {
     let start = HEADER_LEN;
-    let end = start + 16 * count;
-    if end > first as usize || end > payload.len() {
-        return None;
-    }
-    let mut descriptors = Vec::with_capacity(count);
+    let mut descriptors = Vec::new();
     let mut sum = 0u64;
-    for ix in 0..count {
-        let at = start + 16 * ix;
-        let marker = payload.get(at + 8..at + 16)?;
+    loop {
+        let count = descriptors.len();
+        let predicted = 0x10u64.checked_add(16 * count as u64)?.checked_add(sum)?;
+        if predicted == u64::from(first) {
+            return Some(descriptors);
+        }
+        if predicted > u64::from(first) {
+            return None;
+        }
+        let at = start.checked_add(count.checked_mul(16)?)?;
+        let marker = payload.get(at.checked_add(8)?..at.checked_add(16)?)?;
         if marker != [0xAA; 8] {
-            return Some(None);
+            return None;
         }
         let word = le_u32(payload, at)?;
         let len = le_u32(payload, at + 4)?;
@@ -449,8 +409,6 @@ fn descriptor_table(payload: &[u8], count: usize, first: u32) -> Option<Option<V
         sum = sum.checked_add(aligned)?;
         descriptors.push(Descriptor { word, len });
     }
-    let predicted = 0x10u64.checked_add(16 * count as u64)?.checked_add(sum)?;
-    Some((predicted == u64::from(first)).then_some(descriptors))
 }
 
 fn pmap_family(payload: &[u8], report: &mut Report) -> Result<(), Error> {
@@ -464,11 +422,6 @@ fn pmap_family(payload: &[u8], report: &mut Report) -> Result<(), Error> {
     let mode = be_u32(bytes, 0).unwrap_or(0);
     let second = be_u32(bytes, 4).unwrap_or(0);
     let count = be_u16(bytes, 8).unwrap_or(0) as usize;
-    if count > MAX_BLOCKS {
-        return Err(invalid(format!(
-            "the PMAP directory declares {count} blocks, more than the {MAX_BLOCKS} limit"
-        )));
-    }
     let records_end = 0x10usize
         .checked_add(
             count
@@ -595,11 +548,6 @@ fn pmap_family(payload: &[u8], report: &mut Report) -> Result<(), Error> {
 fn psch(payload: &[u8], section: Section, report: &mut Report) -> Result<SectionTable, Error> {
     let bytes = body(payload, section);
     let count = be_u32(bytes, 0).ok_or_else(|| invalid("the PSCH count is truncated"))?;
-    if count as usize > MAX_VALUES {
-        return Err(invalid(format!(
-            "the PSCH table declares {count} values, more than the {MAX_VALUES} limit"
-        )));
-    }
     let table_end = 4usize
         .checked_add(count as usize * 8)
         .ok_or_else(|| invalid("the PSCH count overflows"))?;

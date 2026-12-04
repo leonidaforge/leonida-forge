@@ -45,15 +45,6 @@ use std::fmt;
 use super::{Family, Section, parse as parse_framing};
 
 /// The largest type table the decoder reads.
-pub const MAX_TYPES: usize = 1 << 16;
-/// The largest field or member count one type may declare.
-pub const MAX_MEMBERS: usize = 1 << 20;
-/// The largest number of instance records decoded across one document.
-pub const MAX_RECORDS: usize = 1 << 20;
-/// The largest number of values kept across one document.
-pub const MAX_NODES: usize = 1 << 22;
-/// The largest identifier table accepted.
-pub const MAX_IDENTIFIERS: usize = 1 << 20;
 /// How many directory notes are listed before they are summarised.
 const MAX_DIRECTORY_ISSUES: usize = 16;
 
@@ -90,9 +81,9 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            records: MAX_RECORDS,
-            nodes: MAX_NODES,
-            members: MAX_MEMBERS,
+            records: usize::MAX,
+            nodes: usize::MAX,
+            members: usize::MAX,
         }
     }
 }
@@ -850,11 +841,6 @@ fn read_types(
     issues: &mut Vec<String>,
 ) -> Result<(Vec<TypeEntry>, bool), Error> {
     let count = be_u32(body, 0).ok_or_else(|| invalid("the PSCH count is truncated"))? as usize;
-    if count > MAX_TYPES {
-        return Err(invalid(format!(
-            "the PSCH table declares {count} types, more than the {MAX_TYPES} limit"
-        )));
-    }
     let table_end = 4usize
         .checked_add(
             count
@@ -1061,7 +1047,7 @@ fn read_names(
     };
     let mut entries = Vec::new();
     let mut at = 0usize;
-    while at < bytes.len() && entries.len() < MAX_NODES {
+    while at < bytes.len() {
         let rest = &bytes[at..];
         let Some(nul) = rest.iter().position(|byte| *byte == 0) else {
             issues.push(format!(
@@ -1084,14 +1070,7 @@ fn read_names(
         });
         at += nul + 1;
     }
-    let complete = at >= bytes.len();
-    if !complete {
-        issues.push(format!(
-            "the name block was cut at {MAX_NODES} entries; {} bytes are not read",
-            bytes.len() - at
-        ));
-    }
-    Some((entries, complete))
+    Some((entries, at >= bytes.len()))
 }
 
 /// Reads one block.
@@ -1361,13 +1340,7 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
                 ));
                 parsed = false;
             }
-            let (entries, complete) = chunks16(body, 0, body.len());
-            if !complete {
-                issues.push(format!(
-                    "the STDN body was cut at the {MAX_IDENTIFIERS} identifier limit"
-                ));
-                parsed = false;
-            }
+            let entries = chunks16(body, 0, body.len());
             tables.push(IdentifierTable { id: None, entries });
         }
         b"STFN" => {
@@ -1383,13 +1356,7 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
                 // carries this section it is not the entry count, so no rule is
                 // claimed for it.
                 leading = be_u32(body, 0);
-                let (entries, complete) = chunks16(body, 4, body.len());
-                if !complete {
-                    issues.push(format!(
-                        "the STFN body was cut at the {MAX_IDENTIFIERS} identifier limit"
-                    ));
-                    parsed = false;
-                }
+                let entries = chunks16(body, 4, body.len());
                 tables.push(IdentifierTable { id: None, entries });
             }
         }
@@ -1465,13 +1432,7 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
                             parsed = false;
                             break;
                         };
-                        let (entries, complete) = chunks16(bytes, 0, bytes.len());
-                        if !complete {
-                            issues.push(format!(
-                                "STNS table {index} was cut at the {MAX_IDENTIFIERS} identifier limit"
-                            ));
-                            parsed = false;
-                        }
+                        let entries = chunks16(bytes, 0, bytes.len());
                         tables.push(IdentifierTable {
                             id: ids[index],
                             entries,
@@ -1503,12 +1464,11 @@ fn read_identifiers(tag: [u8; 4], body: &[u8], issues: &mut Vec<String>) -> (boo
     )
 }
 
-/// Splits `bytes[start..end]` into 16-byte entries. The second value says
-/// whether every whole chunk was kept; the identifier limit can stop the walk.
-fn chunks16(bytes: &[u8], start: usize, end: usize) -> (Vec<[u8; 16]>, bool) {
+/// Splits `bytes[start..end]` into 16-byte entries.
+fn chunks16(bytes: &[u8], start: usize, end: usize) -> Vec<[u8; 16]> {
     let mut entries = Vec::new();
     let mut at = start;
-    while at + 16 <= end && entries.len() < MAX_IDENTIFIERS {
+    while at + 16 <= end {
         if let Some(chunk) = bytes.get(at..at + 16)
             && let Ok(entry) = <[u8; 16]>::try_from(chunk)
         {
@@ -1516,7 +1476,7 @@ fn chunks16(bytes: &[u8], start: usize, end: usize) -> (Vec<[u8; 16]>, bool) {
         }
         at += 16;
     }
-    (entries, at >= end)
+    entries
 }
 
 #[cfg(test)]

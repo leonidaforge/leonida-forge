@@ -335,17 +335,31 @@ fn rejects_a_content_length_that_is_not_a_multiple_of_16() {
 
 #[test]
 fn rejects_content_or_a_table_past_the_file() {
-    let mut bytes = build_standard();
-    let at = read(&bytes).unwrap().etpf_offset as usize;
-    set_u32(&mut bytes, at + 8, 2_000_001);
-    let err = read(&bytes).unwrap_err().to_string();
-    assert!(err.contains("more than the 2000000 limit"), "{err}");
+    for count in [2_000_001, 100_000] {
+        let mut bytes = build_standard();
+        let at = read(&bytes).unwrap().etpf_offset as usize;
+        set_u32(&mut bytes, at + 8, count);
+        let err = read(&bytes).unwrap_err().to_string();
+        assert!(err.contains("entry table ends at"), "{err}");
+    }
+}
 
-    let mut bytes = build_standard();
-    let at = read(&bytes).unwrap().etpf_offset as usize;
-    set_u32(&mut bytes, at + 8, 100_000);
-    let err = read(&bytes).unwrap_err().to_string();
-    assert!(err.contains("entry table ends at"), "{err}");
+#[test]
+fn an_explicit_entry_limit_is_still_enforced() {
+    let bytes = build_standard();
+    let limits = Limits {
+        max_entries: 2,
+        ..Limits::default()
+    };
+    let err = Container::read(
+        &mut Cursor::new(&bytes),
+        bytes.len() as u64,
+        &limits,
+        &AtomicBool::new(false),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("more than the 2 limit"), "{err}");
 }
 
 #[test]

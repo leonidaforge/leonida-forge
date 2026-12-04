@@ -384,3 +384,33 @@ fn the_checksum_zeroes_only_the_two_header_words() {
     payload[zero_at..zero_at + 8].copy_from_slice(&[0u8; 8]);
     assert_eq!(with_words, checksum_with_zeroed(&payload, zero_at));
 }
+
+#[test]
+fn the_descriptor_table_crosses_the_former_count_limit() {
+    const COUNT: usize = (1 << 16) + 1;
+    let descriptors = vec![(0u32, 16u32); COUNT];
+    let payload = lsch_payload(&descriptors, &lsch_body(768, 0, &[]), &lenm_exact(1));
+    let report = parse(&payload).unwrap();
+    let table = report.descriptors.expect("a solved table");
+    assert_eq!(table.count, COUNT);
+    assert_eq!(table.candidates, vec![COUNT]);
+    assert_eq!(table.descriptors.len(), COUNT);
+}
+
+#[test]
+fn the_section_walk_crosses_the_former_section_limit() {
+    let mut payload = b"PSIN".to_vec();
+    payload.extend_from_slice(&8u32.to_be_bytes());
+    for _ in 0..97 {
+        payload.extend_from_slice(&section(b"NOTE", &[]));
+    }
+    let report = parse(&payload).unwrap();
+    assert_eq!(report.sections.len(), 97);
+}
+
+#[test]
+fn the_pmap_directory_crosses_the_former_block_limit() {
+    let blocks: Vec<(u32, Vec<u8>)> = (1..=16_385).map(|id| (id, vec![0x42])).collect();
+    let report = parse(&pmap_payload(&blocks, false)).unwrap();
+    assert_eq!(report.blocks.unwrap().blocks.len(), 16_385);
+}

@@ -995,3 +995,15 @@ fn a_bit_set_wider_than_its_storage_says_that_it_is() {
     assert_eq!(*category, "storage_narrower_than_type");
     assert_eq!(raw.len(), 4);
 }
+
+#[test]
+fn a_structure_count_past_the_former_limit_is_bounded_by_the_segment() {
+    let (mut system, graphics) = text_document();
+    system[0x48..0x4A].copy_from_slice(&0x4001u16.to_le_bytes());
+    let err = decode(&system, &graphics).unwrap_err();
+    assert!(!matches!(err, Error::Limit(_)), "{err}");
+    assert!(
+        err.to_string().contains("runs past the system segment"),
+        "{err}"
+    );
+}

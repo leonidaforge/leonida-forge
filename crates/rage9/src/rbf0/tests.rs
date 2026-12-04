@@ -302,6 +302,18 @@ fn enforces_depth_element_name_and_length_limits() {
 }
 
 #[test]
+fn the_default_parse_crosses_the_former_depth_limit() {
+    let mut body = element(1, None, &[], &[]);
+    for _ in 0..298 {
+        body = element(1, None, &[], &body);
+    }
+    body = element(1, Some(b"r"), &[], &body);
+    let body = element(0, Some(b"doc"), &[], &body);
+    let document = parse_with(&versioned(&body), &Limits::default()).unwrap();
+    assert_eq!(document.depth, 300);
+}
+
+#[test]
 fn caps_copied_text_without_failing_the_parse() {
     let body = element(0, Some(b"r"), &[], &text(b"0123456789"));
     let limits = Limits {

@@ -63,13 +63,6 @@ pub const TAG: [u8; 4] = *b"0DRP";
 /// The header extends at least to the four counts at `+0x48`.
 pub const HEADER_LEN: usize = 0x50;
 
-/// The most structures a resource may declare.
-pub const MAX_STRUCTURES: usize = 1 << 14;
-/// The most enumerations a resource may declare.
-pub const MAX_ENUMS: usize = 1 << 14;
-/// The most blocks a resource may declare.
-pub const MAX_BLOCKS: usize = 1 << 14;
-
 const STRUCTURE_LEN: usize = 32;
 const FIELD_LEN: usize = 16;
 const ENUM_LEN: usize = 24;
@@ -447,12 +440,6 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn read_schema(&mut self, header: Header) -> Result<(), Error> {
-        if usize::from(header.structures) > MAX_STRUCTURES {
-            return Err(Error::Limit(format!(
-                "the resource declares {} structures, more than {MAX_STRUCTURES}",
-                header.structures
-            )));
-        }
         let table = self.table_pointer(0x28, "structure")?;
         let count = usize::from(header.structures);
         let bytes = self
@@ -518,12 +505,6 @@ impl Reader<'_> {
                 size,
                 fields,
             });
-        }
-        if usize::from(header.enums) > MAX_ENUMS {
-            return Err(Error::Limit(format!(
-                "the resource declares {} enumerations, more than {MAX_ENUMS}",
-                header.enums
-            )));
         }
         if header.enums > 0 {
             let table = self.table_pointer(0x30, "enumeration")?;
@@ -605,12 +586,6 @@ impl Reader<'_> {
     }
 
     fn read_blocks(&mut self, header: Header) -> Result<(), Error> {
-        if usize::from(header.blocks) > MAX_BLOCKS {
-            return Err(Error::Limit(format!(
-                "the resource declares {} blocks, more than {MAX_BLOCKS}",
-                header.blocks
-            )));
-        }
         let table = self.table_pointer(0x38, "block")?;
         let count = usize::from(header.blocks);
         let bytes = self
