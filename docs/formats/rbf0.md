@@ -79,14 +79,14 @@ and returns the tree it reached.
 
 ### Limits
 
-`rbf0::Limits` bounds one parse: `max_depth` 256, `max_names` 4096,
-`max_elements` 2²⁰, `max_value_len` 1 MiB and `max_text` 8 MiB of kept name,
-text and value bytes. Every read is bounds-checked and every length is checked
-against the bytes that remain before it is used, so a hostile payload cannot
-allocate more than the limits allow or overflow an offset.
+`rbf0::Limits` is caller-owned: `max_depth`, `max_names`, `max_elements`,
+`max_value_len` and `max_text` default to accepting everything the payload
+represents, and a caller may pass lower values. Every read is bounds-checked and
+every length is checked against the bytes that remain before it is used, so a
+hostile payload cannot read outside its buffer or overflow an offset.
 
-The depth cap is 256 because the population nests to 35 and a cap of 32 refused
-four real payloads. A limit that real documents exceed is a bug in the limit.
+The parser keeps open elements on an explicit stack, so nesting depth is not a
+recursion or drop-stack risk. The population nests to 35.
 
 ## Shared metadata API
 
@@ -177,8 +177,8 @@ target/release/examples/rbf0_population "<GAME_ROOT>/data.rpf" \
   reports storage, not semantics.
 - A text node is shown as text only when it is UTF-8; 30 of the 287,297 are not.
 - A payload larger than the caller's read bound is refused rather than opened.
-  The CLI reads whole payloads, so a metadata document above `MAX_METADATA`
-  stays unreadable by that path.
+  The CLI reads whole payloads. `MAX_METADATA` is `u32::MAX`, the RPF9 length
+  field's representation bound, not a policy cap.
 - Token classes 7 to 14 were not observed. A payload with one stops the parse
   and keeps what came before it.
 

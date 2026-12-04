@@ -154,13 +154,15 @@ structure, a pool element or an established width.
 ## Limits
 
 `Limits` is shared with the `PSIN` decoder: `max_depth`, `max_records`,
-`max_elements`, `max_text` and a node budget. The header counts are bounded by
-`MAX_STRUCTURES`, `MAX_ENUMS` and `MAX_BLOCKS`, each 16,384.
+`max_elements`, `max_text` and a node budget. Every header count is bounded by
+the segment the resource supplies: its table must address that many whole
+records, with checked arithmetic. There is no arbitrary count cap, and a caller
+may pass lower limits.
 
 Every read is bounds-checked against the block's extent and every block against
 its segment, so a hostile resource cannot read outside the payload. A block or
-record count above a limit sets `truncated` and reports how many were read; it
-never allocates past the limit.
+record count above an explicit caller limit sets `truncated` and reports how
+many were read; it never allocates past that limit.
 
 An embedded record spends the same value budget as a record of a block, so one
 record that embeds the same structure many times cannot multiply the work past

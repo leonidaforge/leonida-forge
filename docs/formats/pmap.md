@@ -108,13 +108,14 @@ type kind and a read limit do make a document partial.
 ### Limits
 
 `pmap::Limits` bounds records, instance field values and the fields one type may
-declare. The type count, the name-table entry count and the identifier entry
-count are the module constants `MAX_TYPES`, `MAX_NODES` and `MAX_IDENTIFIERS`,
-which a caller cannot lower. The type count, the member count and the value
-budget are checked before allocation, the value budget bounds records times
-fields rather than each alone, offsets use checked arithmetic, and a malformed
-span stops the walk with a note instead of guessing. The declared member count is
-16 bits wide, so the member limit only binds a caller that supplies a lower one.
+declare; its defaults accept everything the section bodies represent, and a
+caller may pass lower limits. The type table, the name block and each identifier
+section are bounded by their own body length with checked offsets, so no module
+count cap is needed. The type count, the member count and the value budget are
+checked before allocation, the value budget bounds records times fields rather
+than each alone, and a malformed span stops the walk with a note instead of
+guessing. The declared member count is 16 bits wide, so a member limit can only
+be supplied by the caller.
 
 ## Shared metadata API
 
