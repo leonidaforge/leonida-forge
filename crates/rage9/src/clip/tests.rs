@@ -903,10 +903,49 @@ fn two_block_fixture(frames: u16) -> Vec<u8> {
 }
 
 #[test]
-fn an_aggregate_block_budget_is_checked_before_the_stitch() {
-    // 4,096 tracks stay inside the per-block cap in each one-frame block, but
-    // 1,024 live blocks would hold 16.8 million values before the stitch.
-    let tracks: Vec<Track> = (0..4096).map(|_| rotation_track(0x6686_685C)).collect();
+fn a_map_walk_crosses_the_former_node_and_entry_caps() {
+    const COUNT: usize = (1 << 16) + 1;
+    let mut state = Builder::new(0x80);
+    let buckets = state.alloc(8, 8);
+    let nodes: Vec<usize> = (0..COUNT).map(|_| state.alloc(NODE_LEN, 8)).collect();
+    state.pointer(buckets, nodes[0]);
+    for (index, &node) in nodes.iter().enumerate() {
+        state.u32(node, index as u32);
+        state.pointer(node + 8, node);
+        if let Some(&next) = nodes.get(index + 1) {
+            state.pointer(node + 16, next);
+        }
+    }
+    let system = state.finish();
+    let entries = walk_map(&system, buckets as u32, 1, "test map").unwrap();
+    assert_eq!(entries.len(), COUNT);
+    assert_eq!(entries[COUNT - 1].0, (COUNT - 1) as u32);
+}
+
+#[test]
+fn a_dictionary_crosses_the_former_bucket_and_dictionary_caps() {
+    const BUCKETS: usize = (1 << 16) + 1;
+    const DICTIONARIES: usize = (1 << 10) + 1;
+    let mut state = Builder::new(0x80);
+    let buckets = state.alloc(BUCKETS * 8, 8);
+    let array = state.alloc(DICTIONARIES * ANIMATION_DICTIONARY_LEN, 8);
+    state.pointer(0x48, buckets);
+    state.u32(0x50, BUCKETS as u32);
+    state.u32(0x58, 0);
+    state.pointer(0x70, array);
+    state.u16(0x78, DICTIONARIES as u16);
+    let system = state.finish();
+    let dictionary = read_dictionary(&system).unwrap();
+    assert!(dictionary.clips.is_empty());
+    assert_eq!(dictionary.animation_dictionaries.len(), DICTIONARIES);
+    assert!(dictionary.complete, "{:?}", dictionary.issues);
+}
+
+#[test]
+fn an_aggregate_block_value_set_crosses_the_former_cap() {
+    // 2,048 tracks over 1,024 one-frame blocks hold 8.4 million live values,
+    // more than the former 4,194,304 value cap, and still stitch to one sample.
+    let tracks: Vec<Track> = (0..2048).map(|_| rotation_track(0x6686_685C)).collect();
     let blocks: Vec<BlockSpec> = (0..1024)
         .map(|_| BlockSpec {
             frames: 1,
@@ -932,11 +971,11 @@ fn an_aggregate_block_budget_is_checked_before_the_stitch() {
         },
     );
     let dictionary = read_dictionary(&system).unwrap();
-    let error = read_animation(&system, dictionary.animations[0].at, 0).unwrap_err();
-    assert!(
-        matches!(error, Issue::Limit { field, .. } if field == "animation block values"),
-        "{error}"
-    );
+    let animation = read_animation(&system, dictionary.animations[0].at, 0).unwrap();
+    assert_eq!(animation.blocks.len(), 1024);
+    assert_eq!(animation.tracks.len(), 2048);
+    assert!(animation.timing_consistent, "{:?}", animation.issues);
+    assert_eq!(animation.samples.len(), 2048);
 }
 
 /// Reads a decoded clip dictionary named by `LF_TEST_ANIMATION` and checks the

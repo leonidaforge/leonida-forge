@@ -82,7 +82,7 @@
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 
 use crate::resource::Pointer;
@@ -109,28 +109,8 @@ pub const CHANNEL_BONE_ROTATION: u32 = 0x98E1_750C;
 pub const CHANNEL_BONE_TRANSLATION: u32 = 0xF791_A95F;
 /// The block version every sampled block carries.
 pub const BLOCK_VERSION: u16 = 2;
-/// The most map buckets one map may declare.
-pub const MAX_MAP_BUCKETS: usize = 1 << 16;
-/// The most clips one dictionary may declare.
-pub const MAX_CLIPS: usize = 1 << 13;
-/// The most animation dictionaries one dictionary may declare.
-pub const MAX_ANIMATION_DICTIONARIES: usize = 1 << 10;
-/// The most animations one animation dictionary may declare.
-pub const MAX_ANIMATIONS: usize = 1 << 13;
-/// The most map nodes one map walk may visit.
-pub const MAX_MAP_NODES: usize = 1 << 16;
-/// The most tracks one animation may declare.
-pub const MAX_TRACKS: usize = 1 << 12;
-/// The most blocks one animation may declare.
-pub const MAX_BLOCKS: usize = 1 << 10;
-/// The most samples one animation may decode: 16 MiB of `f32` values.
-pub const MAX_DECODED_VALUES: usize = 4 << 20;
-/// Longest dictionary, clip or bone name accepted, including its terminator.
-const MAX_NAME: usize = 512;
-/// The decoded value count of one block is bounded separately, so a malformed
-/// frame count cannot reserve more than one block's worth first.
-const MAX_BLOCK_VALUES: usize = MAX_DECODED_VALUES;
-/// Bits a quantized descriptor may declare per value.
+/// Bits a quantized descriptor may declare per value. A value is an `f32`,
+/// so a wider field is a malformed descriptor rather than a size policy.
 const MAX_SAMPLE_BITS: u32 = 32;
 
 /// A structural problem with a clip dictionary or animation.
@@ -266,11 +246,10 @@ fn name_at(system: &[u8], at: u32, field: &'static str) -> Result<String> {
     })?;
     let end = tail
         .iter()
-        .take(MAX_NAME)
         .position(|&byte| byte == 0)
         .ok_or(Issue::Malformed {
             field,
-            detail: format!("no terminator within {MAX_NAME} bytes at +{at:#x}"),
+            detail: format!("no terminator before the segment end at +{at:#x}"),
         })?;
     std::str::from_utf8(&tail[..end])
         .map(str::to_owned)
@@ -278,6 +257,17 @@ fn name_at(system: &[u8], at: u32, field: &'static str) -> Result<String> {
             field,
             detail: format!("the name at +{at:#x} is not UTF-8"),
         })
+}
+
+fn reserved<T>(capacity: usize, field: &'static str) -> Result<Vec<T>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(capacity)
+        .map_err(|err| Issue::Limit {
+            field,
+            detail: format!("cannot allocate {capacity} entries: {err}"),
+        })?;
+    Ok(values)
 }
 
 /// How a clip record stores its identity and bindings.
@@ -394,20 +384,24 @@ fn walk_map(
     bucket_count: usize,
     field: &'static str,
 ) -> Result<Vec<(u32, u32)>> {
-    let mut nodes = 0usize;
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for bucket in 0..bucket_count {
-        let slot = buckets as usize + bucket * 8;
+        let slot = (buckets as usize)
+            .checked_add(bucket.checked_mul(8).ok_or(Issue::Malformed {
+                field,
+                detail: "the bucket offset overflows".to_string(),
+            })?)
+            .ok_or(Issue::Malformed {
+                field,
+                detail: "the bucket offset overflows".to_string(),
+            })?;
         let mut node = optional_pointer_at(system, slot, field)?;
         while let Some(at) = node {
-            nodes += 1;
-            if nodes > MAX_MAP_NODES {
-                return Err(Issue::Limit {
-                    field,
-                    detail: format!("more than {MAX_MAP_NODES} map nodes"),
-                });
-            }
+            seen.try_reserve(1).map_err(|err| Issue::Limit {
+                field,
+                detail: format!("cannot track the next map node: {err}"),
+            })?;
             if !seen.insert(at) {
                 return Err(Issue::Malformed {
                     field,
@@ -417,13 +411,11 @@ fn walk_map(
             let key = u32_at(system, at as usize, field)?;
             let value = optional_pointer_at(system, at as usize + 8, field)?;
             if let Some(value) = value {
+                out.try_reserve(1).map_err(|err| Issue::Limit {
+                    field,
+                    detail: format!("cannot keep the next entry: {err}"),
+                })?;
                 out.push((key, value));
-                if out.len() > MAX_CLIPS {
-                    return Err(Issue::Limit {
-                        field,
-                        detail: format!("more than {MAX_CLIPS} entries"),
-                    });
-                }
             }
             let next = u64_at(system, at as usize + 16, field)?;
             node = if next == 0 {
@@ -498,14 +490,8 @@ fn read_clip(system: &[u8], key: u32, at: u32) -> Result<Clip> {
             (name, None, None, None, 0)
         }
     };
-    let mut bindings = Vec::new();
+    let mut bindings = reserved(bindings_count, "clip bindings")?;
     if let (Some(array), true) = (bindings_at, bindings_count > 0) {
-        if bindings_count > MAX_CLIPS {
-            return Err(Issue::Limit {
-                field: "clip bindings",
-                detail: format!("{bindings_count} bindings"),
-            });
-        }
         slice_at(
             system,
             array,
@@ -726,22 +712,19 @@ pub fn read_dictionary(system: &[u8]) -> Result<Dictionary> {
     let key = u32_at(system, 0x68, "dictionary key").ok();
     let bucket_pointer = optional_pointer_at(system, 0x48, "clip map")?;
     let bucket_count = u32_at(system, 0x50, "clip map buckets")? as usize;
-    if bucket_count > MAX_MAP_BUCKETS {
-        return Err(Issue::Limit {
-            field: "clip map buckets",
-            detail: format!("{bucket_count}"),
-        });
-    }
     let declared_clips = u32_at(system, 0x58, "clip count")? as usize;
 
     let mut clips = Vec::new();
     if let Some(buckets) = bucket_pointer {
         for (key, at) in walk_map(system, buckets, bucket_count, "clip map")? {
-            if clips.len() >= MAX_CLIPS {
-                break;
-            }
             match read_clip(system, key, at) {
-                Ok(clip) => clips.push(clip),
+                Ok(clip) => {
+                    clips.try_reserve(1).map_err(|err| Issue::Limit {
+                        field: "clip map",
+                        detail: format!("cannot keep the next clip: {err}"),
+                    })?;
+                    clips.push(clip);
+                }
                 Err(issue) => issues.push(issue),
             }
         }
@@ -763,12 +746,6 @@ pub fn read_dictionary(system: &[u8]) -> Result<Dictionary> {
     let mut animation_dictionaries = Vec::new();
     if let Some(array) = optional_pointer_at(system, 0x70, "animation dictionaries")? {
         let count = u16_at(system, 0x78, "animation dictionary count")? as usize;
-        if count > MAX_ANIMATION_DICTIONARIES {
-            return Err(Issue::Limit {
-                field: "animation dictionaries",
-                detail: format!("{count}"),
-            });
-        }
         slice_at(
             system,
             array,
@@ -807,31 +784,31 @@ pub fn read_dictionary(system: &[u8]) -> Result<Dictionary> {
                     {
                         let bucket_count =
                             u32_at(system, at as usize + 0x50, "animation map buckets")? as usize;
-                        if bucket_count <= MAX_MAP_BUCKETS {
-                            for (animation_key, animation_at) in
-                                walk_map(system, buckets, bucket_count, "animation map")?
-                            {
-                                if animations.len() >= MAX_ANIMATIONS {
-                                    break;
-                                }
-                                animations.push(AnimationRef {
-                                    key: animation_key,
-                                    at: animation_at,
-                                    dictionary: animation_dictionaries.len(),
-                                });
-                                animation_count += 1;
-                            }
-                        } else {
-                            issues.push(Issue::Limit {
-                                field: "animation map buckets",
-                                detail: format!("{bucket_count}"),
+                        for (animation_key, animation_at) in
+                            walk_map(system, buckets, bucket_count, "animation map")?
+                        {
+                            animations.try_reserve(1).map_err(|err| Issue::Limit {
+                                field: "animation map",
+                                detail: format!("cannot keep the next animation: {err}"),
+                            })?;
+                            animations.push(AnimationRef {
+                                key: animation_key,
+                                at: animation_at,
+                                dictionary: animation_dictionaries.len(),
                             });
+                            animation_count += 1;
                         }
                     }
                     (Some(at), name, animation_count)
                 }
                 None => (None, None, 0),
             };
+            animation_dictionaries
+                .try_reserve(1)
+                .map_err(|err| Issue::Limit {
+                    field: "animation dictionaries",
+                    detail: format!("cannot keep the next dictionary: {err}"),
+                })?;
             animation_dictionaries.push(AnimationDictionary {
                 key,
                 at,
@@ -1138,12 +1115,6 @@ fn decode_block(system: &[u8], at: u32, track_count: usize) -> Result<DecodedBlo
             detail: "zero".to_string(),
         });
     }
-    if track_count > MAX_TRACKS {
-        return Err(Issue::Limit {
-            field: "track count",
-            detail: format!("{track_count}"),
-        });
-    }
     let descriptor_end = (BLOCK_HEADER_LEN as u64)
         .checked_add(u64::from(descriptor_bytes))
         .and_then(|value| value.checked_add(u64::from(at)))
@@ -1228,23 +1199,12 @@ fn decode_block(system: &[u8], at: u32, track_count: usize) -> Result<DecodedBlo
         .unwrap_or(0);
     let slots_needed = (max_slot + SLOTS_PER_TRACK).max(track_count * SLOTS_PER_TRACK);
     let slots_needed = (slots_needed + 3) & !3;
-    if slots_needed > MAX_TRACKS * SLOTS_PER_TRACK {
-        return Err(Issue::Limit {
-            field: "block target slots",
-            detail: format!("{slots_needed}"),
-        });
+    let mut slots = reserved(slots_needed, "block target slots")?;
+    for _ in 0..slots_needed {
+        let mut row = reserved(frames, "block values")?;
+        row.resize(frames, 0.0);
+        slots.push(row);
     }
-    let values = slots_needed.checked_mul(frames).ok_or(Issue::Limit {
-        field: "block values",
-        detail: "overflow".to_string(),
-    })?;
-    if values > MAX_BLOCK_VALUES {
-        return Err(Issue::Limit {
-            field: "block values",
-            detail: format!("{values} samples"),
-        });
-    }
-    let mut slots = vec![vec![0.0f32; frames]; slots_needed];
 
     let mut encodings = BTreeSet::new();
     let mut cursor = u64::from(at) + BLOCK_HEADER_LEN as u64;
@@ -1572,19 +1532,13 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
             detail: format!("{duration}"),
         });
     }
-    if track_count > MAX_TRACKS {
-        return Err(Issue::Limit {
-            field: "animation tracks",
-            detail: format!("{track_count}"),
-        });
-    }
-    if block_count == 0 || block_count > MAX_BLOCKS {
-        return Err(Issue::Limit {
+    if block_count == 0 {
+        return Err(Issue::Malformed {
             field: "animation blocks",
-            detail: format!("{block_count}"),
+            detail: "zero".to_string(),
         });
     }
-    let mut tracks = Vec::with_capacity(track_count);
+    let mut tracks = reserved(track_count, "animation tracks")?;
     if track_count > 0 {
         let tracks_at = tracks_at.ok_or(Issue::Malformed {
             field: "animation tracks",
@@ -1618,9 +1572,8 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
         (block_count * 8) as u64,
         "animation block array",
     )?;
-    let mut decoded = Vec::with_capacity(block_count);
+    let mut decoded = reserved(block_count, "animation blocks")?;
     let mut total = 0usize;
-    let mut block_values = 0usize;
     for index in 0..block_count {
         let pointer =
             optional_pointer_at(system, blocks_at as usize + index * 8, "animation block")?.ok_or(
@@ -1634,20 +1587,6 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
             field: "animation samples",
             detail: "sum overflows".to_string(),
         })?;
-        // Every block stays live until the stitch, so the sum has to fit the
-        // same budget as the stitched samples rather than the cap per block.
-        block_values = block_values
-            .checked_add(block.slots.len().saturating_mul(block.frames))
-            .ok_or(Issue::Limit {
-                field: "animation block values",
-                detail: "sum overflows".to_string(),
-            })?;
-        if block_values > MAX_DECODED_VALUES {
-            return Err(Issue::Limit {
-                field: "animation block values",
-                detail: format!("{block_values}"),
-            });
-        }
         decoded.push(block);
     }
     // The first frame of every later block repeats the last frame of the block
@@ -1661,12 +1600,12 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
         });
     }
 
-    let mut samples = Vec::with_capacity(track_count);
+    let mut samples = reserved(track_count, "animation samples")?;
     for (index, track) in tracks.iter().enumerate() {
         let slot = index * SLOTS_PER_TRACK;
         match track.value {
             ValueType::Quaternion => {
-                let mut values = Vec::with_capacity(stitched);
+                let mut values = reserved(stitched, "animation sample values")?;
                 for (block_index, block) in decoded.iter().enumerate() {
                     let start = if block_index == 0 { 0 } else { 1 };
                     for frame in start..block.frames {
@@ -1683,7 +1622,7 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
                 samples.push(TrackValues::Quaternion(values));
             }
             ValueType::Vector3 => {
-                let mut values = Vec::with_capacity(stitched);
+                let mut values = reserved(stitched, "animation sample values")?;
                 for (block_index, block) in decoded.iter().enumerate() {
                     let start = if block_index == 0 { 0 } else { 1 };
                     for frame in start..block.frames {
@@ -1700,7 +1639,7 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
                 samples.push(TrackValues::Vector3(values));
             }
             ValueType::Float => {
-                let mut values = Vec::with_capacity(stitched);
+                let mut values = reserved(stitched, "animation sample values")?;
                 for (block_index, block) in decoded.iter().enumerate() {
                     let start = if block_index == 0 { 0 } else { 1 };
                     for frame in start..block.frames {
@@ -1714,22 +1653,6 @@ pub fn read_animation(system: &[u8], at: u32, key: u32) -> Result<Animation> {
             }
         }
     }
-    let decoded_values = samples
-        .iter()
-        .map(|values| match values {
-            TrackValues::Quaternion(values) => values.len() * 4,
-            TrackValues::Vector3(values) => values.len() * 3,
-            TrackValues::Float(values) => values.len(),
-            TrackValues::Undecoded { .. } => 0,
-        })
-        .sum::<usize>();
-    if decoded_values > MAX_DECODED_VALUES {
-        return Err(Issue::Limit {
-            field: "animation decoded values",
-            detail: format!("{decoded_values}"),
-        });
-    }
-
     Ok(Animation {
         key,
         at,

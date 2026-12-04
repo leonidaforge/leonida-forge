@@ -211,26 +211,23 @@ place.
 
 ## Limits
 
-| Limit | Value | Rationale |
+| Bound | Value | Rationale |
 | ----- | ----- | --------- |
-| Clips per dictionary | 8,192 | Recovers the largest sampled container with margin |
-| Animation dictionaries | 1,024 | The largest sampled dictionary holds 4 |
-| Animations per dictionary | 8,192 | Bounded map walk |
-| Map nodes visited | 65,536 | Cycle and fan-out guard |
-| Tracks per animation | 4,096 | Largest sampled animation holds 143 |
-| Blocks per animation | 1,024 | Largest sampled animation holds 3 |
-| Decoded values per animation | 4,194,304 `f32` (16 MiB) | Checked before allocation |
-| Decoded values per block | Same cap | Blocks are decoded before stitching |
-| Frame count | `u16` | The record stores it as `u16` |
-| Sample bit width | 32 | Quantized descriptors |
+| Map buckets | `u32` | Every bucket slot must address the system segment |
+| Clips, animations, map nodes | the segment | The map walk uses a visited set, so a cycle is malformed and every node is bounded by the payload |
+| Animation dictionaries | `u16` | The record stores the count as `u16`; the array must fit the segment |
+| Tracks, blocks | `u16` | The records store both counts as `u16`; their arrays must fit the segment |
+| Names | the segment | A name ends at the first NUL before the segment end |
+| Decoded values | fallible allocation | A block holds four `f32` slots per track and frame; allocation failure is reported, not capped |
+| Frame count | `u16` | The block header stores it as `u16` |
+| Sample bit width | 32 | A value is an `f32`; a wider quantized descriptor is malformed |
 
 A block is decoded into four float slots per track, so `4 * tracks * frames`
-floats are live at once; the cap is checked with checked arithmetic before the
-allocation. Every block of one animation stays live until the stitch, so the
-sum over blocks shares the same 16 MiB budget rather than the cap applying to
-each block on its own; a resource that would hold more is rejected before the
-stitched samples are built. Enumeration never decodes a block, and sampling a
-decoded clip does not touch the resource again.
+values are live at once. Every block of one animation stays live until the
+stitch. Tracks, blocks, slots and samples are reserved with fallible
+allocation, so a payload that exceeds available memory is reported as an
+allocation limit instead of aborting. Enumeration never decodes a block, and
+sampling a decoded clip does not touch the resource again.
 
 ## Example
 
