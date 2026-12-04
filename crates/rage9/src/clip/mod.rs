@@ -109,8 +109,9 @@ pub const CHANNEL_BONE_ROTATION: u32 = 0x98E1_750C;
 pub const CHANNEL_BONE_TRANSLATION: u32 = 0xF791_A95F;
 /// The block version every sampled block carries.
 pub const BLOCK_VERSION: u16 = 2;
-/// Bits a quantized descriptor may declare per value. A value is an `f32`,
-/// so a wider field is a malformed descriptor rather than a size policy.
+/// Bits a quantized descriptor may declare per value. A class-4 sample is one
+/// unsigned integer read by [`Bits`] into a `u32`; the reader has no wider
+/// representation, so a wider field is malformed rather than a size policy.
 const MAX_SAMPLE_BITS: u32 = 32;
 
 /// A structural problem with a clip dictionary or animation.

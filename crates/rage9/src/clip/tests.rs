@@ -524,6 +524,33 @@ fn a_wrong_frame_bit_count_is_rejected() {
 }
 
 #[test]
+fn a_class_four_sample_reads_the_whole_32_bit_word() {
+    let system = simple_fixture(
+        BlockSpec {
+            frames: 1,
+            class4: vec![(0, 32, 1.0, 0.0, vec![u32::MAX])],
+            ..BlockSpec::default()
+        },
+        1,
+        0.1,
+    );
+    let dictionary = read_dictionary(&system).unwrap();
+    let animation = read_animation(&system, dictionary.animations[0].at, 0).unwrap();
+    assert!(animation.blocks[0].encodings.contains(&4));
+    let TrackValues::Quaternion(values) = &animation.samples[0] else {
+        panic!("expected a quaternion sample");
+    };
+    assert_eq!(values[0][0], u32::MAX as f32);
+}
+
+#[test]
+fn the_bit_reader_has_no_width_above_32() {
+    let bits = Bits { bytes: &[0xFF; 16] };
+    assert_eq!(bits.read(0, 32), Some(u32::MAX));
+    assert_eq!(bits.read(0, 33), None);
+}
+
+#[test]
 fn indexed_values_come_from_the_table() {
     let system = simple_fixture(
         BlockSpec {

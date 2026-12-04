@@ -220,7 +220,7 @@ place.
 | Names | the segment | A name ends at the first NUL before the segment end |
 | Decoded values | fallible allocation | A block holds four `f32` slots per track and frame; allocation failure is reported, not capped |
 | Frame count | `u16` | The block header stores it as `u16` |
-| Sample bit width | 32 | A value is an `f32`; a wider quantized descriptor is malformed |
+| Sample bit width | 32 | A class-4 sample is one unsigned integer read into a `u32`; the bit reader has no wider representation, so a wider field is malformed |
 
 A block is decoded into four float slots per track, so `4 * tracks * frames`
 values are live at once. Every block of one animation stays live until the
