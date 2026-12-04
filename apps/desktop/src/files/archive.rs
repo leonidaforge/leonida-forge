@@ -13,7 +13,7 @@
 //! with an error that [`prepare_required`] recognises, so the explorer can
 //! prepare the archive instead of blocking.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -31,15 +31,13 @@ use lforge_core::resource::{EntryId, ResourcePath};
 use super::executable::Access;
 use super::{Entry, EntryKind, format_size, rpf, zip};
 
-/// Caps what reading one file from an archive may allocate in memory or on disk.
+/// Caps what reading or exporting one file from an archive may allocate in
+/// memory or on disk. Browsing into a nested archive is navigation, not a read,
+/// so it is not bounded by this.
 pub const MAX_READ: u64 = 512 * 1024 * 1024;
 /// Largest resource materialized into memory by the generic read helpers.
 /// Larger files must be opened for random access or exported instead.
 pub const MAX_MATERIALIZE: u64 = 64 * 1024 * 1024;
-/// Archives in a chain, counting the one on disk.
-pub const MAX_DEPTH: usize = 8;
-/// Caps the bytes decompressed for an archive and the archives it is stored in.
-pub const MAX_CHAIN: u64 = 2 * 1024 * 1024 * 1024;
 /// Caps the decompressed archives kept for reuse. Archives still in use stay
 /// alive until they are no longer used.
 const MAX_KEPT: u64 = 2 * 1024 * 1024 * 1024;
@@ -51,9 +49,6 @@ const MAX_KEPT_COUNT: usize = if cfg!(test) { 4096 } else { 32 };
 /// checked, so listing them does not open every file. Opening any file still
 /// checks its contents.
 const MAX_IDENTIFIED: usize = 4096;
-/// Bounds [`prepare`] in case kept archives are dropped as soon as they are
-/// decompressed.
-const MAX_ATTEMPTS: usize = 2 * MAX_DEPTH + 2;
 
 /// Size and modification time of a file on disk.
 pub type Stamp = (u64, Option<SystemTime>);
@@ -152,6 +147,25 @@ pub(super) fn needs_prepare(path: PathBuf) -> io::Error {
 pub fn prepare_required(err: &io::Error) -> Option<&Path> {
     let inner = err.get_ref()?.downcast_ref::<PrepareRequired>()?;
     Some(&inner.path)
+}
+
+/// Runs `attempt`, opening the archive it says it needs, until it names no
+/// more. Each archive is prepared at most once, so an archive that stays
+/// unavailable ends the loop instead of being prepared forever.
+fn retry_prepare<T>(
+    mut attempt: impl FnMut() -> io::Result<T>,
+    mut prepare: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<T> {
+    let mut prepared = HashSet::new();
+    loop {
+        match attempt() {
+            Err(err) => match prepare_required(&err) {
+                Some(archive) if prepared.insert(archive.to_path_buf()) => prepare(archive)?,
+                _ => return Err(err),
+            },
+            result => return result,
+        }
+    }
 }
 
 /// An RPF9 archive whose stored table of contents needs processing, opened
@@ -329,19 +343,10 @@ pub fn locate_prepared(path: &Path) -> io::Result<Location> {
 /// [`locate_prepared`] with the executable that may authenticate stored
 /// metadata.
 pub fn locate_prepared_with(path: &Path, access: &Access) -> io::Result<Location> {
-    for _ in 0..MAX_ATTEMPTS {
-        match locate_with(path, access) {
-            Err(err) => match prepare_required(&err) {
-                Some(archive) => {
-                    let archive = archive.to_path_buf();
-                    prepare_with(&archive, access, &Stage::default(), &AtomicBool::new(false))?;
-                }
-                None => return Err(err),
-            },
-            location => return location,
-        }
-    }
-    Err(io::Error::other("the archive could not be opened"))
+    retry_prepare(
+        || locate_with(path, access),
+        |archive| prepare_with(archive, access, &Stage::default(), &AtomicBool::new(false)),
+    )
 }
 
 /// Reads what `path` needs before it can be listed: the archives it continues
@@ -362,14 +367,24 @@ pub fn prepare_with(
     stage: &Stage,
     cancel: &AtomicBool,
 ) -> io::Result<()> {
-    for _ in 0..MAX_ATTEMPTS {
+    prepare_with_seen(path, access, stage, cancel, &mut HashSet::new())
+}
+
+fn prepare_with_seen(
+    path: &Path,
+    access: &Access,
+    stage: &Stage,
+    cancel: &AtomicBool,
+    prepared: &mut HashSet<PathBuf>,
+) -> io::Result<()> {
+    loop {
         let location = match locate_with(path, access) {
             Ok(location) => location,
             Err(err) => match prepare_required(&err) {
                 // Always an archive that `path` continues into.
-                Some(outer) if outer != path => {
+                Some(outer) if outer != path && prepared.insert(outer.to_path_buf()) => {
                     let outer = outer.to_path_buf();
-                    prepare_with(&outer, access, stage, cancel)?;
+                    prepare_with_seen(&outer, access, stage, cancel, prepared)?;
                     continue;
                 }
                 _ => return Err(err),
@@ -389,7 +404,6 @@ pub fn prepare_with(
             Location::Inside(..) | Location::Plain => return Ok(()),
         }
     }
-    Err(io::Error::other("the archive could not be opened"))
 }
 
 /// The shortest leading part of `inner` that names a file.
@@ -664,45 +678,20 @@ pub fn check_size(size: u64, limit: u64) -> io::Result<()> {
 }
 
 /// Opens a file of `parent` that is an archive itself and keeps it.
+///
+/// Navigation has no depth or byte ceiling of its own. A stored archive is a
+/// view of its parent. A decoded one is spooled to anonymous temporary
+/// storage, so its size costs disk rather than memory.
 fn decompress(parent: &Archive, inner: &Path, cancel: &AtomicBool) -> io::Result<()> {
-    decompress_limited(parent, inner, cancel, MAX_READ, MAX_CHAIN)
-}
-
-/// `read_limit` caps the size of the nested archive, also when it is a view,
-/// because opening it scans its contents like those of a copy. `chain_limit`
-/// caps the bytes decompressed along the chain, which a view adds nothing to.
-fn decompress_limited(
-    parent: &Archive,
-    inner: &Path,
-    cancel: &AtomicBool,
-    read_limit: u64,
-    chain_limit: u64,
-) -> io::Result<()> {
     let path = parent.path.join(inner);
-    if parent.depth >= MAX_DEPTH {
-        return Err(io::Error::other(format!(
-            "{} is nested too deeply: at most {MAX_DEPTH} archives inside each other can be opened",
-            file_name(&path)
-        )));
-    }
     let mut dependencies = parent.dependencies.clone();
     if parent.format == Format::Rpf9 {
         dependencies.extend(rpf::dependencies(parent, inner)?);
     }
-    if let Some(source) = stored_view(parent, inner, read_limit, cancel)? {
+    if let Some(source) = stored_view(parent, inner, cancel)? {
         return keep_identified(parent, path, source, 0, dependencies);
     }
     let len = file_len(parent, inner)?;
-    check_size(len, read_limit)?;
-    let room = chain_limit.saturating_sub(parent.decompressed);
-    if len > room {
-        return Err(io::Error::other(format!(
-            "{} cannot be opened: together with the archives it is stored in, it would \
-             decompress to more than {}",
-            file_name(&path),
-            format_size(chain_limit)
-        )));
-    }
     let mut temp = tempfile::tempfile()?;
     {
         let mut out = Cancellable {
@@ -710,7 +699,7 @@ fn decompress_limited(
             cancel,
         };
         // The declared size may be wrong, so the copy is capped as well.
-        copy_cancellable(parent, inner, &mut out, len.min(read_limit), cancel)
+        copy_cancellable(parent, inner, &mut out, len, cancel)
             .and_then(|_| out.flush())
             .map_err(
                 |err| match err.get_ref().is_some_and(|e| e.is::<Cancelled>()) {
@@ -724,31 +713,19 @@ fn decompress_limited(
     keep_identified(parent, path, source, decompressed, dependencies)
 }
 
-/// A file of `parent` stored as it is, as a view of the parent's source,
-/// within `read_limit`. ZIP files are checked against their CRC-32 first;
-/// RPF9 records no checksum. Other files have to be decoded, which a view
-/// must not stand in for.
-fn stored_view(
-    parent: &Archive,
-    inner: &Path,
-    read_limit: u64,
-    cancel: &AtomicBool,
-) -> io::Result<Option<Source>> {
+/// A file of `parent` stored as it is, as a view of the parent's source.
+/// ZIP files are checked against their CRC-32 first; RPF9 records no
+/// checksum. Other files have to be decoded, which a view must not stand in
+/// for.
+fn stored_view(parent: &Archive, inner: &Path, cancel: &AtomicBool) -> io::Result<Option<Source>> {
     match parent.format {
         Format::Zip => {
             let Some(stored) = zip::stored_file(parent, inner)? else {
                 return Ok(None);
             };
-            check_size(stored.source.len(), read_limit)?;
             stored.verify(cancel).map(Some)
         }
-        Format::Rpf9 => {
-            let Some(source) = rpf::raw_source(parent, inner)? else {
-                return Ok(None);
-            };
-            check_size(source.len(), read_limit)?;
-            Ok(Some(source))
-        }
+        Format::Rpf9 => rpf::raw_source(parent, inner),
     }
 }
 
@@ -942,38 +919,30 @@ fn export_to_within(
     limit: u64,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
-    for _ in 0..MAX_ATTEMPTS {
-        let location = match locate_with(path, access) {
-            Ok(location) => location,
-            Err(err) => match prepare_required(&err) {
-                Some(archive) => {
-                    let archive = archive.to_path_buf();
-                    prepare_with(&archive, access, &Stage::default(), cancel)?;
-                    continue;
+    retry_prepare(
+        || {
+            let location = locate_with(path, access)?;
+            let mut counting = Counting { out, written: 0 };
+            match location {
+                Location::Inside(archive, inner) => {
+                    copy_cancellable(&archive, &inner, &mut counting, limit, cancel)?;
                 }
-                None => return Err(err),
-            },
-        };
-        let mut counting = Counting { out, written: 0 };
-        match location {
-            Location::Inside(archive, inner) => {
-                copy_cancellable(&archive, &inner, &mut counting, limit, cancel)?;
+                // A file that is itself an archive: its own bytes, not its contents.
+                Location::Archive(archive) => {
+                    check_size(archive.source.len(), limit)?;
+                    let mut source = archive.source.clone();
+                    source.seek(SeekFrom::Start(0))?;
+                    copy_reader(&mut source, &mut counting, cancel)?;
+                }
+                Location::Plain => {
+                    let mut file = File::open(path)?;
+                    copy_reader(&mut file, &mut counting, cancel)?;
+                }
             }
-            // A file that is itself an archive: its own bytes, not its contents.
-            Location::Archive(archive) => {
-                check_size(archive.source.len(), limit)?;
-                let mut source = archive.source.clone();
-                source.seek(SeekFrom::Start(0))?;
-                copy_reader(&mut source, &mut counting, cancel)?;
-            }
-            Location::Plain => {
-                let mut file = File::open(path)?;
-                copy_reader(&mut file, &mut counting, cancel)?;
-            }
-        }
-        return Ok(counting.written);
-    }
-    Err(io::Error::other("the archive could not be opened"))
+            Ok(counting.written)
+        },
+        |archive| prepare_with(archive, access, &Stage::default(), cancel),
+    )
 }
 
 /// Copies all of `reader` into `out`, stopping with
@@ -1000,26 +969,22 @@ pub(crate) mod tests {
     use crate::files::toc::tests::{native_rpf, spec};
     use crate::files::zip::tests::{zip_bytes, zip_bytes_with};
     use ::zip::CompressionMethod;
+    use ::zip::write::SimpleFileOptions;
+    use std::io::Read;
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
-    }
-
-    fn open(path: &Path) {
-        prepare(path, &AtomicBool::new(false)).unwrap();
     }
 
     /// Lists `path`, opening the archives it needs first, as the explorer does.
     /// What was opened may be evicted before the listing, so it is opened
     /// again then.
     fn list_opened(path: &Path) -> Vec<Entry> {
-        for _ in 0..MAX_ATTEMPTS {
-            match files::list(path) {
-                Err(err) if prepare_required(&err).is_some() => open(path),
-                result => return result.unwrap(),
-            }
-        }
-        panic!("{} could not be listed", path.display());
+        retry_prepare(
+            || files::list(path),
+            |_| prepare(path, &AtomicBool::new(false)),
+        )
+        .unwrap()
     }
 
     fn identified(path: &Path) -> Identified {
@@ -1311,7 +1276,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn views_are_capped_in_size_but_decompress_nothing() {
+    fn stored_views_decompress_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let outer = stored_outer(temp.path(), |_, _| {});
         let Location::Inside(parent, name) = locate(&outer.join("inner.zip")).unwrap() else {
@@ -1319,15 +1284,15 @@ pub(crate) mod tests {
         };
         let cancel = AtomicBool::new(false);
         let len = file_len(&parent, &name).unwrap();
-        let err = decompress_limited(&parent, &name, &cancel, len - 1, MAX_CHAIN).unwrap_err();
-        assert!(err.to_string().contains("too large"), "{err}");
         assert!(prepare_required(&files::list(&outer.join("inner.zip")).unwrap_err()).is_some());
-        // No decompression budget is needed for a view.
-        decompress_limited(&parent, &name, &cancel, len, 0).unwrap();
+        decompress(&parent, &name, &cancel).unwrap();
         let Location::Archive(nested) = locate(&outer.join("inner.zip")).unwrap() else {
             panic!("expected the kept archive");
         };
-        assert_eq!((nested.decompressed, nested.source.len()), (0, len));
+        assert_eq!(
+            (nested.depth, nested.decompressed, nested.source.len()),
+            (2, 0, len)
+        );
     }
 
     #[test]
@@ -1407,27 +1372,29 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn nesting_is_limited_in_depth() {
+    fn deeply_nested_archives_open_at_every_depth() {
         let temp = tempfile::tempdir().unwrap();
+        const LEVELS: usize = 16;
         let mut bytes = zip_bytes(&[("leaf.txt", b"x")]);
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..LEVELS {
             bytes = zip_bytes(&[("n.zip", &bytes)]);
         }
         let mut path = temp.path().join("deep.zip");
         fs::write(&path, bytes).unwrap();
-        for _ in 1..MAX_DEPTH {
+        for level in 0..LEVELS {
             path = path.join("n.zip");
-            assert_eq!(names(&list_opened(&path)), ["n.zip"]);
+            let entries = list_opened(&path);
+            if level + 1 == LEVELS {
+                assert_eq!(names(&entries), ["leaf.txt"], "level {level}");
+            } else {
+                assert_eq!(names(&entries), ["n.zip"], "level {level}");
+            }
         }
-        let too_deep = path.join("n.zip");
-        let err = prepare(&too_deep, &AtomicBool::new(false)).unwrap_err();
-        assert!(err.to_string().contains("nested too deeply"), "{err}");
-        // Its bytes can still be inspected.
-        assert!(files::open_binary(&too_deep).is_ok());
+        assert_eq!(files::read(&path.join("leaf.txt")).unwrap(), b"x");
     }
 
     #[test]
-    fn decompression_is_limited_across_the_chain() {
+    fn transformed_nested_archives_are_spooled_and_reused() {
         let temp = tempfile::tempdir().unwrap();
         let inner = zip_bytes(&[("zeros.bin", &[0; 10_000])]);
         let outer = temp.path().join("outer.zip");
@@ -1436,15 +1403,64 @@ pub(crate) mod tests {
             panic!("expected a file inside the archive");
         };
         let cancel = AtomicBool::new(false);
-        let len = inner.len() as u64;
-        let err = decompress_limited(&parent, &name, &cancel, MAX_READ, len - 1).unwrap_err();
-        assert!(err.to_string().contains("decompress to more than"), "{err}");
-        decompress_limited(&parent, &name, &cancel, MAX_READ, len).unwrap();
+        decompress(&parent, &name, &cancel).unwrap();
         let Location::Archive(nested) = locate(&outer.join("inner.zip")).unwrap() else {
             panic!("expected the kept archive");
         };
-        assert_eq!(nested.depth, 2);
-        assert_eq!(nested.decompressed, len);
+        assert_eq!((nested.depth, nested.decompressed), (2, inner.len() as u64));
+        let mut source = nested.source.clone();
+        assert_eq!(
+            lforge_binary::read_at(&mut source, 0, inner.len()).unwrap(),
+            inner
+        );
+        // The same preparation reuses the spooled copy.
+        let before = nested.source.len();
+        prepare(&outer.join("inner.zip"), &cancel).unwrap();
+        let Location::Archive(again) = locate(&outer.join("inner.zip")).unwrap() else {
+            panic!("expected the kept archive");
+        };
+        assert_eq!((again.source.len(), again.decompressed), (before, before));
+    }
+
+    #[test]
+    #[ignore = "writes and spools a decoded nested archive larger than 512 MiB"]
+    fn navigation_spools_a_decoded_nested_archive_above_the_former_read_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let size = MAX_READ + 1;
+        let inner_path = temp.path().join("inner.zip");
+        {
+            let file = File::create(&inner_path).unwrap();
+            let mut zip = ::zip::ZipWriter::new(BufWriter::new(file));
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("zeros.bin", options).unwrap();
+            io::copy(&mut io::repeat(0).take(size), &mut zip).unwrap();
+            zip.finish().unwrap();
+        }
+        let inner_len = fs::metadata(&inner_path).unwrap().len();
+        assert!(inner_len > MAX_READ);
+
+        // The outer archive compresses the inner one, so opening it needs a
+        // decoded copy rather than a view.
+        let outer = temp.path().join("outer.zip");
+        {
+            let file = File::create(&outer).unwrap();
+            let mut zip = ::zip::ZipWriter::new(BufWriter::new(file));
+            let options =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("inner.zip", options).unwrap();
+            io::copy(&mut File::open(&inner_path).unwrap(), &mut zip).unwrap();
+            zip.finish().unwrap();
+        }
+        assert!(fs::metadata(&outer).unwrap().len() < MAX_READ);
+
+        let nested_path = outer.join("inner.zip");
+        prepare(&nested_path, &AtomicBool::new(false)).unwrap();
+        let Location::Archive(nested) = locate(&nested_path).unwrap() else {
+            panic!("expected the kept archive");
+        };
+        assert_eq!((nested.depth, nested.source.len()), (2, inner_len));
+        assert_eq!(names(&list_opened(&nested_path)), ["zeros.bin"]);
     }
 
     #[test]
