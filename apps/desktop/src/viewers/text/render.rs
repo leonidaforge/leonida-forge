@@ -535,8 +535,8 @@ impl TextViewer {
                 });
                 ui::centered_message("Opening…", detail)
             }
-            State::Failed(err) => {
-                ui::centered_message("This file cannot be opened as text.", Some(err.clone()))
+            State::Failed(failure) => {
+                ui::centered_message(failure.title(), Some(failure.reason().to_string()))
             }
             State::Ready(open) if open.document.line_count() == 0 => {
                 ui::centered_message("This file is empty.", None)
