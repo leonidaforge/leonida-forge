@@ -38,8 +38,6 @@ use lforge_rage9::rds5::{self, Container, DescriptorRange, Limits};
 pub const MAX_EDGE: u32 = 16 * 1024;
 /// The largest pixel count a decoded texture may have.
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
-/// The cumulative decoded bytes one texture may produce.
-const MAX_TEXTURE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -377,49 +375,54 @@ impl Store {
         let end = offset
             .checked_add(len)
             .ok_or_else(|| Error::Invalid("the level range overflows".into()))?;
-        if end > MAX_TEXTURE_BYTES {
-            return Err(Error::Invalid(format!(
-                "level {level} needs {end} bytes, more than the {MAX_TEXTURE_BYTES}-byte decode limit"
-            )));
-        }
+        let codec = info
+            .format
+            .codec
+            .ok_or_else(|| Error::Unsupported("the pixel format is not supported".into()))?;
         let mut container = self.container.clone();
         container.decoded_total = 0;
         let mut source = self.source.clone();
-        let mut bytes = Vec::with_capacity(end as usize);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::try_from(len).unwrap_or(usize::MAX))
+            .map_err(|err| {
+                Error::Invalid(format!(
+                    "cannot hold level {level}'s {len} bytes in memory: {err}"
+                ))
+            })?;
+        // The reconstruction streams the whole descriptor. Only the requested
+        // level is kept, so peak memory is the level, not its offset.
+        let mut position = 0u64;
         rds5::reconstruct_texture(
             &mut source,
             &mut container,
             index,
-            &Limits {
-                max_total_len: MAX_TEXTURE_BYTES,
-                ..Limits::default()
-            },
+            &Limits::default(),
             cancel,
             |chunk| {
-                let remaining = end.saturating_sub(bytes.len() as u64);
-                let take = remaining.min(chunk.len() as u64) as usize;
-                bytes.extend_from_slice(&chunk[..take]);
+                let start = position;
+                position += chunk.len() as u64;
+                let from = start.max(offset);
+                let to = position.min(end);
+                if from < to {
+                    bytes.extend_from_slice(&chunk[(from - start) as usize..(to - start) as usize]);
+                }
                 Ok(())
             },
         )?;
-        if (bytes.len() as u64) < end {
+        if (bytes.len() as u64) < len {
             return Err(Error::Invalid(format!(
                 "the range holds {} bytes, less than level {level}'s bytes {offset:#x}..{end:#x}",
                 bytes.len()
             )));
         }
-        let start = offset as usize;
-        let codec = info
-            .format
-            .codec
-            .ok_or_else(|| Error::Unsupported("the pixel format is not supported".into()))?;
         let swizzle = rds5_swizzle(info.tile_mode).ok_or_else(|| {
             Error::Unsupported(format!("tile mode {} is not decoded", info.tile_mode))
         })?;
         let swizzled = true;
         let data = swizzle::deswizzle(
             swizzle,
-            &bytes[start..start + len as usize],
+            &bytes[..len as usize],
             level_info.width,
             level_info.height,
             codec,
