@@ -132,13 +132,11 @@ so a pose cannot outlive the member it belongs to.
 The desktop harnesses are ignored by default. Run the first with `LF_DEFORM_CASES`
 naming a case list, `LF_TEST_GAME_ROOT`, `LF_TEST_EXECUTABLE` and optionally
 `LF_DEFORM_OUT`. Run the second with `LF_PATH_CASES` naming a list of row chains
-and the same two installation variables; it reports the paths and identities that
-`docs/manual-acceptance.md` quotes.
+and the same two installation variables; it prints the canonical path and identity of each row chain.
 
 A resource is named by its canonical path, which is what the window shows: the
 root file name, then the stored entry name of each archive on the chain,
-separated by `!`. `docs/manual-acceptance.md` lists the path and the row chain of
-every resource used for hand acceptance.
+separated by `!`.
 
 ## Consumer example
 

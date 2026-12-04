@@ -374,8 +374,6 @@ Automated checks and the manual script live beside this page:
 - The ignored tests in `apps/desktop/src/files/animation.rs` run the decoder, the
   session and the skinning path on real resources. They print the numbers this
   page quotes.
-- [manual-acceptance.md](manual-acceptance.md) lists the resources and the
-  expected results for a hand check.
 
 ### Verified reference records
 
