@@ -119,6 +119,11 @@ explicit scope, not a hidden ceiling, and it counts archive entries entered
 from the selected archive. `--limit`, `--offset` and inspection samples bound
 only what is reported; they never change `traversal_complete`.
 
+The desktop explorer follows the same complete-tree default. It opens nested
+archives to any depth, holds a stored one as a view of its parent and spools a
+decoded one to anonymous temporary storage. The file-read and materialization
+budgets apply to reading an entry, not to navigating into an archive.
+
 A branch that cannot be read is listed in `skipped`, and a report-limit stop is
 reported separately. Aliased or repeated archive rows keep their own canonical
 paths; traversal does not deduplicate by payload hash or byte identity. The
