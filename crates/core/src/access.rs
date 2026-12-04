@@ -501,16 +501,27 @@ pub enum RawState {
 
 /// What a walk may spend on nested archives.
 ///
-/// The default is no byte budget. Callers that investigate with an explicit
-/// budget keep one; the archive commands do not invent one.
-#[derive(Debug, Clone, Copy, Default)]
+/// The default is no practical byte budget. `u64::MAX` is the representation
+/// bound of the counter, not a policy ceiling; callers may still pass a smaller
+/// explicit budget.
+#[derive(Debug, Clone, Copy)]
 pub struct NestedLimits {
-    /// The largest archive one row may store, when the caller sets a budget.
-    pub max_nested_bytes: Option<u64>,
-    /// The most spooled bytes one run may borrow, when the caller sets one.
-    pub max_spool_bytes: Option<u64>,
+    /// The largest archive one row may store.
+    pub max_nested_bytes: u64,
+    /// The most spooled bytes one run may borrow.
+    pub max_spool_bytes: u64,
     /// The bytes this run has spooled so far.
     pub spooled: u64,
+}
+
+impl Default for NestedLimits {
+    fn default() -> Self {
+        Self {
+            max_nested_bytes: u64::MAX,
+            max_spool_bytes: u64::MAX,
+            spooled: 0,
+        }
+    }
 }
 
 /// Why an entry that should hold an archive could not be opened as one.
@@ -606,16 +617,13 @@ pub fn nested_source(
         .payload(&opened.source, alternates)
         .map_err(|err| failed(format!("row {}: {err}", entry.row)))?;
     let size = payload.len();
-    if limits.max_nested_bytes.is_some_and(|limit| size > limit) {
+    if size > limits.max_nested_bytes {
         return Err(failed(format!(
             "row {} stores an archive of {size} bytes, over the nested-archive limit",
             entry.row
         )));
     }
-    if limits
-        .max_spool_bytes
-        .is_some_and(|limit| limits.spooled.saturating_add(size) > limit)
-    {
+    if limits.spooled.saturating_add(size) > limits.max_spool_bytes {
         return Err(NestedError::SpoolBudget { size });
     }
     let source = spool_payload(&mut payload, cancel, size)
@@ -1208,7 +1216,7 @@ impl Archive {
         &self,
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
-        max_bytes: Option<u64>,
+        max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<WrittenContent, String> {
         let native = &entry.native;
@@ -1227,14 +1235,23 @@ impl Archive {
             },
             Err(err) => return Err(err.to_string()),
         };
-        if max_bytes.is_some_and(|limit| payload.len() > limit) {
+        if payload.len() > max_bytes {
             return Err(format!(
-                "the entry holds {} bytes, more than the {} byte output limit",
-                payload.len(),
-                max_bytes.unwrap_or_default()
+                "the entry holds {} bytes, more than the {max_bytes} byte output limit",
+                payload.len()
             ));
         }
         copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent { bytes })
+    }
+
+    /// Writes the complete decoded entry, with no caller byte budget.
+    pub fn write_entry_unbounded(
+        &self,
+        entry: &ArchiveEntry,
+        writer: &mut dyn Write,
+        cancel: &AtomicBool,
+    ) -> Result<WrittenContent, String> {
+        self.write_entry(entry, writer, u64::MAX, cancel)
     }
 
     /// Writes the entry's bytes as stored, when the storage keeps them
@@ -1245,18 +1262,17 @@ impl Archive {
         &self,
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
-        max_bytes: Option<u64>,
+        max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
         let native = &entry.native;
         let view = native
             .raw_source(&self.source, self.alternates.sources())
             .map_err(|err| err.to_string())?;
-        if max_bytes.is_some_and(|limit| view.len() > limit) {
+        if view.len() > max_bytes {
             return Err(format!(
-                "the entry stores {} bytes, more than the {} byte output limit",
-                view.len(),
-                max_bytes.unwrap_or_default()
+                "the entry stores {} bytes, more than the {max_bytes} byte output limit",
+                view.len()
             ));
         }
         let mut reader = view;
@@ -1278,6 +1294,16 @@ impl Archive {
             written += read as u64;
         }
         Ok(written)
+    }
+
+    /// Writes the complete stored entry, with no caller byte budget.
+    pub fn write_raw_unbounded(
+        &self,
+        entry: &ArchiveEntry,
+        writer: &mut dyn Write,
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        self.write_raw(entry, writer, u64::MAX, cancel)
     }
 
     /// Opens an entry that holds another archive. The child archive reads its

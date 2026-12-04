@@ -571,8 +571,8 @@ impl Engine<'_> {
         selector: &str,
     ) -> Result<Opened, String> {
         let limits = native::NestedLimits {
-            max_nested_bytes: Some(self.options.limits.max_nested_bytes),
-            max_spool_bytes: Some(self.options.limits.max_spool_bytes),
+            max_nested_bytes: self.options.limits.max_nested_bytes,
+            max_spool_bytes: self.options.limits.max_spool_bytes,
             spooled: self.spooled,
         };
         match native::open_nested(

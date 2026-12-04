@@ -911,10 +911,10 @@ fn inspect_entry(
         .map_err(|err| err.to_string())?;
     file.set_len(0).map_err(|err| err.to_string())?;
     let written = if raw {
-        archive.write_raw(entry, file, Some(MAX_INSPECT), &cancel)?
+        archive.write_raw(entry, file, MAX_INSPECT, &cancel)?
     } else {
         archive
-            .write_entry(entry, file, Some(MAX_INSPECT), &cancel)?
+            .write_entry(entry, file, MAX_INSPECT, &cancel)?
             .bytes
     };
     file.seek(SeekFrom::Start(0))
@@ -1506,10 +1506,10 @@ fn extract_entries(
                 let cancel = AtomicBool::new(false);
                 let written = output::write_file(&destination, overwrite, |writer| {
                     if raw {
-                        archive.write_raw(&entry, writer, None, &cancel)
+                        archive.write_raw_unbounded(&entry, writer, &cancel)
                     } else {
                         archive
-                            .write_entry(&entry, writer, None, &cancel)
+                            .write_entry_unbounded(&entry, writer, &cancel)
                             .map(|content| content.bytes)
                     }
                 });
