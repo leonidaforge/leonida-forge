@@ -814,7 +814,7 @@ fn traversal_text_names_the_count_each_command_uses() {
 }
 
 #[test]
-fn traversal_limit_is_independent_from_output_completeness() {
+fn traversal_is_complete_past_the_former_nested_archive_cap() {
     let temp = tempfile::tempdir().unwrap();
     let mut leaf = spec(&rbf0(12));
     leaf.type_id = 1;
@@ -833,10 +833,10 @@ fn traversal_limit_is_independent_from_output_completeness() {
         "5",
         "--json",
     ]));
-    assert_eq!(document["total"], 8193);
-    assert_eq!(document["nested_archives"], 4096);
-    assert_eq!(document["traversal_complete"], false);
-    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["total"], 8194);
+    assert_eq!(document["nested_archives"], 4097);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
     assert_eq!(document["output_complete"], false);
 
     let document = json(&lforge(&[
@@ -850,10 +850,11 @@ fn traversal_limit_is_independent_from_output_completeness() {
         "100000",
         "--json",
     ]));
-    assert_eq!(document["returned"], 8193);
-    assert_eq!(document["traversal_complete"], false);
-    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["returned"], 8194);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
     assert_eq!(document["output_complete"], true);
+    assert_eq!(document["entries"][8193]["depth"], 1);
 
     let text = lforge(&[
         "archive",
@@ -868,7 +869,7 @@ fn traversal_limit_is_independent_from_output_completeness() {
     assert!(text.status.success(), "{}", stderr(&text));
     assert!(
         String::from_utf8_lossy(&text.stdout)
-            .contains("traversal:   incomplete (a traversal limit was reached)")
+            .contains("traversal:   complete (4097 nested archives opened)")
     );
 
     let document = json(&lforge(&[
@@ -884,10 +885,10 @@ fn traversal_limit_is_independent_from_output_completeness() {
         "5",
         "--json",
     ]));
-    assert_eq!(document["archives"], 4097);
-    assert_eq!(document["matched"], 4096);
-    assert_eq!(document["traversal_complete"], false);
-    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["archives"], 4098);
+    assert_eq!(document["matched"], 4097);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
     assert_eq!(document["output_complete"], false);
 
     let document = json(&lforge(&[
@@ -903,8 +904,47 @@ fn traversal_limit_is_independent_from_output_completeness() {
         "100000",
         "--json",
     ]));
-    assert_eq!(document["returned"], 4096);
-    assert_eq!(document["traversal_complete"], false);
-    assert_eq!(document["traversal_limit_reached"], true);
+    assert_eq!(document["returned"], 4097);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
     assert_eq!(document["output_complete"], true);
+}
+
+#[test]
+fn recursive_traversal_defaults_to_every_depth() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut leaf = spec(&rbf0(21));
+    leaf.type_id = 1;
+    let mut bytes = assemble(&[leaf], &[]);
+    for _ in 0..11 {
+        bytes = rpf9(&[bytes]);
+    }
+    let path = write(temp.path(), "deep.rpf", &bytes);
+
+    let document = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--json",
+    ]));
+    assert_eq!(document["total"], 12);
+    assert_eq!(document["nested_archives"], 11);
+    assert_eq!(document["traversal_complete"], true);
+    assert_eq!(document["traversal_limit_reached"], false);
+    assert_eq!(document["entries"][11]["depth"], 11);
+
+    let bounded = json(&lforge(&[
+        "archive",
+        "ls",
+        path.to_str().unwrap(),
+        "--recursive",
+        "--depth",
+        "4",
+        "--json",
+    ]));
+    assert_eq!(bounded["total"], 5);
+    assert_eq!(bounded["nested_archives"], 4);
+    assert_eq!(bounded["traversal_complete"], true);
+    assert_eq!(bounded["entries"][4]["depth"], 4);
 }

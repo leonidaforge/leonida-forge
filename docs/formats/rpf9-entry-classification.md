@@ -95,18 +95,34 @@ entry. They are separate investigations with separate checkpoints, because a
 metadata checkpoint must never stand in for a payload one.
 
 ```sh
-lforge archive census <root>.rpf --executable <executable> --recursive \
-    --samples 3 --max-depth 8 --max-archives 4096 --max-entries 2000000 \
-    --max-nested-bytes 268435456 --max-spool-bytes 4294967296 --metadata-only
+lforge debug archive census <root>.rpf --exe <executable> --recursive \
+    --samples 3 --metadata-only
 ```
 
-The payload pass is the same command without `--metadata-only`, with larger
-bounds for the nested archives a payload read opens.
+The payload pass is the same command without `--metadata-only`. The census
+enters archives at any depth by default. Its `--max-depth`, `--max-archives`,
+`--max-entries`, `--max-nested-bytes` and `--max-spool-bytes` options are
+explicit investigation budgets; omitting them does not stop at a fixed count,
+depth or nested payload size.
 
 Each root has its own journal: one line per completed archive, written and
 synced before the run moves on. A line is keyed by a SHA-256 over the schema, the
 rule set, the registry build, the scan mode, every limit, the scanner digest and
-the root's size, modification time and end digests. A line cut short by an
+the root's size, modification time and end digests.
+
+## Recursive archive traversal
+
+`archive ls`, `archive search`, `archive inspect` and `archive extract` follow
+the native table of contents into archives stored in archive entries. With
+`--recursive`, the default is the complete reachable tree. `--depth N` is an
+explicit scope, not a hidden ceiling, and it counts archive entries entered
+from the selected archive. `--limit`, `--offset` and inspection samples bound
+only what is reported; they never change `traversal_complete`.
+
+A branch that cannot be read is listed in `skipped`, and a report-limit stop is
+reported separately. Aliased or repeated archive rows keep their own canonical
+paths; traversal does not deduplicate by payload hash or byte identity. The
+native table of contents remains the only source of entries. A line cut short by an
 interruption is repaired at the next append, and a root interrupted at archive
 `N` resumes at archive `N`. A summary is written beside its target and renamed
 into place only after its own write finished. A stopped or failed census still

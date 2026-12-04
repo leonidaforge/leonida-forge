@@ -33,12 +33,8 @@ const INSPECT_SCHEMA: &str = "leonida-forge.archive-inspect/4";
 /// The schema of an `archive extract` report.
 const EXTRACT_SCHEMA: &str = "leonida-forge.archive-extract/3";
 
-/// The largest payload one extraction writes.
-const MAX_OUTPUT: u64 = output::MAX_OUTPUT;
 /// The largest payload one inspection decodes.
 const MAX_INSPECT: u64 = 512 * 1024 * 1024;
-/// The most nested archives one traversal opens.
-const MAX_NESTED_ARCHIVES: usize = 4096;
 
 /// The options the whole archive group shares.
 ///
@@ -75,9 +71,10 @@ pub enum Command {
         /// Enter archives stored in the selection and list their entries too
         #[arg(long)]
         recursive: bool,
-        /// The deepest archive level a recursive listing enters
-        #[arg(long, default_value_t = 8)]
-        depth: usize,
+        /// The deepest archive level a recursive listing enters. Omit to enter
+        /// every nested archive
+        #[arg(long)]
+        depth: Option<usize>,
         /// The first entry to show
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -117,9 +114,10 @@ pub enum Command {
         /// Enter archives stored inside an archive and search their entries too
         #[arg(long)]
         recursive: bool,
-        /// The deepest archive level a recursive search enters
-        #[arg(long, default_value_t = 8)]
-        depth: usize,
+        /// The deepest archive level a recursive search enters. Omit to enter
+        /// every nested archive
+        #[arg(long)]
+        depth: Option<usize>,
         /// The first match to show
         #[arg(long, default_value_t = 0)]
         offset: usize,
@@ -149,9 +147,10 @@ pub enum Command {
         /// Inspect the selection's entries, entering archives stored in it
         #[arg(long)]
         recursive: bool,
-        /// The deepest archive level a recursive inspection enters
-        #[arg(long, default_value_t = 8)]
-        depth: usize,
+        /// The deepest archive level a recursive inspection enters. Omit to
+        /// enter every nested archive
+        #[arg(long)]
+        depth: Option<usize>,
         /// The most entries a recursive inspection reports; 0 reports every one
         #[arg(long, default_value_t = 100)]
         limit: usize,
@@ -170,9 +169,10 @@ pub enum Command {
         /// Enter archives stored in the selection and extract their entries too
         #[arg(long)]
         recursive: bool,
-        /// The deepest archive level a recursive extraction enters
-        #[arg(long, default_value_t = 8)]
-        depth: usize,
+        /// The deepest archive level a recursive extraction enters. Omit to
+        /// enter every nested archive
+        #[arg(long)]
+        depth: Option<usize>,
         /// Replace an existing file instead of refusing to write it
         #[arg(long)]
         overwrite: bool,
@@ -404,7 +404,7 @@ fn ls(
     names: &[PathBuf],
     text: &str,
     recursive: bool,
-    depth: usize,
+    depth: Option<usize>,
     offset: usize,
     limit: Option<usize>,
     json: bool,
@@ -434,8 +434,11 @@ fn ls(
         names,
         &archive,
         entries,
-        0,
-        if recursive { depth } else { 0 },
+        if recursive {
+            depth.unwrap_or(usize::MAX)
+        } else {
+            0
+        },
         &mut limits,
         &mut traversal,
     );
@@ -539,25 +542,62 @@ fn opened_archives(count: usize, nested: bool) -> String {
     format!("{count} {noun}{plural}")
 }
 
+/// An archive on the traversal stack: the caller's root or an opened child.
+enum WalkArchive<'a> {
+    Root(&'a Archive),
+    Child(Box<Archive>),
+}
+
+impl WalkArchive<'_> {
+    fn get(&self) -> &Archive {
+        match self {
+            Self::Root(archive) => archive,
+            Self::Child(archive) => archive,
+        }
+    }
+}
+
+struct DescendFrame<'a> {
+    archive: WalkArchive<'a>,
+    entries: Vec<ArchiveEntry>,
+    next: usize,
+    depth: usize,
+    depth_left: usize,
+}
+
 /// Appends `entries` to `traversal`, then enters the archives among them when
-/// `depth_left` allows it. One archive that cannot be entered never changes
-/// the access mode of another.
+/// `depth_left` allows it. The explicit stack keeps a deep tree from growing
+/// the call stack, and an archive that cannot be entered never changes the
+/// access mode of another.
 #[allow(clippy::too_many_arguments)]
 fn descend(
     context: &Context,
     names: &[PathBuf],
     archive: &Archive,
     entries: Vec<ArchiveEntry>,
-    depth: usize,
     depth_left: usize,
     limits: &mut NestedLimits,
     traversal: &mut Traversal,
 ) {
-    for entry in entries {
+    let mut stack = vec![DescendFrame {
+        archive: WalkArchive::Root(archive),
+        entries,
+        next: 0,
+        depth: 0,
+        depth_left,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(entry) = frame.entries.get(frame.next).cloned() else {
+            stack.pop();
+            continue;
+        };
+        frame.next += 1;
+        let archive = frame.archive.get();
         let path = archive.entry_path(&entry);
-        let enterable = depth_left > 0 && entry.is_archive_type();
+        let depth = frame.depth;
+        let enterable = frame.depth_left > 0 && entry.is_archive_type();
         traversal.rows.push(Row {
-            path,
+            path: path.clone(),
             entry: entry.clone(),
             depth,
             archive: archive.path.archive_display(),
@@ -565,13 +605,9 @@ fn descend(
         if !enterable {
             continue;
         }
-        if traversal.opened >= MAX_NESTED_ARCHIVES {
-            traversal.truncated = true;
-            continue;
-        }
         match context.open_child(archive, &entry, *limits) {
             Ok((child, spent)) => {
-                limits.spooled += spent;
+                limits.spooled = limits.spooled.saturating_add(spent);
                 traversal.opened += 1;
                 let child_entries = match context.tables(child.origin(), names) {
                     Ok(tables) => child.entries(&tables),
@@ -582,21 +618,18 @@ fn descend(
                         continue;
                     }
                 };
-                descend(
-                    context,
-                    names,
-                    &child,
-                    child_entries,
-                    depth + 1,
-                    depth_left - 1,
-                    limits,
-                    traversal,
-                );
+                let depth_left = frame.depth_left - 1;
+                stack.push(DescendFrame {
+                    archive: WalkArchive::Child(Box::new(child)),
+                    entries: child_entries,
+                    next: 0,
+                    depth: depth + 1,
+                    depth_left,
+                });
             }
-            Err(reason) => traversal.skipped.push(format!(
-                "{}: {reason}",
-                archive.entry_path(&entry).display()
-            )),
+            Err(reason) => traversal
+                .skipped
+                .push(format!("{}: {reason}", path.display())),
         }
     }
 }
@@ -680,7 +713,7 @@ fn search(
     target: &std::path::Path,
     filters: &Filters,
     recursive: bool,
-    depth: usize,
+    depth: Option<usize>,
     offset: usize,
     limit: usize,
     json: bool,
@@ -692,14 +725,8 @@ fn search(
             target.display()
         )));
     }
-    let (archives, walk_truncated) = access::collect_archives(
-        target,
-        access::ScanLimits {
-            max_depth: 32,
-            max_archives: MAX_NESTED_ARCHIVES,
-        },
-        &cancel,
-    )?;
+    let (archives, walk_truncated) =
+        access::collect_archives(target, access::ScanLimits::unlimited(), &cancel)?;
     let mut rows: Vec<Row> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut truncated = walk_truncated;
@@ -728,8 +755,11 @@ fn search(
             names,
             &archive,
             entries,
-            0,
-            if recursive { depth } else { 0 },
+            if recursive {
+                depth.unwrap_or(usize::MAX)
+            } else {
+                0
+            },
             &mut limits,
             &mut traversal,
         );
@@ -881,10 +911,10 @@ fn inspect_entry(
         .map_err(|err| err.to_string())?;
     file.set_len(0).map_err(|err| err.to_string())?;
     let written = if raw {
-        archive.write_raw(entry, file, MAX_INSPECT, &cancel)?
+        archive.write_raw(entry, file, Some(MAX_INSPECT), &cancel)?
     } else {
         archive
-            .write_entry(entry, file, MAX_INSPECT, &cancel)?
+            .write_entry(entry, file, Some(MAX_INSPECT), &cancel)?
             .bytes
     };
     file.seek(SeekFrom::Start(0))
@@ -927,19 +957,26 @@ impl Inspection {
     }
 }
 
+struct InspectFrame<'a> {
+    archive: WalkArchive<'a>,
+    entries: Vec<ArchiveEntry>,
+    next: usize,
+    depth: usize,
+    depth_left: usize,
+}
+
 /// Inspects `entries`, then the archives among them while `depth_left` allows.
 ///
 /// One archive that cannot be entered never stops the traversal or changes
 /// another archive's access mode, and one entry that cannot be decoded never
-/// hides the entries after it. The budget bounds the work, not the honesty of
-/// the report: a stopped traversal says so.
+/// hides the entries after it. The report budget bounds the work, not the
+/// honesty of the report: a stopped traversal says so.
 #[allow(clippy::too_many_arguments)]
 fn inspect_entries(
     context: &Context,
     names: &[PathBuf],
     archive: &Archive,
     entries: Vec<ArchiveEntry>,
-    depth: usize,
     depth_left: usize,
     limit: usize,
     raw: bool,
@@ -950,31 +987,40 @@ fn inspect_entries(
     limits: &mut NestedLimits,
     inspection: &mut Inspection,
 ) {
-    for entry in entries {
+    let mut stack = vec![InspectFrame {
+        archive: WalkArchive::Root(archive),
+        entries,
+        next: 0,
+        depth: 0,
+        depth_left,
+    }];
+    while let Some(frame) = stack.last_mut() {
         if inspection.rows.len() >= limit {
             inspection.truncated = true;
             return;
         }
+        let Some(entry) = frame.entries.get(frame.next).cloned() else {
+            stack.pop();
+            continue;
+        };
+        frame.next += 1;
+        let archive = frame.archive.get();
         let path = archive.entry_path(&entry);
+        let depth = frame.depth;
         let result = inspect_entry(archive, &entry, raw, sample, blocks, verify, scratch);
         inspection.rows.push(InspectedRow {
-            path,
+            path: path.clone(),
             entry: entry.clone(),
             depth,
             archive: archive.path.archive_display(),
             result,
         });
-        let enterable = depth_left > 0 && entry.is_archive_type();
-        if !enterable {
-            continue;
-        }
-        if inspection.opened >= MAX_NESTED_ARCHIVES {
-            inspection.truncated = true;
+        if frame.depth_left == 0 || !entry.is_archive_type() {
             continue;
         }
         match context.open_child(archive, &entry, *limits) {
             Ok((child, spent)) => {
-                limits.spooled += spent;
+                limits.spooled = limits.spooled.saturating_add(spent);
                 inspection.opened += 1;
                 let child_entries = match context.tables(child.origin(), names) {
                     Ok(tables) => child.entries(&tables),
@@ -985,30 +1031,18 @@ fn inspect_entries(
                         continue;
                     }
                 };
-                inspect_entries(
-                    context,
-                    names,
-                    &child,
-                    child_entries,
-                    depth + 1,
-                    depth_left - 1,
-                    limit,
-                    raw,
-                    sample,
-                    blocks,
-                    verify,
-                    scratch,
-                    limits,
-                    inspection,
-                );
-                if inspection.truncated {
-                    return;
-                }
+                let depth_left = frame.depth_left - 1;
+                stack.push(InspectFrame {
+                    archive: WalkArchive::Child(Box::new(child)),
+                    entries: child_entries,
+                    next: 0,
+                    depth: depth + 1,
+                    depth_left,
+                });
             }
-            Err(reason) => inspection.skipped.push(format!(
-                "{}: {reason}",
-                archive.entry_path(&entry).display()
-            )),
+            Err(reason) => inspection
+                .skipped
+                .push(format!("{}: {reason}", path.display())),
         }
     }
 }
@@ -1023,7 +1057,7 @@ fn inspect(
     blocks: bool,
     verify: bool,
     recursive: bool,
-    depth: usize,
+    depth: Option<usize>,
     limit: usize,
     json: bool,
 ) -> Result<(), CliError> {
@@ -1062,8 +1096,7 @@ fn inspect(
         names,
         &archive,
         selection.entries,
-        0,
-        depth,
+        depth.unwrap_or(usize::MAX),
         limit,
         raw,
         sample,
@@ -1229,7 +1262,7 @@ fn extract(
     paths: &[String],
     output_dir: &std::path::Path,
     recursive: bool,
-    depth: usize,
+    depth: Option<usize>,
     overwrite: bool,
     raw: bool,
     json: bool,
@@ -1264,8 +1297,7 @@ fn extract(
             &selection.archive,
             entries,
             recursive,
-            depth,
-            0,
+            depth.unwrap_or(usize::MAX),
             &mut limits,
             &mut opened,
             &mut target,
@@ -1387,6 +1419,13 @@ impl ExtractReport {
 /// cannot both exist, and the entries are what a recursive extraction asks
 /// for. An archive that cannot be entered is written as its own bytes and
 /// reported as a note.
+struct ExtractFrame<'a> {
+    archive: WalkArchive<'a>,
+    entries: Vec<ArchiveEntry>,
+    next: usize,
+    depth: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_entries(
     context: &Context,
@@ -1395,7 +1434,6 @@ fn extract_entries(
     entries: Vec<ArchiveEntry>,
     recursive: bool,
     depth_limit: usize,
-    depth: usize,
     limits: &mut NestedLimits,
     opened: &mut usize,
     target: &mut Target,
@@ -1403,63 +1441,64 @@ fn extract_entries(
     raw: bool,
     report: &mut ExtractReport,
 ) {
-    for entry in entries {
+    let mut stack = vec![ExtractFrame {
+        archive: WalkArchive::Root(archive),
+        entries,
+        next: 0,
+        depth: 0,
+    }];
+    while let Some(frame) = stack.last_mut() {
+        let Some(entry) = frame.entries.get(frame.next).cloned() else {
+            stack.pop();
+            continue;
+        };
+        frame.next += 1;
+        let archive = frame.archive.get();
         let path = archive.entry_path(&entry);
         let components = path.components();
         let fallback = entry.id.file_label();
+        let depth = frame.depth;
         let enterable = recursive && depth < depth_limit && entry.is_archive_type();
         if enterable {
-            if *opened >= MAX_NESTED_ARCHIVES {
-                report.truncated = true;
-            } else {
-                match context.open_child(archive, &entry, *limits) {
-                    Ok((child, spent)) => {
-                        limits.spooled += spent;
-                        *opened += 1;
-                        let child_entries = match context.tables(child.origin(), names) {
-                            Ok(tables) => child.entries(&tables),
-                            Err(reason) => {
-                                report.fail_at(&child.path.archive_display(), reason);
-                                continue;
-                            }
-                        };
-                        if child_entries.is_empty() {
-                            // An archive with no entry still leaves the
-                            // directory that stands for it.
-                            if let Err(reason) = target.directory_for(&components, &fallback) {
-                                report.fail(&entry, &path.display(), reason);
-                                continue;
-                            }
-                            report.written += 1;
-                            report.entries.push(json!({
-                                "path": path.display(),
-                                "output": target
-                                    .directory_for(&components, &fallback)
-                                    .map(|directory| directory.display().to_string())
-                                    .unwrap_or_default(),
-                                "bytes": 0,
-                                "representation": "directory",
-                            }));
+            match context.open_child(archive, &entry, *limits) {
+                Ok((child, spent)) => {
+                    limits.spooled = limits.spooled.saturating_add(spent);
+                    *opened += 1;
+                    let child_entries = match context.tables(child.origin(), names) {
+                        Ok(tables) => child.entries(&tables),
+                        Err(reason) => {
+                            report.fail_at(&child.path.archive_display(), reason);
+                            continue;
                         }
-                        extract_entries(
-                            context,
-                            names,
-                            &child,
-                            child_entries,
-                            recursive,
-                            depth_limit,
-                            depth + 1,
-                            limits,
-                            opened,
-                            target,
-                            overwrite,
-                            raw,
-                            report,
-                        );
+                    };
+                    if child_entries.is_empty() {
+                        // An archive with no entry still leaves the directory
+                        // that stands for it.
+                        if let Err(reason) = target.directory_for(&components, &fallback) {
+                            report.fail(&entry, &path.display(), reason);
+                            continue;
+                        }
+                        report.written += 1;
+                        report.entries.push(json!({
+                            "path": path.display(),
+                            "output": target
+                                .directory_for(&components, &fallback)
+                                .map(|directory| directory.display().to_string())
+                                .unwrap_or_default(),
+                            "bytes": 0,
+                            "representation": "directory",
+                        }));
                         continue;
                     }
-                    Err(reason) => report.note(&path.display(), reason.to_string()),
+                    stack.push(ExtractFrame {
+                        archive: WalkArchive::Child(Box::new(child)),
+                        entries: child_entries,
+                        next: 0,
+                        depth: depth + 1,
+                    });
+                    continue;
                 }
+                Err(reason) => report.note(&path.display(), reason.to_string()),
             }
         }
         match target.path_for(&components, &fallback) {
@@ -1467,10 +1506,10 @@ fn extract_entries(
                 let cancel = AtomicBool::new(false);
                 let written = output::write_file(&destination, overwrite, |writer| {
                     if raw {
-                        archive.write_raw(&entry, writer, MAX_OUTPUT, &cancel)
+                        archive.write_raw(&entry, writer, None, &cancel)
                     } else {
                         archive
-                            .write_entry(&entry, writer, MAX_OUTPUT, &cancel)
+                            .write_entry(&entry, writer, None, &cancel)
                             .map(|content| content.bytes)
                     }
                 });

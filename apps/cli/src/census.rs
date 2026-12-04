@@ -49,11 +49,11 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_depth: 8,
-            max_archives: 4096,
-            max_entries: 2_000_000,
-            max_nested_bytes: 2 * 1024 * 1024 * 1024,
-            max_spool_bytes: 64 * 1024 * 1024 * 1024,
+            max_depth: usize::MAX,
+            max_archives: u64::MAX,
+            max_entries: u64::MAX,
+            max_nested_bytes: u64::MAX,
+            max_spool_bytes: u64::MAX,
         }
     }
 }
@@ -496,14 +496,7 @@ fn discover(
             name,
         }]);
     }
-    let (files, _) = native::collect_archives(
-        path,
-        native::ScanLimits {
-            max_depth: 32,
-            max_archives: 4096,
-        },
-        cancel,
-    )?;
+    let (files, _) = native::collect_archives(path, native::ScanLimits::unlimited(), cancel)?;
     Ok(files
         .into_iter()
         .map(|file| Root {
@@ -655,7 +648,7 @@ impl Engine<'_> {
         let mut tally = Tally::default();
         let rows: Vec<Entry> = opened.metadata.entries().collect();
         for entry in &rows {
-            if self.entries + tally.entries >= self.options.limits.max_entries {
+            if self.entries.saturating_add(tally.entries) >= self.options.limits.max_entries {
                 self.stop("max_entries");
                 break;
             }
@@ -847,8 +840,8 @@ impl Engine<'_> {
         selector: &str,
     ) -> Result<Opened, String> {
         let limits = native::NestedLimits {
-            max_nested_bytes: self.options.limits.max_nested_bytes,
-            max_spool_bytes: self.options.limits.max_spool_bytes,
+            max_nested_bytes: Some(self.options.limits.max_nested_bytes),
+            max_spool_bytes: Some(self.options.limits.max_spool_bytes),
             spooled: self.spooled,
         };
         match native::open_nested(

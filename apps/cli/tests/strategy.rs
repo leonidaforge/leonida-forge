@@ -563,4 +563,22 @@ fn an_extraction_enters_nested_archives_to_the_requested_depth() {
         temp.path(),
     ));
     assert_eq!(depth_of(&report, &deep), 2);
+
+    // Omitting --depth enters every nested archive.
+    let complete = temp.path().join("complete");
+    let report = json(&lforge(
+        &[
+            "archive",
+            "extract",
+            archive.to_str().unwrap(),
+            "--exe",
+            exe.to_str().unwrap(),
+            "--output",
+            complete.to_str().unwrap(),
+            "--recursive",
+            "--json",
+        ],
+        temp.path(),
+    ));
+    assert_eq!(depth_of(&report, &complete), 2);
 }
