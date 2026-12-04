@@ -266,7 +266,7 @@ impl EntryId {
 ///
 /// A type of a known class uses only that class's column, so the 32-bit and
 /// 64-bit namespaces stay apart. A type of unknown class takes whichever
-/// column holds a key, preferring the 64-bit one, as earlier reports did.
+/// column holds a key, preferring the 64-bit one.
 pub fn stored_key(entry: &Entry, types: &Types) -> Option<Key> {
     let hash = entry.name_hash.as_ref().ok().and_then(|value| *value);
     let key = entry.name_key.as_ref().ok().and_then(|value| *value);

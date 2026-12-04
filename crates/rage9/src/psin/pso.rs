@@ -143,8 +143,7 @@ pub struct OpaqueWidth {
 /// The stored width of a type code whose value is not interpreted, when the
 /// examined population establishes one.
 ///
-/// Every width here was measured over every metadata document of `data.rpf` on
-/// 2026-11-30, and the measurement has three parts per type word: the extent the
+/// Every width here was measured over every metadata document of `data.rpf`, and the measurement has three parts per type word: the extent the
 /// schema gives each field of that type, whether that extent is the width or is
 /// wider, and whether the bytes past the width are zero. In every type word
 /// below, no field's extent is narrower than the width, and every field whose
@@ -1581,9 +1580,8 @@ pub struct MapEntries {
 
 /// One bit set.
 ///
-/// The bytes are kept whole. The previous representation held one 64-bit word
-/// and silently dropped the rest, which loses data for the 205-bit, 28-byte
-/// bit set the population contains.
+/// The bytes are kept whole: a set may be wider than one 64-bit word, such as
+/// the 205-bit, 28-byte bit set the population contains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitset {
     /// The stored bytes, in stored order: exactly the declared count in whole

@@ -1,8 +1,7 @@
 //! Focused measurement of the deformation path on real resources.
 //!
-//! One ignored test drives every verification case from a list file, so the
-//! numbers in the acceptance report come from the same code the application
-//! runs: the loader, `lforge-scene`'s pose and CPU deformation, and the
+//! One ignored test drives every verification case from a list file through
+//! the same code the application runs: the loader, `lforge-scene`'s pose and CPU deformation, and the
 //! renderer's skinned pipelines.
 //!
 //! The list file holds one case per line:

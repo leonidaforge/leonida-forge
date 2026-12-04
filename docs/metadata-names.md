@@ -43,7 +43,7 @@ reader and the inventory reader refuse any other domain. An archive LUT is
 therefore never read as a metadata table, and a stored inventory cannot have its
 32-bit words resolved as though they were something else.
 
-## The population, and why it reconciles
+## The population
 
 `inventory` examines **every row** of every archive it opens, whatever type the
 row declares, and reads a 32-byte head to decide whether the payload is a
@@ -51,34 +51,10 @@ metadata format. A row stored behind the payload transform is read through the
 provider stream the executable establishes, because refusing it would drop
 resources the decoder can read.
 
-`data.rpf`, entered recursively, measured on 2026-11-30:
-
-| Stage | Count |
-| ----- | ----: |
-| Archives opened | 42 |
-| Rows examined | 23,075 |
-| Rows whose payload carries no metadata signature | 3,272 |
-| `PSIN`/`LSCH` signatures | 2,517 |
-| `PSIN`/`PMAP` signatures | 56 |
-| `RBF0` signatures | 1,462 |
-| `0DRP` signatures | 15,768 |
-| `PSIN`/`LSCH` documents decoded | 2,517 |
-| `PSIN`/`PMAP` documents decoded | 56 |
-| `RBF0` documents decoded | 1,462 |
-| `0DRP` documents decoded | 15,768 |
-| Resources decoded | 19,803 |
-| Resources this build does not decode | 0 |
-
 The walk names each document by the format the decoder read, not by the magic
-in its head, so a `PMAP` row is counted as `pmap`. The exhaustive counts are
-reproduced exactly and no row is left undecodable: 19,800 documents decode and
-three report partial, all `LSCH`.
+in its head, so a `PMAP` row is counted as `pmap`.
 
-An earlier inventory reported 2,225 `PSIN` and 1,419 `RBF0` documents. The
-difference was not a decoding failure: `--types 11,111` skipped 335 rows whose
-payload is a metadata resource, and those rows also need the payload transform.
-The default is now every row, and `--types` narrows the walk only when the
-caller asks.
+`--types` narrows the walk only when the caller asks.
 
 ## The inventory file
 
@@ -172,13 +148,9 @@ The archive-path harvester cannot see a schema identifier. Its acceptance rule
 requires a `.`, `/` or `\`, and it drops runs shorter than four bytes, so
 `Position`, `Flags` and `CTuningFile` never reach it. The metadata source uses
 the same scanners with a different shape: one word of ASCII letters, digits and
-underscores, starting with a letter or `_`, two to 64 bytes. Measured on the
-same executable, the path rule keeps 2,921 strings and the identifier rule
-29,392, of which 206 name an identifier in the inventory and 26 corroborate a
-name another source already found.
+underscores, starting with a letter or `_`, two to 64 bytes.
 
-Measured budget: 3 initialized readable sections, 9.05 MiB read, 0 sections hit
-the per-section cap, 4 strings refused as sensitive. A section contributes at
+A section contributes at
 most 64 MiB and the whole source at most 256 MiB, so an executable cannot make
 the build allocate a section's virtual size without a bound.
 
@@ -188,13 +160,8 @@ the build allocate a section's virtual size without a bound.
 file offered. Names are candidates: a matching hash makes one a preimage, not a
 confirmed GTA VI identity.
 
-The only list measured here is the five identifiers this repository had already
-established (`Key`, `Item`, `Position`, `Flags`, `CMloRoomDef`); four of them
-corroborate a name another source found. No third-party dictionary was imported.
-Community `GTA V` `.meta` schemas and `RDR2` name dumps exist, but their
-provenance and licence are not established, and none is available offline in
-this environment, so evaluating one would have broken the licence check this
-workflow requires.
+No third-party dictionary is bundled. A list whose provenance and licence are
+not established MUST NOT be imported.
 
 ## States
 
@@ -261,7 +228,7 @@ An ambiguous row does not lead with one spelling: that would read as the answer.
 The filter matches the label and the detail, so a candidate name finds its row
 and the hashes still find it. Copying a row keeps the hash. The status bar
 reports how many hashes were named, how many are ambiguous and how many are
-verified. Rows are built exactly as before; a document is never re-walked for
+verified. A document is never re-walked for
 its candidates.
 
 ## Contract
@@ -294,34 +261,6 @@ build does not decode.
 JSON object key order is not part of the contract. `serde_json` sorts keys in a
 CLI-only build and preserves insertion order when `preserve_order` arrives
 through a dependency, so a consumer must read by name, not by position.
-
-## What was measured
-
-`data.rpf`, every row, 19,747 resources, 18,285 documents, 64,438 distinct
-identifiers over 933,330 occurrences.
-
-| | distinct | occurrences |
-| - | -------: | ----------: |
-| before, archive name tables only | 18 (0.03%) | 33 (0.004%) |
-| after, every source | 1,675 (2.60%) | 116,978 (12.53%) |
-
-The 1,675 are 1,673 unique candidates and 2 ambiguous hashes. **No identifier is
-a verified identity.**
-
-Per category after:
-
-| Category | Named distinct | Share | Named occurrences | Share |
-| -------- | -------------: | ----: | ----------------: | ----: |
-| field | 794 of 31,553 | 2.52% | 97,296 of 413,284 | 23.54% |
-| enumeration member | 956 of 24,387 | 3.92% | 19,478 of 332,298 | 5.86% |
-| structure | 63 of 7,497 | 0.84% | 191 of 84,002 | 0.23% |
-| structure reference | 7 of 2,516 | 0.28% | 11 of 49,017 | 0.02% |
-| enumeration | 1 of 1,402 | 0.07% | 1 of 19,838 | 0.01% |
-| enumeration reference | 1 of 1,349 | 0.07% | 1 of 34,891 | 0.00% |
-
-Peak working set 510 MiB for the build and about 470 MiB for the inventory; the
-build takes about 32 seconds of processor time. The inventory file is 15.4 MiB;
-the name file is 69 KiB.
 
 ## Limitations
 

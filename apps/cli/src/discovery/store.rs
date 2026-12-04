@@ -508,10 +508,8 @@ struct KeyEvidence {
 /// The run's stored keys, indexed for matching.
 ///
 /// Every candidate is hashed into three namespaces to find out whether an entry
-/// stored that value. That comparison used to be a join against one stored row
-/// per hashed variant, which meant writing and indexing millions of rows to
-/// answer a question the keys themselves can answer: they are few, they only
-/// grow, and they fit in memory. Nothing hashed is stored any more.
+/// stored that value. The keys are few, only grow and fit in memory, so the
+/// comparison runs against this index and nothing hashed is stored.
 #[derive(Debug, Default)]
 struct KeyIndex {
     /// The evidence per `(namespace, value)`. More than one method can address

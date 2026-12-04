@@ -164,8 +164,7 @@ lforge debug names metadata inventory <archive> --storage --json
 `--metadata-output` writes `{"schema": ..., "source": ..., "document": ...}`;
 with `--metadata-xml` it writes the `<document schema="leonida-forge.pmap-document/1">`
 tree instead. The debug structure report names the PMAP document beside the
-section walk, so `debug archive inspect` no longer reports the family as framing
-only.
+section walk.
 
 `names metadata inventory` collects a PMAP document's type ids, field names and
 enumeration member names into the same identifier inventory as the `LSCH` and
@@ -182,75 +181,6 @@ states the extent the schema implies and the value the decoder established, or
 the bytes it kept and the note that the representation is not established. A
 resolved name is accented, an unresolved reference and a faulted block are
 warnings, and the status line comes from the document.
-
-## What was validated
-
-The population under `D:\GTA VI\data.rpf` holds 56 PMAP payloads, all distinct,
-none duplicated by another payload in the walk. They total 1,694,984 logical
-bytes, from 216 to 240,940 bytes each. All 56 carry a verified `CHKS` checksum
-and row type 11. Section sequences: 52 × `PMAP, PSCH, PSIG, STNS, CHKS`, three
-with `STDN` inserted before `STNS`, one with `STFN`.
-
-Every payload decodes, and no document reports an issue:
-
-| Measure | Value |
-| ------- | ----- |
-| Documents | 56 |
-| Decoded / partial / failed | 56 / 0 / 0 |
-| Types | 911 |
-| Structures / enumerations | 739 / 172 |
-| Fields | 3,885 |
-| Enumeration members | 850 |
-| Instance blocks | 257 |
-| Records | 12,289 |
-| Interpreted values | 14,055 |
-| Opaque values | 33,528 |
-| Partial values | 0 |
-| Name references resolved / unresolved | 7,115 / 0 |
-| Blocks with no decoded grammar | 10 |
-
-Value kinds across the population: 5,164 hashes, 7,115 names, 1,256 flags, 520
-inline strings and 33,528 opaque values.
-
-### The wider sample
-
-The research repository records a framing sample of 62 unique PMAP payloads,
-which adds six resources outside `data.rpf`. All six were recovered from that
-record and decoded one at a time through the archive workflow:
-
-| Resource | Logical size | Sections | Status | Types / blocks / records |
-| -------- | -----------: | -------- | ------ | -----------------------: |
-| `packs.rpf` row 67 | 248 | `PMAP PSCH PSIG STNS CHKS` | decoded | 1 / 1 / 1 |
-| `packs.rpf` row 80 | 462,852 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 224 / 178 / 10,806 |
-| `packs.rpf` row 145 | 1,292 | `PMAP PSCH PSIG STNS CHKS` | partial | 3 / 2 / 8 |
-| `anim.rpf` row 247 | 309,376 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 11 / 7 / 7 |
-| `anim.rpf` row 248 | 976,116 | `PMAP PSCH PSIG STDN STNS CHKS` | decoded | 17 / 12 / 9,709 |
-| `anim.rpf` row 260 | 1,852 | `PMAP PSCH PSIG STNS CHKS` | decoded | 3 / 1 / 1 |
-
-`anim.rpf` row 248 is the largest PMAP payload known and decodes whole: 9,709
-records and 38,849 opaque values. `packs.rpf` row 145 is the one document in the
-sample that is partial: its block 2 carries id `0x00000100`, which the type table
-defines as a 24-byte structure, but the block is 800 bytes and its content is
-sparse (sixteen `0x80` bytes then zeros). The decoder keeps the block's bytes,
-reports the mismatch and does not invent a record size; whether this block holds
-records with a header, another structure, or no records at all is not
-established. So 61 of the 62 decode and one is reported as partial.
-
-The same walk through the CLI (`debug names metadata inventory D:\GTA VI\data.rpf
---exe ... --recursive --storage`, 42 archives, 23,075 rows) reports the four
-forms separately: 2,517 `LSCH`, 56 `PMAP`, 1,462 `RBF0` and 15,768 `0DRP`, 19,803
-recognised resources, 19,800 decoded, three partial and none undecodable. The
-three partial documents are `LSCH`, not PMAP: two cut by a value budget (rows 143
-and 611) and one whose 55-byte text pool has no terminator (row 338). The PMAP
-format contributes 257 record blocks, 10 blocks no grammar reads, no unresolved
-reference and no partial document.
-
-Runtime for that walk on the release build is 29.2 seconds wall clock with a peak
-working set of 493 MiB; the debug build took 193.6 seconds for the same walk. The
-inventory document is 15.7 MB of JSON. A PMAP export, row 42 with 20 types, five
-instance blocks and 167 records, is 370 KB as JSON and 143 KB as XML; `LSCH`,
-`RBF0` and `0DRP` exports of the same population are 803 KB / 206 KB, 226 KB /
-75 KB and 111 KB / 30 KB.
 
 ## Unsupported representations
 

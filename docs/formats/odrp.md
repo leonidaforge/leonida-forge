@@ -202,10 +202,8 @@ are shared:
   the document stays well-formed instead of losing that the character was there.
   No text value of the population carries one.
 
-Measured on the largest resource: the JSON export is 38.8 MiB, takes 3.2 s and
-peaks at 510 MB of working set. The export builds the whole document in memory
-before writing it, as the `PSIN` path already does; the population walk never
-serializes.
+The export builds the whole document in memory before writing it; the
+population walk never serializes.
 
 ## CLI
 
@@ -253,77 +251,6 @@ target/release/examples/odrp_population "<GAME_ROOT>/data.rpf" \
     --executable "<GAME_ROOT>/<game executable>" --recursive --types
 ```
 
-`data.rpf`, exhaustive:
-
-| Measure | Result |
-| ------- | ------ |
-| Root archives walked | 1 |
-| Nested archives entered | 41 |
-| Entries walked | 23,075 |
-| Resources carrying the tag | 15,768 |
-| Payloads opened, split and decoded | 15,768 |
-| `decoded` | 15,767 |
-| `partial` | 1 (`data.rpf` row 476, four undecoded blocks) |
-| `failed` | 0 |
-| Limit refusals | 0 |
-| Unresolved references | 0 |
-| Resources with a note | 0 |
-| Distinct payloads by SHA-256 | 15,672 |
-| Row types | 1,286 type 11, 14,482 type 111 |
-| Bytes | 848 to 14,876,672 |
-| Structures per resource | 2 to 182 |
-| Blocks per resource | 2 to 186 |
-| Records per resource | 3 to 192,488 |
-| Deepest nesting | 3 |
-| Text values | 4,215,226 |
-| Page shapes (system, graphics) | (1, 0) 15,609, (2, 0) 159 |
-| Resources carrying enumerations | 1,310, 2,780 values in total |
-| Object type bytes | `0x7A`, 15,768 |
-| Root block words | 1: 1,247, 2: 14,485, 3: 35, 89: 1 |
-| Resources whose derived root is the header's root block | 15,768 of 15,768 |
-
-No observed resource had a graphics page, so no block was read from a graphics
-segment; the graphics path is covered by synthetic tests alone.
-
-### The 1,286 and the 15,768
-
-The earlier census counted 1,286 resources of the `0DRP` form among 5,321 type
-11 metadata rows. That walk classified rows from their head in the archives on
-disk. This walk is recursive and counts every row that carries the tag, so it
-adds the 14,482 type 111 rows stored inside the nested archives of `data.rpf`.
-Both numbers are right about different populations: 1,286 is the type 11
-subset, 15,768 is every row of either type the signature finds.
-
-### What the population stores
-
-- 85 distinct field type words were observed. They are dominated by `0x4a`
-  (hash32, 29,327), `0x07` (reference, 28,966), `0x05` (embedded structure,
-  17,224), `0x11` (14,722), `0x42` (text reference, 14,544), `0x75` (14,483) and
-  `0x50` (14,482) with descriptor 2, then `0x21` (f32, 9,298), `0x14` (2,786) and
-  `0x60` (enum, 451). 41 words occur once.
-- 194 distinct block type words were observed, 182 of them once. They are
-  dominated by `0x10` (text, 14,520), `0x101` (a bool block, 14,482) and
-  structure names.
-- Four blocks, all in one resource, have no structure, pool element or
-  established width.
-
-Automated tests cover the decoder, the views and both front ends: a valid
-resource, embedded and inline arrays, scalar arrays, maps, a graphics-segment
-block, a short or missing tag, a block outside its segment, unknown block and
-field types, a self-embedding reference cycle, count and record limits,
-enumerations and a block that is not a whole number of records.
-
-Desktop validation is visual for the first frame and automated for the rest.
-Two resources were opened on this machine and the window captured: `data.rpf`
-row 476 (182 structures, 186 blocks, 20,000 rendered rows, status `partial`) and
-`data.rpf!0x0C8F5AD65275E37D.rpf!0x0A3F3D02BA0CA848.zldbmt` (4 structures, 4
-blocks, 19 records, 16 text values, status `decoded`, 355 rows). The second
-painted its header, its schema, its blocks and its text values.
-
-What remains unverified by hand: folding a row, typing in the filter and the
-Copy Row button for a resource form. Their logic is shared with `PSIN` and
-covered by tests.
-
 ## Remaining limits
 
 - The meaning of the fourth `u16` at `+0x4E` and of the pointer at `+0x40` is
@@ -339,56 +266,6 @@ covered by tests.
 - Semantics. The decoder reports storage, not meaning: a field means what its
   document family says it means, and that has not been established for any
   field of any family.
-
-## Name discovery
-
-A metadata schema stores a name as a case-sensitive Jenkins one-at-a-time hash
-of the name as written, so a hash equality is a candidate and never a proof.
-Measured over the largest resource of `data.rpf` (182 structures, 1,266 fields,
-38 enumerations, 336 enum values, 186 blocks) with the name tables the CLI
-loads by itself:
-
-| Hashes | Resolved |
-| ------ | -------: |
-| Structures | 0 of 182 |
-| Fields | 5 of 1,266 |
-| Enumeration names and values | 0 of 374 |
-| Block type words | 0 of 186 |
-
-The document is therefore not a source of schema names on its own: it stores
-hashes, and the names those hashes stand for live in the documents that use
-them. What it does carry is 4,215,226 text values, which are candidate
-preimages for hashes elsewhere. That harvest needs the same case-sensitive hash
-and must keep a candidate distinct from a confirmed identity; it is not part of
-this change and no table is committed from it.
-
-## Exporter relevance
-
-What the decoded population holds, and what it does not:
-
-- Display text and the tables that organise it. The type 111 resources are
-  label tables: one sentence per record, reached through a `0x42` text
-  reference, and a `zldbmt` resource opened by hand holds 19 records in 4 blocks
-  with 16 text values.
-- One large object graph. `data.rpf` row 476 holds 182 structures, 38
-  enumerations, 186 blocks and 290,795 records with no text value, and its
-  blocks reference each other through single references.
-- No vehicle, ped, weapon, clothing, model or texture record. Nothing in the
-  decoded values names a mesh, a texture or a model, so this form adds nothing
-  to the exporter's published entity type from `data.rpf`.
-
-Two opportunities, neither implemented here:
-
-1. Vehicle display names. The exporter publishes vehicles only and states that
-   localized display names are absent from the decoded data. These documents
-   hold localized text, so a label could fill that gap — but a link from a
-   vehicle row to a label key has not been observed, and the label tables are
-   per language. The mapping is the evidence a change would need first.
-2. A text catalogue as a category of its own. That is a new exporter schema and
-   a new website section, so it is out of scope.
-
-Nothing here should be mapped speculatively. A field means what its document
-family says it means, and that is not established for any field of this form.
 
 ## Deliberately out of scope
 

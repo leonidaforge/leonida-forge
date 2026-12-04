@@ -1,4 +1,4 @@
-//! Development window for the Phase 0 cube renderer.
+//! Development window for the cube renderer.
 
 use std::sync::Arc;
 

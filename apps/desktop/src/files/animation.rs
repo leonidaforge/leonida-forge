@@ -211,16 +211,16 @@ mod tests {
         assert_eq!(resolve_resource_path(None, "packs.rpf!x.zcd"), None);
     }
 
-    /// The real-resource acceptance path, minus the window.
+    /// The real-resource loading path, minus the window.
     ///
     /// It drives the same loader, decoder and session the viewers use, against
     /// the verified native reference dictionary and skeleton, and asserts the
     /// stored times rather than display rounding.
     ///
     /// ```text
-    /// LF_TEST_ANIMATION=D:\GTA VI\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0x559D556C608E3C24.zcd
-    /// LF_TEST_MODEL=D:\GTA VI\packs.rpf\0x7966580C5FE53CBD.rpf\0xC9888B65009B33B7.zft
-    /// LF_TEST_EXECUTABLE=D:\GTA VI\game_scarlett_master.exe
+    /// LF_TEST_ANIMATION=<game>\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0x559D556C608E3C24.zcd
+    /// LF_TEST_MODEL=<game>\packs.rpf\0x7966580C5FE53CBD.rpf\0xC9888B65009B33B7.zft
+    /// LF_TEST_EXECUTABLE=<game>\game_scarlett_master.exe
     /// ```
     #[test]
     #[ignore = "requires LF_TEST_ANIMATION, LF_TEST_MODEL and LF_TEST_EXECUTABLE"]
@@ -392,7 +392,7 @@ mod tests {
     ///
     /// The same loader, session and skinning path the viewers use, on the
     /// reference clip dictionary and the rigged reference model. The frames are
-    /// printed so the acceptance report can quote them.
+    /// printed.
     #[test]
     #[ignore = "requires LF_TEST_ANIMATION, LF_TEST_MODEL and LF_TEST_EXECUTABLE"]
     fn playback_samples_deform_a_real_model() {
@@ -596,8 +596,7 @@ mod tests {
             assert!((duration - 1.833_333).abs() < 1e-5);
             assert_eq!(summary.total_tracks, native.tracks.len());
             if slot == 0 {
-                // The primary binding binds the 143-track animation the
-                // acceptance numbers describe.
+                // The primary binding binds the 143-track animation.
                 assert_eq!(summary.resolved_skeletal_tracks, 92);
                 assert_eq!(summary.unresolved_skeletal_tracks, 3);
                 assert_eq!(summary.unknown_channel_tracks, 48);
@@ -666,10 +665,10 @@ mod tests {
     /// The other verified resources, through the same loader.
     ///
     /// ```text
-    /// LF_TEST_ZPM=D:\GTA VI\anim.rpf\anim\motions\gameplay\traversal\generic\jump.rpf\0xE4CFCAA3A1A454D6.zpm
-    /// LF_TEST_MULTIBLOCK=D:\GTA VI\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0xBC48F896691FA193.zcd
-    /// LF_TEST_VAN=D:\GTA VI\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0x199559D08BBFEF52.zcd
-    /// LF_TEST_PEACOCK=D:\GTA VI\levels.rpf\levels\americas\props\furniture\am_ornaments.rpf\0x0781E13426B493CF.zft
+    /// LF_TEST_ZPM=<game>\anim.rpf\anim\motions\gameplay\traversal\generic\jump.rpf\0xE4CFCAA3A1A454D6.zpm
+    /// LF_TEST_MULTIBLOCK=<game>\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0xBC48F896691FA193.zcd
+    /// LF_TEST_VAN=<game>\anim.rpf\anim\ingame\gameplay\vehicles\clip_car.rpf\0x199559D08BBFEF52.zcd
+    /// LF_TEST_PEACOCK=<game>\levels.rpf\levels\americas\props\furniture\am_ornaments.rpf\0x0781E13426B493CF.zft
     /// ```
     #[test]
     #[ignore = "requires LF_TEST_ZPM, LF_TEST_MULTIBLOCK, LF_TEST_VAN, LF_TEST_PEACOCK and LF_TEST_EXECUTABLE"]

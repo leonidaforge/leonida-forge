@@ -3080,7 +3080,7 @@ mod real_payload_transform_probe {
     //! archive and never write game data. Enable with
     //! `LEONIDA_FORGE_EXECUTABLE` and `LEONIDA_FORGE_ARCHIVE`.
     //!
-    //! [`payload_transform_key_state_probe`] is the Phase 11 baseline: it feeds
+    //! [`payload_transform_key_state_probe`] is the baseline: it feeds
     //! the archive and static descriptors to the algorithm-`0x10` block. Its
     //! failure is expected, because the transform descriptor is the value of
     //! the entry's transform field, not the archive descriptor.

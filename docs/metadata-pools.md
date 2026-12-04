@@ -83,18 +83,13 @@ high offset cannot wrap into a binding span.
 ### The pool layout and the field layout
 
 An array header in a pool is `{u32 count, u32 capacity, u64 reference}` — 16 bytes,
-read by `array_headers`. **This pass changed the field reading to match it.** A
-`0x5c` or `0x75` field had been read as `{u16 length, u16 capacity, u64 reference,
-u32 tail}`, which took the capacity from the length's high half — always zero below
-65,536 — and started the reference four bytes early. Every non-empty field of those
-two types therefore stated a length that disagreed with a zero capacity and named a
-reference that bound nowhere: 106,192 arrays and 8,122 maps, and 71,030 unresolved
-references in `data.rpf` alone.
+read by `array_headers`. A `0x5c` or `0x75` field
+stores the same header.
 
-The bytes settle it. A `0x5c` field whose header is `CD 01 00 00 CD 01 00 00 02 00
+For example, a `0x5c` field whose header is `CD 01 00 00 CD 01 00 00 02 00
 C0 05 …` states a length of 461, a capacity of 461 and a reference at byte eight; a
 `0x75` map field states 2 entries and 20 buckets, which only a pair of 32-bit words
-can express. The container form, the resource form and the pool element now read one
+can express. The container form, the resource form and the pool element read one
 layout for these two codes. `0x52` keeps `{u64 reference, u16 length, u16 capacity,
 u32 tail}` and `0x71` keeps `{u64 one, u64 reference, u16 length, u16 capacity, u32
 tail}`; both are corroborated by the population.
@@ -129,9 +124,7 @@ the CLI, JSON, XML and the viewer all read it rather than derive their own.
   accounted for.
 - `partial` — a block was not read, a decoded pool or container stops short of its
   element or entry count, the read was truncated by the node budget, or the copied
-  header disagrees with the tables. A truncated read is never `decoded`: one
-  document in `data.rpf` said `decoded` while its own counters said otherwise, and
-  the status now includes the truncation.
+  header disagrees with the tables. A truncated read is never `decoded`.
 - `failed` — the block table is empty when the header declares blocks.
 
 A note in `issues` records an anomaly in a block that was read whole — alignment
@@ -206,8 +199,7 @@ kept beside it rather than used as the key:
 | `containerFaults` | the fault category | the fault text is in the document |
 
 A count keyed by the whole error message would never aggregate: the message carries
-the numbers of one occurrence, so every occurrence is its own key. That defect is
-what an earlier report of this population had, and the categories exist to end it.
+the numbers of one occurrence, so every occurrence is its own key.
 
 `--block-table` lists every block of one document with its storage class and no
 records, so a document of 192,488 records can be examined block by block. Without
@@ -254,7 +246,7 @@ entry record on every reach.
 
 ## Desktop
 
-The Metadata Viewer lists a block as before and shows what it holds:
+The Metadata Viewer lists a block and shows what it holds:
 
 | Content | Label | Detail |
 | ------- | ----- | ------ |
@@ -282,105 +274,9 @@ its own row:
 Search, copy, expansion and collapse work on these rows as on any other, and a
 row that was not read says so rather than showing an empty list.
 
-## What was measured
+## Compound values
 
-`data.rpf`, every row of every archive, entered recursively. This table is the
-pool review's own pair of runs and predates the PMAP decoder; the current totals
-are stated after it.
-
-| | before | after |
-| - | -----: | ----: |
-| Documents decoded whole | 19,675 | 19,716 |
-| Documents partial | 72 | 31 |
-| Unsupported blocks, `PSIN` | 97 | 31 |
-| Unsupported blocks, `0DRP` | 4 | 0 |
-| Blocks read as element pools, `PSIN` | 0 | 96 |
-| Blocks read as element pools, `0DRP` | 3 | 7 |
-
-The current walk over the same population reports 19,800 documents decoded and
-three partial, all `LSCH`; the difference from the row above is later decoder
-work, not this review.
-
-The one `PSIN` block that remains is a `0x30` block of 64 bytes, stored once in the
-whole population. A single length admits every divisor it has, so no width is
-established for it.
-
-Reviewing the pool reader found a second class the earlier measurement hid. A typed
-pool whose own bytes do not divide into it — `0x10` text that is not
-NUL-terminated printable ASCII, or a sized pool whose length is not a whole number
-of its stride — used to be handed back as an empty pool: no reason, no counter, and
-the document still `decoded`. It is now reported as a block that was not read. Over
-the population that is 30 `0x10` blocks and 30 documents that move from `decoded` to
-`partial`: the review's own run reported 19,716 decoded and 31 partial, not 19,746
-and 1.
-
-The rows account for every resource the walk recognized:
-
-| Count | Value |
-| ----- | ----: |
-| Rows in every archive, entered recursively | 23,075 |
-| `0DRP` rows | 15,768 |
-| `RBF0` rows | 1,462 |
-| `PSIN`/`LSCH` rows | 2,517 |
-| `PSIN`/`PMAP` rows | 56 |
-| Recognized metadata resources, all three signatures | 19,803 |
-| Containers the walk does not open | 0 |
-| Documents decoded or partial | 19,803 |
-
-Every recognized resource is a supported form: 19,803 = 2,517 `LSCH` + 56
-`PMAP` + 1,462 `RBF0` + 15,768 `0DRP`. The
-earlier figure of 19,675 decoded came from the same walk before pool decoding;
-72 documents were partial then, 30 of which the pool-shape review made visible
-rather than fixed away.
-
-The completeness counters over the same population, per format:
-
-| | `PSIN` | `0DRP` |
-| - | -----: | -----: |
-| `undecodedContainers` | 169,313 | 4,745 |
-| `unresolvedReferences` | 71,030 | 0 |
-| `opaquePools` | 44 | 3 |
-| `truncatedPools` | 0 | 0 |
-
-No pool in either form was cut short: every pool that was read was read whole.
-
-Two resources in numbers, whole document:
-
-| | `0x803E392C.zmt` | `0x4709429E5EA758D5` (`0DRP`) |
-| - | ---------------: | ---------------------------: |
-| Status | `decoded` | `decoded` |
-| Records | 2,055 | 192,488 |
-| Pool elements | 12,637 | 98,920 |
-| `opaquePools` | 1 | 3 |
-| `undecodedContainers` | 3,884 | 4,745 |
-| `unresolvedReferences` | 2,921 | 0 |
-| `truncatedPools` | 0 | 0 |
-
-A bounded scan of `packs.rpf` — 30,000 rows, 40 nested archives, truncated by the
-row budget — found two further types, and the same reading settles one of them:
-
-| Type | Blocks in the scanned rows | Lengths | Outcome |
-| ---- | -------------------------: | ------- | ------- |
-| `0x17` | 326 | 1,600 … 28,800, all divisible by 8 and not all by 16 | read as 8-byte elements |
-| `0x13` | 254 | 1,536 … 23,552, all divisible by 4 | **not read**: the element is either 2 or 4 bytes |
-
-`0x13` stays unsupported because its own bytes do not choose. Its values repeat in
-runs of equal `u16`, so a block divides into 4-byte elements whose halves are equal
-in 86.7% of cases, or into 2-byte elements whose neighbours are equal in 86.0% of
-cases. The field code of the same value is a `u16`, the divisor of every length is
-4, and neither settles it. What would: an array whose element descriptor is `0x13`
-and whose stated count divides the block's length exactly.
-
-An illustrative pair of resources:
-
-| Resource | Before | After |
-| -------- | ------ | ----- |
-| `data.rpf!0xAFD1D892.zmt` | 4 unsupported blocks, status `partial` | 186 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 517 array headers |
-| `data.rpf!0x98531060A2A91C59.rpf!0x803E392C.zmt` | 4 unsupported blocks | 11 blocks, 0 unsupported, status `decoded`; its `0x5c` block reads as 2,895 headers whose spans tile the `0x01` byte pool |
-
-## Compound values (2026-11-29)
-
-An array's elements and a map's entries are now read. The rule is stated once and
+An array's elements and a map's entries are read. The rule is stated once and
 both forms call it, so a pool cannot mean two things in two documents:
 
 1. The element descriptor is the field the array names; a map's key and value
@@ -415,47 +311,14 @@ A map's entries are the records of the block its reference names, and the model
 holds them as links: the offset, the record index and the structure, beside the
 entry count. Reading the same records into the map as well would decode every
 value inside them a second time, and a map stored in an entry record would expand
-again on every reach. That is measurable, not theoretical: one resource reaches 64
-maps through 64-entry records and repeated the same blocks until the node budget
-stopped it, which is where the two `budget_refused` containers and most of the
-counted elements came from. The entries are links now, the block's records hold the
+again on every reach. As links, the block's records hold the
 values once, and the counters count each container once. Every non-empty map in the
 sampled population points at a block this decoder reads as whole records, which is
 why no entry value is lost by that representation.
 
-`Content` gained no variant for this. A fault is `ContainerFault { kind, detail }`:
+A fault is `ContainerFault { kind, detail }`:
 `kind` is the aggregation key, `detail` carries the numbers of the one occurrence,
-and `Display` writes them together so a message stays as readable as before.
-
-### What changed in the numbers
-
-`data.rpf`, every row of every archive, entered recursively:
-
-| | `PSIN` before | `PSIN` after | `0DRP` before | `0DRP` after |
-| - | ------------: | -----------: | ------------: | -----------: |
-| `undecodedContainers` | 169,313 | 14 | 4,745 | 0 |
-| `unresolvedReferences` | 71,030 | 0 | 0 | 0 |
-| arrays read | — | 1,730,454 / 1,730,468 | — | 1,072,599 / 1,072,599 |
-| maps read | — | 117,881 / 117,881 | — | 14,508 / 14,508 |
-| array elements read | — | 7,104,459 | — | 15,082,369 |
-| array elements kept | — | 26,622 | — | 725 |
-| empty arrays of an uninterpreted type | — | 29,129 | — | 4,199 |
-
-The array, map and element counts are lower than the first report of this pass
-because that report counted a map's entries a second time: an entry block is also a
-block of records, so every container inside it was counted once as block content and
-once per map reaching it. The values were never read twice — the block's records are
-the map's entries — but the counters said they were. With the entries as links the
-population reads 1,730,454 arrays and 117,881 maps in `PSIN` and 1,072,599 arrays and
-14,508 maps in `0DRP`, and the 2 containers the value budget refused are gone with
-the duplication that caused them.
-
-The 14 containers left in `PSIN` are arrays whose element type is `0x30`; its
-width is established by neither vocabulary, so they are reported with their type
-word and their length. Two documents moved from `decoded` to `partial` in this pass:
-one whose copied header disagrees with its tables, and one whose read the node
-budget cut. That pass reported 19,713 documents `decoded` and 34 `partial`, none
-failed; the current walk reports 19,800 and three, the three being `LSCH`.
+and `Display` writes them together so a message stays readable.
 
 ## Limits
 
@@ -463,24 +326,17 @@ failed; the current walk reports 19,800 and three, the three being `LSCH`.
   established and the model does not claim one.
 - One block is unsupported in `data.rpf`: a 55-byte `0x10` text pool that does
   not end with a NUL. The other 30 text pools that were refused for printable
-  ASCII are read, because the rule now accepts UTF-8 and keeps a non-UTF-8 part
+  ASCII are read, because the rule accepts UTF-8 and keeps a non-UTF-8 part
   as bytes.
 - The element types `0x14`, `0x17`, `0x30`, `0x31`, `0x35`, `0x36`, `0x4b`,
   `0x5a`, `0x61`, `0x73`, `0x76` and the `0x4d`/`0x4f` family with a non-zero
   second byte (`0x0e4d`, `0x054f`, `0x124d`, …) have established
-  representations now; see [`metadata-fields.md`](metadata-fields.md). **The
-  earlier claim that 1,571,720 values in `data.rpf` are unresolved is
-  superseded**: 1,205,785 are opaque with an established width, 6,023 are
-  unresolved, and the rest are interpreted.
+  representations; see [`metadata-fields.md`](metadata-fields.md).
 - The inline-array code `0x54` is not read. Its element storage does not start at
-  the field's offset and nothing observed places it: an earlier version of this
-  decoder read the elements from the field's offset and was wrong, which produced
-  three failed containers and four unresolved references in one document. The
+  the field's offset and nothing observed places it. The
   966 `0x54` values keep their bytes. `0x53` is read: its elements start at the
   field's offset and one word past them repeats the count.
-- A bit set keeps every byte. The earlier claim that every observed bit set
-  declares 1 to 32 bits and occupies four bytes is **superseded**: the
-  population contains sets of 205 bits in 28 bytes, and 79,291 PSIN sets are
+- A bit set keeps every byte. Sets are not limited to one word: the population contains sets of 205 bits in 28 bytes, and 79,291 PSIN sets are
   wider than one 64-bit word.
 - A `0DRP` document's `0x44` 16-byte text slot still holds bytes no string can be
   read from.

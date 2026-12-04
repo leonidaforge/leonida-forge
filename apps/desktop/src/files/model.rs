@@ -3481,7 +3481,7 @@ mod tests {
         load_with_cancel(&entry, access, Some(root), cancel).ok()
     }
 
-    /// Checks the reference resources the acceptance run depends on.
+    /// Checks the reference resources the ignored real-data tests depend on.
     ///
     /// Ignored by default. `LF_TEST_GAME_ROOT` names the installation and
     /// `LF_TEST_EXECUTABLE` the executable that supplies the keys.

@@ -1,9 +1,8 @@
-//! Canonical resource paths for the acceptance resources.
+//! Canonical resource paths for a list of row chains.
 //!
 //! One ignored test resolves a list of technical row selectors through the same
 //! path the explorer uses and prints the canonical path, the stable identity and
-//! the limitations the path model reports. It exists so the acceptance document
-//! quotes paths the application produces rather than paths typed by hand.
+//! the limitations the path model reports.
 //!
 //! `LF_PATH_CASES` names a list of selectors, one per line, as
 //! `<archive>!<row>!<row>` with an optional `member=<index>` suffix.
@@ -87,8 +86,8 @@ fn reports_canonical_resource_paths() {
             println!("  limitations: {}", limitations.join("; "));
         }
         // The entry label is the stored key when the name index does not
-        // resolve it, so the model's own declared name is what the acceptance
-        // document quotes beside the path.
+        // resolve it, so the model's own declared name is printed beside the
+        // path.
         let kind = match model::classify_resource(&entry.path, &access, &cancel) {
             Ok(kind) => kind,
             Err(err) => {

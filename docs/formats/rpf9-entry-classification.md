@@ -70,7 +70,7 @@ and could not be read.
 
 `validated` separates framing from decoding. A row with a corrupt zlib stream is
 reported as `validated` by the listing and fails when it is extracted or
-verified. `decoded` now means a read returned the payload, which `archive verify`
+verified. `decoded` means a read returned the payload, which `archive verify`
 and extraction establish.
 
 ## Extension provenance

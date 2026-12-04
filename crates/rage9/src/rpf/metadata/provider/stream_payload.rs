@@ -1,7 +1,7 @@
 //! Selection and preparation of the payload-transform stream.
 //!
 //! The covered range is read from the descriptor's stream fields, so the
-//! selection no longer guesses a range. The transformed bytes are produced on
+//! selection does not guess a range. The transformed bytes are produced on
 //! read by [`StreamTransform`]; this module selects the right key table from
 //! the archive data without decoding a whole resource.
 //!

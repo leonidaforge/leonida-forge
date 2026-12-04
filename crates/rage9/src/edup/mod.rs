@@ -1,8 +1,8 @@
 //! EDUP: a count, a table of two eight-byte fields and an opaque trailing
 //! blob.
 //!
-//! The framing is the one the research established (EDUP rows of
-//! `evidence/edup/INDEX.md`): `EDUP`, a little-endian `u32` entry count, that
+//! The framing is the one the research established: `EDUP`, a little-endian
+//! `u32` entry count, that
 //! many 16-byte entries, a little-endian `u32` blob length, then the blob.
 //! The payload size is `12 + 16 * count + length` exactly.
 //!

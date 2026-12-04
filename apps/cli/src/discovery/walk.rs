@@ -6,7 +6,7 @@
 //! archive every entry is processed, and an entry whose decoded payload is
 //! itself a valid archive is entered: the format is established from the
 //! bytes, never from the entry's name. The logical path keeps the whole
-//! relationship, for example `D:\GTA VI\levels.rpf!/row:12`.
+//! relationship, for example `<game>\levels.rpf!/row:12`.
 //!
 //! A PE image is treated as a container whose entries are its file-backed
 //! regions: headers, each section's raw data, the gaps between them and the

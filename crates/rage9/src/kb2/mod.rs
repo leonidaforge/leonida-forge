@@ -1,8 +1,8 @@
 //! KB2 movie containers: a 48-byte header, a little-endian frame index and
 //! per-frame audio track records.
 //!
-//! The structure is the one the research established (KB2-F01 and the revised
-//! `evidence/kb2j/INDEX.md` rows): `KB2j` or `KB2n`, a header with the frame
+//! The structure is the one the research established: `KB2j` or `KB2n`, a
+//! header with the frame
 //! count, the largest frame size, the dimensions and an uninterpreted flags
 //! word, an optional audio descriptor block, and `frame_count + 1` frame
 //! index entries whose low bit is a flag and whose remaining bits are an
