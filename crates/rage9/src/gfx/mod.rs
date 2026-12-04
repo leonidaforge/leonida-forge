@@ -101,8 +101,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_depth: 8,
-            max_tags: 1 << 20,
+            max_depth: usize::MAX,
+            max_tags: usize::MAX,
         }
     }
 }
@@ -222,7 +222,7 @@ pub fn parse(bytes: &[u8], limits: &Limits, cancel: &AtomicBool) -> Result<Docum
         top_level: 0,
         max_depth: 0,
     };
-    let end = walker.stream(header.tag_start, bytes.len(), 0, true)?;
+    let end = walker.walk(header.tag_start, bytes.len())?;
     if end != bytes.len() {
         return Err(Error::new(
             ErrorKind::Unterminated,
@@ -265,114 +265,131 @@ struct Walker<'a> {
     max_depth: usize,
 }
 
+struct Frame {
+    pos: usize,
+    end: usize,
+    depth: usize,
+    top: bool,
+}
+
 impl<'a> Walker<'a> {
     /// Walks records in `[start, end)`. `top` marks the top-level stream,
-    /// which ends at the payload end instead of at an End tag.
-    fn stream(
-        &mut self,
-        start: usize,
-        end: usize,
-        depth: usize,
-        top: bool,
-    ) -> Result<usize, Error> {
-        if depth > self.limits.max_depth {
-            return Err(Error::new(
-                ErrorKind::Limit,
-                start,
-                format!(
-                    "records nest deeper than the {} level limit",
-                    self.limits.max_depth
-                ),
-            ));
-        }
-        self.max_depth = self.max_depth.max(depth);
-        let mut pos = start;
-        loop {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err(Error::new(ErrorKind::Cancelled, pos, "cancelled"));
-            }
-            if pos == end {
-                return Ok(pos);
-            }
-            if end - pos < 2 {
-                return Err(Error::new(
-                    ErrorKind::Truncated,
-                    pos,
-                    "the tag header is truncated",
-                ));
-            }
-            if self.tags.len() >= self.limits.max_tags {
+    /// which ends at the payload end instead of at an End tag. The explicit
+    /// stack keeps deep tag nesting off the Rust stack.
+    fn walk(&mut self, start: usize, end: usize) -> Result<usize, Error> {
+        let mut stack = vec![Frame {
+            pos: start,
+            end,
+            depth: 0,
+            top: true,
+        }];
+        while let Some(mut frame) = stack.pop() {
+            if frame.depth > self.limits.max_depth {
                 return Err(Error::new(
                     ErrorKind::Limit,
-                    pos,
-                    format!("the payload holds more than {} tags", self.limits.max_tags),
+                    frame.pos,
+                    format!(
+                        "records nest deeper than the {} level limit",
+                        self.limits.max_depth
+                    ),
                 ));
             }
-            let record_offset = pos;
-            let word = u16::from_le_bytes([self.bytes[pos], self.bytes[pos + 1]]);
-            pos += 2;
-            let code = word >> 6;
-            let short_len = usize::from(word & 0x3F);
-            let length = if short_len == 0x3F {
-                if end - pos < 4 {
+            self.max_depth = self.max_depth.max(frame.depth);
+            loop {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err(Error::new(ErrorKind::Cancelled, frame.pos, "cancelled"));
+                }
+                if frame.pos == frame.end {
+                    break;
+                }
+                if frame.end - frame.pos < 2 {
                     return Err(Error::new(
                         ErrorKind::Truncated,
-                        record_offset,
-                        "the extended tag length is truncated",
+                        frame.pos,
+                        "the tag header is truncated",
                     ));
                 }
-                let value = u32::from_le_bytes([
-                    self.bytes[pos],
-                    self.bytes[pos + 1],
-                    self.bytes[pos + 2],
-                    self.bytes[pos + 3],
-                ]);
-                pos += 4;
-                value
-            } else {
-                short_len as u32
-            };
-            let body_start = pos;
-            let body_end = body_start
-                .checked_add(length as usize)
-                .filter(|&body_end| body_end <= end)
-                .ok_or_else(|| {
-                    Error::new(
-                        ErrorKind::Truncated,
-                        record_offset,
-                        format!(
-                            "tag {code} declares {length} bytes, more than the {} left",
-                            end - body_start
-                        ),
-                    )
-                })?;
-            self.tags.push(Tag {
-                code,
-                length,
-                offset: record_offset,
-                body: body_start..body_end,
-                depth,
-            });
-            if top && depth == 0 {
-                self.top_level += 1;
-            }
-            pos = body_end;
-            if code == NESTED_TAG && length as usize >= NESTED_PREFIX_LEN {
-                // Two u16 values, then a record stream that must fill the
-                // body.
-                let nested_start = body_start + NESTED_PREFIX_LEN;
-                let nested_end = self.stream(nested_start, body_end, depth + 1, false)?;
-                if nested_end != body_end {
+                if self.tags.len() >= self.limits.max_tags {
                     return Err(Error::new(
-                        ErrorKind::Unterminated,
-                        nested_end,
-                        "the nested record stream does not fill its tag body",
+                        ErrorKind::Limit,
+                        frame.pos,
+                        format!("the payload holds more than {} tags", self.limits.max_tags),
                     ));
                 }
-            }
-            if !top && code == END && length == 0 {
-                return Ok(pos);
+                let record_offset = frame.pos;
+                let word = u16::from_le_bytes([self.bytes[frame.pos], self.bytes[frame.pos + 1]]);
+                frame.pos += 2;
+                let code = word >> 6;
+                let short_len = usize::from(word & 0x3F);
+                let length = if short_len == 0x3F {
+                    if frame.end - frame.pos < 4 {
+                        return Err(Error::new(
+                            ErrorKind::Truncated,
+                            record_offset,
+                            "the extended tag length is truncated",
+                        ));
+                    }
+                    let value = u32::from_le_bytes([
+                        self.bytes[frame.pos],
+                        self.bytes[frame.pos + 1],
+                        self.bytes[frame.pos + 2],
+                        self.bytes[frame.pos + 3],
+                    ]);
+                    frame.pos += 4;
+                    value
+                } else {
+                    short_len as u32
+                };
+                let body_start = frame.pos;
+                let body_end = body_start
+                    .checked_add(length as usize)
+                    .filter(|&body_end| body_end <= frame.end)
+                    .ok_or_else(|| {
+                        Error::new(
+                            ErrorKind::Truncated,
+                            record_offset,
+                            format!(
+                                "tag {code} declares {length} bytes, more than the {} left",
+                                frame.end - body_start
+                            ),
+                        )
+                    })?;
+                self.tags.push(Tag {
+                    code,
+                    length,
+                    offset: record_offset,
+                    body: body_start..body_end,
+                    depth: frame.depth,
+                });
+                if frame.top && frame.depth == 0 {
+                    self.top_level += 1;
+                }
+                frame.pos = body_end;
+                if code == NESTED_TAG && length as usize >= NESTED_PREFIX_LEN {
+                    // Two u16 values, then a record stream that must fill the
+                    // body.
+                    let nested_start = body_start + NESTED_PREFIX_LEN;
+                    stack.push(frame);
+                    stack.push(Frame {
+                        pos: nested_start,
+                        end: body_end,
+                        depth: stack.last().map_or(0, |parent| parent.depth) + 1,
+                        top: false,
+                    });
+                    break;
+                }
+                if !frame.top && code == END && length == 0 {
+                    if frame.pos != frame.end {
+                        return Err(Error::new(
+                            ErrorKind::Unterminated,
+                            frame.pos,
+                            "the nested record stream does not fill its tag body",
+                        ));
+                    }
+                    break;
+                }
             }
         }
+        Ok(end)
     }
 }

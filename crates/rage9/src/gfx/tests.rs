@@ -110,9 +110,13 @@ fn walks_the_nested_stream_of_tag_39() {
 }
 
 #[test]
-fn enforces_the_nesting_limit() {
+fn enforces_an_explicit_nesting_limit() {
+    let limits = Limits {
+        max_depth: 8,
+        ..Limits::default()
+    };
     let mut body = tag(END, &[]);
-    for _ in 0..=Limits::default().max_depth {
+    for _ in 0..=limits.max_depth {
         let mut next = u16v(0);
         next.extend_from_slice(&u16v(0));
         next.extend_from_slice(&body);
@@ -121,8 +125,24 @@ fn enforces_the_nesting_limit() {
     body.extend_from_slice(&tag(SHOW_FRAME, &[]));
     body.extend_from_slice(&tag(END, &[]));
     let bytes = payload(15, &body);
-    let err = parse(&bytes).unwrap_err();
+    let err = super::parse(&bytes, &limits, &AtomicBool::new(false)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Limit);
+}
+
+#[test]
+fn the_default_walk_crosses_the_former_depth_limit() {
+    let mut body = tag(END, &[]);
+    for _ in 0..12 {
+        let mut next = u16v(0);
+        next.extend_from_slice(&u16v(0));
+        next.extend_from_slice(&body);
+        body = tag(NESTED_TAG, &next);
+    }
+    body.extend_from_slice(&tag(SHOW_FRAME, &[]));
+    body.extend_from_slice(&tag(END, &[]));
+    let bytes = payload(15, &body);
+    let document = parse(&bytes).unwrap();
+    assert_eq!(document.max_depth, 12);
 }
 
 #[test]
