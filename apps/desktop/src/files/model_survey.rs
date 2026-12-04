@@ -843,7 +843,7 @@ fn dumps_chain_geometry_facts() {
         };
         let source = binary.source;
         let total = source.len();
-        if total > MAX_MODEL_BYTES {
+        if total > MODEL_SOURCE_BUDGET_BYTES {
             continue;
         }
         let Ok(bytes) = read_exact(&source, 0, total) else {
@@ -1029,7 +1029,7 @@ fn verifies_index_bone_proximity() {
         };
         let source = binary.source;
         let total = source.len();
-        if total > MAX_MODEL_BYTES {
+        if total > MODEL_SOURCE_BUDGET_BYTES {
             continue;
         }
         let Ok(bytes) = read_exact(&source, 0, total) else {

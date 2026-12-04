@@ -14,20 +14,20 @@ use lforge_texture::StoreSet;
 use super::Access;
 
 const MAX_CACHED_ROOTS: usize = 4;
-/// A model is decoded from a bounded in-memory copy of its native segments.
-/// The drawable decoder needs random access across the graphics segment for
-/// vertex buffers, index buffers and embedded textures, so the complete
-/// segments are materialized rather than read one small range at a time.
-/// Native page metadata bounds the exact read; a standalone resource uses the
-/// same limit before its boundary is inferred.
-const MAX_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+/// Memory the live model source copies may use together. The drawable decoder
+/// needs random access across the graphics segment for vertex buffers, index
+/// buffers and embedded textures, so the complete segments are materialized
+/// rather than read one small range at a time. This bounds how many may be
+/// live at once; a single model larger than the whole budget still loads when
+/// nothing else holds it, so its size alone never refuses a valid resource.
+const MODEL_SOURCE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
 static STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<StoreSet>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Aggregate ownership of model source buffers. The permit lives in
 /// `ResourceBytes`, so a source copy is counted until decoding has finished.
 static MODEL_SOURCE_BUDGET: LazyLock<Arc<MemoryBudget>> =
-    LazyLock::new(|| Arc::new(MemoryBudget::new(MAX_MODEL_BYTES)));
+    LazyLock::new(|| Arc::new(MemoryBudget::new(MODEL_SOURCE_BUDGET_BYTES)));
 
 pub struct LoadedModel {
     pub name: String,
@@ -171,18 +171,19 @@ impl MemoryBudget {
     }
 
     fn acquire(self: &Arc<Self>, bytes: u64, cancel: &AtomicBool) -> Result<MemoryPermit, String> {
-        if bytes > self.capacity {
-            return Err(format!(
-                "the resource needs {bytes} bytes, more than the {}-byte model source budget",
-                self.capacity
-            ));
-        }
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut used = self.used.lock().unwrap_or_else(|err| err.into_inner());
-        while used
-            .checked_add(bytes)
-            .is_none_or(|total| total > self.capacity)
-        {
+        loop {
+            let blocked = match used.checked_add(bytes) {
+                Some(total) if total <= self.capacity => false,
+                // The capacity bounds concurrent copies. A model larger than the
+                // whole budget may proceed while nothing else holds it, so its
+                // size alone does not refuse a valid resource.
+                _ => *used > 0,
+            };
+            if !blocked {
+                break;
+            }
             if cancel.load(Ordering::Relaxed) {
                 return Err("the model load was cancelled while waiting for source memory".into());
             }
@@ -415,20 +416,9 @@ fn read_resource_with_cancel(
             .system_len
             .checked_add(split.graphics_len)
             .ok_or_else(|| "the native resource layout overflows".to_string())?;
-        if total > MAX_MODEL_BYTES {
-            return Err(format!(
-                "the native resource needs {total} bytes, more than the {MAX_MODEL_BYTES}-byte model limit"
-            ));
-        }
         (split.system_len, total, true)
     } else {
-        let total = source.len();
-        if total > MAX_MODEL_BYTES {
-            return Err(format!(
-                "the resource is {total} bytes; no native page metadata is available and the {MAX_MODEL_BYTES}-byte inference limit was exceeded"
-            ));
-        }
-        (0, total, false)
+        (0, source.len(), false)
     };
     let permit = MODEL_SOURCE_BUDGET.acquire(total, cancel)?;
     let bytes = read_exact(&source, 0, total)?;
@@ -1260,15 +1250,17 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_standalone_resource_is_rejected() {
+    fn an_oversized_standalone_resource_is_not_refused_for_its_size() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("oversized.bin");
         let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_MODEL_BYTES + 1).unwrap();
+        file.set_len(MODEL_SOURCE_BUDGET_BYTES + 1).unwrap();
         let err = load_with_cancel(&path, &Access::none(), None, &AtomicBool::new(false))
             .err()
-            .expect("the oversized resource is rejected");
-        assert!(err.contains("inference limit"), "{err}");
+            .expect("a resource without a page layout is still refused");
+        // The refusal is about the layout, not the source size.
+        assert!(!err.contains("model limit"), "{err}");
+        assert!(!err.contains("inference limit"), "{err}");
     }
 
     #[test]
@@ -1282,13 +1274,16 @@ mod tests {
     }
 
     #[test]
-    fn the_model_source_budget_rejects_an_oversized_request() {
+    fn a_single_model_above_the_source_budget_is_not_refused_for_its_size() {
+        // The budget bounds concurrent copies, so one request larger than the
+        // whole capacity is granted when nothing else holds it.
         let budget = Arc::new(MemoryBudget::new(10));
-        let err = budget
+        let permit = budget
             .acquire(11, &AtomicBool::new(false))
-            .err()
-            .expect("over capacity");
-        assert!(err.contains("model source budget"), "{err}");
+            .expect("a single oversized source is allowed alone");
+        assert_eq!(budget.used(), 11);
+        drop(permit);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
@@ -1423,7 +1418,7 @@ mod tests {
                 };
                 let source = binary.source;
                 let total = source.len();
-                if total > MAX_MODEL_BYTES {
+                if total > MODEL_SOURCE_BUDGET_BYTES {
                     failures.push(format!(
                         "{}: {total} bytes is over the model source limit",
                         entry.path.display()
@@ -1675,7 +1670,7 @@ mod tests {
                 };
                 let source = binary.source;
                 let total = source.len();
-                if total > MAX_MODEL_BYTES {
+                if total > MODEL_SOURCE_BUDGET_BYTES {
                     unreadable += 1;
                     continue;
                 }
@@ -3180,7 +3175,7 @@ mod tests {
             };
             let source = binary.source;
             let total = source.len();
-            if total > MAX_MODEL_BYTES {
+            if total > MODEL_SOURCE_BUDGET_BYTES {
                 continue;
             }
             let Ok(bytes) = read_exact(&source, 0, total) else {
