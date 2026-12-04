@@ -1,9 +1,9 @@
-//! A bounded index of RDS5 stores below one directory.
+//! An index of RDS5 stores below one directory.
 //!
-//! Scanning reads only the container header, the ETPF descriptor count and the
-//! key table. The full block table is parsed lazily when a texture is first
-//! decoded, so opening a directory of large stores does not pay for every
-//! block.
+//! Scanning walks the whole directory tree and reads only the container
+//! header, the ETPF descriptor count and the key table. The full block table is
+//! parsed lazily when a texture is first decoded, so opening a directory of
+//! large stores does not pay for every block.
 
 use std::collections::HashMap;
 use std::fs;
@@ -15,8 +15,6 @@ use lforge_binary::Source;
 
 use super::{Error, Store};
 
-const MAX_STORES: usize = 512;
-const MAX_DEPTH: usize = 8;
 const MAX_DESCRIPTORS: usize = 4_000_000;
 const HEADER_LEN: u64 = 0x10;
 const RECORD_LEN: u64 = 8;
@@ -43,9 +41,8 @@ impl StoreSet {
     /// counts and keys are read.
     pub fn scan(root: &Path) -> Result<Self, Error> {
         let mut candidates = Vec::new();
-        collect(root, 0, &mut candidates)?;
+        collect(root, &mut candidates)?;
         candidates.sort();
-        candidates.truncate(MAX_STORES);
         let mut stores = Vec::with_capacity(candidates.len());
         let mut paths = Vec::with_capacity(candidates.len());
         for path in candidates {
@@ -66,12 +63,16 @@ impl StoreSet {
         }
         let mut by_key: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
         for (store_index, store) in stores.iter().enumerate() {
+            let store_index = u32::try_from(store_index)
+                .map_err(|_| Error::Invalid("the store index does not fit u32".into()))?;
             for (texture_index, &key) in store.keys.iter().enumerate() {
                 if key != 0 {
+                    let texture_index = u32::try_from(texture_index)
+                        .map_err(|_| Error::Invalid("the texture index does not fit u32".into()))?;
                     by_key
                         .entry(key)
                         .or_default()
-                        .push((store_index as u32, texture_index as u32));
+                        .push((store_index, texture_index));
                 }
             }
         }
@@ -210,32 +211,32 @@ fn scan_keys(path: &Path) -> Result<(Vec<u64>, usize), Error> {
     Ok((keys, count))
 }
 
-fn collect(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<(), Error> {
-    if depth > MAX_DEPTH || out.len() >= MAX_STORES {
-        return Ok(());
-    }
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if depth > 0 => {
-            log::debug!("skipping texture store directory {}: {err}", dir.display());
-            return Ok(());
-        }
-        Err(err) => return Err(Error::Io(err)),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            collect(&path, depth + 1, out)?;
-        } else if file_type.is_file()
-            && path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("ttpf"))
-        {
-            out.push(path);
-            if out.len() >= MAX_STORES {
-                return Ok(());
+fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Error> {
+    let mut stack = vec![(dir.to_path_buf(), true)];
+    while let Some((directory, is_root)) = stack.pop() {
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(err) if !is_root => {
+                log::debug!(
+                    "skipping texture store directory {}: {err}",
+                    directory.display()
+                );
+                continue;
+            }
+            Err(err) => return Err(Error::Io(err)),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                stack.push((path, false));
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ttpf"))
+            {
+                out.push(path);
             }
         }
     }

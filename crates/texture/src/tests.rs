@@ -411,6 +411,37 @@ fn bc7_interpolates_mode6_endpoints_and_alpha() {
     assert_eq!(image.rgba[15 * 4 + 3], 254);
 }
 
+#[test]
+fn store_scan_crosses_the_former_store_and_depth_caps() {
+    let temp = tempfile::tempdir().unwrap();
+    let block = vec![0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    let bytes = build(&[block], &[entry(4, 4, 71, 2, 1)]);
+    for index in 0..520 {
+        let path = temp.path().join(format!("store-{index:04}.ttpf"));
+        std::fs::write(path, &bytes).unwrap();
+    }
+    let mut deep = temp.path().to_path_buf();
+    for _ in 0..12 {
+        deep.push("nested");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    let deep_store = deep.join("deep.ttpf");
+    std::fs::write(&deep_store, &bytes).unwrap();
+
+    let set = super::StoreSet::scan(temp.path()).expect("scan");
+    assert_eq!(set.len(), 521);
+    assert_eq!(set.texture_count(), 521);
+    let deep_index = (0..set.len())
+        .find(|index| set.path(*index) == Some(deep_store.as_path()))
+        .expect("the store below the former depth cap is discovered");
+    let store = set.open(deep_index).expect("the deep store opens");
+    assert_eq!(store.len(), 1);
+    let beyond = set
+        .open(519)
+        .expect("a store beyond the former count cap opens");
+    assert_eq!(beyond.len(), 1);
+}
+
 /// Reproducible census for the 64 KiB layout claim. It scans every `.ttpf`
 /// store below the selected game root and compares the descriptor range with
 /// the 64 KiB mip-chain total for simple 2D, supported tile-0 textures.
