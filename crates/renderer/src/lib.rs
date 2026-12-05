@@ -385,7 +385,7 @@ impl Renderer {
             let slot = device_error.clone();
             device.on_uncaptured_error(std::sync::Arc::new(move |error: wgpu::Error| {
                 let mut slot = slot.lock().unwrap_or_else(|err| err.into_inner());
-                slot.get_or_insert_with(|| error.to_string());
+                slot.get_or_insert_with(|| format!("{error:?}"));
             }));
         }
 
