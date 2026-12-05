@@ -236,14 +236,75 @@ fn unsupported_formats_are_reported_not_decoded() {
 }
 
 #[test]
-fn a_texture_larger_than_the_limit_is_invalid() {
-    let bytes = build(&[vec![0; 16]], &[entry(16384, 16384, 28, 2, 1)]);
+fn the_14_bit_field_bounds_the_dimension() {
+    // 16384 is the largest value the descriptor's dimension field holds, and
+    // it is a dimension, not a refusal: the pixel count is bounded only by
+    // what the process can allocate for the decoded image.
+    let width = 16_384u32;
+    let height = 128u32;
+    let block = vec![0u8; (width as usize) * (height as usize) * 4];
+    let bytes = build(&[block], &[entry(width, height, 28, 2, 1)]);
+    let store = open(&bytes);
+    assert!(
+        matches!(store.textures()[0].status, Status::Decodable),
+        "{:?}",
+        store.textures()[0].status
+    );
+    assert_eq!(store.textures()[0].width, width);
+}
+
+/// A descriptor above the former 64 Mi-pixel acceptance limit is a valid
+/// texture. It is expensive: the block holds 512 MiB of decoded pixels.
+#[test]
+#[ignore = "stress: builds a 16384 x 8192 RGBA8 descriptor (512 MiB decoded)"]
+fn a_descriptor_above_the_former_pixel_limit_decodes() {
+    let (width, height) = (16_384u32, 8_192u32);
+    let mut block = vec![0u8; (width as usize) * (height as usize) * 4];
+    // A red texel at the origin, so the decode is identifiable.
+    block[0] = 255;
+    block[3] = 255;
+    let bytes = build(&[block], &[entry(width, height, 28, 2, 1)]);
     let store = open(&bytes);
     let texture = &store.textures()[0];
     assert!(
-        matches!(texture.status, Status::Invalid(_)),
+        matches!(texture.status, Status::Decodable),
         "{:?}",
         texture.status
+    );
+    assert!(u64::from(width) * u64::from(height) > 64 * 1024 * 1024);
+    let image = store.decode(0, 0, &AtomicBool::new(false)).expect("decode");
+    assert_eq!((image.width, image.height), (width, height));
+    assert_eq!(&image.rgba[..4], &[255, 0, 0, 255]);
+}
+
+/// A descriptor whose level sits beyond 256 MiB of stored bytes decodes, and
+/// the level, not its offset, is what is held.
+#[test]
+#[ignore = "stress: builds a 300 MiB tiled descriptor with a level at a 300 MiB offset"]
+fn a_level_beyond_the_former_byte_budget_decodes() {
+    let size = 300 * 1024 * 1024usize;
+    let mut block = vec![0u8; size];
+    // Levels are right-aligned in the descriptor range: level 0 is its last
+    // 0x1000 bytes, and its tiled level starts at the tile's first element.
+    let level_start = size - 0x1000;
+    block[level_start..level_start + 8]
+        .copy_from_slice(&[0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    let bytes = build(&[block], &[entry_tiled(4, 4, 71, 2, 1, 1)]);
+    let store = open(&bytes);
+    let texture = &store.textures()[0];
+    assert!(
+        texture.encoded_len > 256 * 1024 * 1024,
+        "the descriptor is beyond the former budget"
+    );
+    let level = store
+        .level(0, 0, &AtomicBool::new(false))
+        .expect("a level at a large offset");
+    // The deswizzle drops the tile padding: the level is one BC1 block, taken
+    // from the end of a 300 MiB descriptor range.
+    assert_eq!(level.data.len(), 8, "the level, not the prefix");
+    assert_eq!(
+        &level.data[..8],
+        &[0x00, 0xF8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
     );
 }
 

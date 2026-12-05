@@ -34,10 +34,9 @@ use std::sync::atomic::AtomicBool;
 use lforge_binary::Source;
 use lforge_rage9::rds5::{self, Container, DescriptorRange, Limits};
 
-/// The largest edge a decoded texture may have.
+/// The largest edge a decoded texture may have. It is the RDS5 descriptor's
+/// own 14-bit dimension field: no well-formed level can exceed it.
 pub const MAX_EDGE: u32 = 16 * 1024;
-/// The largest pixel count a decoded texture may have.
-pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -518,15 +517,6 @@ fn classify(
                 "{} × {} exceeds the {MAX_EDGE}-pixel edge limit",
                 entry.width(),
                 entry.height()
-            )),
-            Vec::new(),
-        );
-    }
-    let pixels = u64::from(entry.width()) * u64::from(entry.height());
-    if pixels > MAX_PIXELS {
-        return (
-            Status::Invalid(format!(
-                "{pixels} pixels exceed the {MAX_PIXELS}-pixel limit"
             )),
             Vec::new(),
         );

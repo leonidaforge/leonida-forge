@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use lforge_rage9::dictionary::{self, NameCheck};
 
 use super::dictionary::classify;
-use super::{Error, MAX_EDGE, MAX_PIXELS, SourceLevel, TextureInfo, pixel_format, swizzle};
+use super::{Error, MAX_EDGE, SourceLevel, TextureInfo, pixel_format, swizzle};
 
 /// One texture record embedded in a drawable resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +46,6 @@ pub fn embedded_textures(system: &[u8], graphics: &[u8]) -> Vec<EmbeddedTexture>
             && record.height > 0
             && u32::from(record.width) <= MAX_EDGE
             && u32::from(record.height) <= MAX_EDGE
-            && u64::from(record.width) * u64::from(record.height) <= MAX_PIXELS
         {
             parsed.push(record);
             at += dictionary::RECORD_LEN as usize;

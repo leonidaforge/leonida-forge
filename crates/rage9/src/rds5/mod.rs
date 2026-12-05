@@ -132,8 +132,16 @@ impl Default for Limits {
             max_len: 4 << 30,
             max_records: u32::MAX,
             max_entries: u32::MAX,
-            max_block_stored: 256 << 20,
-            max_block_len: 64 << 20,
+            // A block's stored range lies inside the container, so the
+            // container bound is its bound.
+            max_block_stored: 4 << 30,
+            // A block decodes to its declared virtual length. The cumulative
+            // budget below stops an expanding stream; a per-block ceiling
+            // would refuse a valid block for its declared size alone.
+            max_block_len: u64::MAX,
+            // One texture descriptor holds at most a level and its mips, so
+            // this covers any valid descriptor while bounding an expanding
+            // stream.
             max_total_len: 1 << 30,
         }
     }

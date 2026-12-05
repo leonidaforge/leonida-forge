@@ -7,8 +7,8 @@ use lforge_binary::{Source, read_at};
 use lforge_rage9::dictionary;
 
 use super::{
-    Codec, Error, Image, LevelInfo, MAX_EDGE, MAX_PIXELS, SourceLevel, Status, TextureInfo,
-    pixel_format, swizzle,
+    Codec, Error, Image, LevelInfo, MAX_EDGE, SourceLevel, Status, TextureInfo, pixel_format,
+    swizzle,
 };
 
 /// A type-5 RAGE resource whose system segment passes the dictionary grammar.
@@ -213,14 +213,6 @@ pub(crate) fn classify(
     if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
         return (
             Status::Invalid(format!("the record declares {width} x {height}")),
-            Vec::new(),
-        );
-    }
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return (
-            Status::Invalid(format!(
-                "{width} x {height} exceeds the {MAX_PIXELS}-pixel limit"
-            )),
             Vec::new(),
         );
     }

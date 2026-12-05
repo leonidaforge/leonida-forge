@@ -1,16 +1,11 @@
 //! Linear and block pixel decoders.
 
-use super::{Codec, Error, MAX_EDGE, MAX_PIXELS};
+use super::{Codec, Error, MAX_EDGE};
 
 pub(crate) fn decode(codec: Codec, data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     if width == 0 || height == 0 || width > MAX_EDGE || height > MAX_EDGE {
         return Err(Error::Invalid(format!(
             "the decoded dimensions are {width} x {height}"
-        )));
-    }
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return Err(Error::Invalid(format!(
-            "{width} x {height} exceeds the {MAX_PIXELS}-pixel limit"
         )));
     }
     match codec {
@@ -34,6 +29,24 @@ fn check(data: &[u8], need: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// An RGBA8 image buffer, reserved fallibly: a texture the process cannot hold
+/// is a resource failure, not an invalid texture.
+fn rgba_buffer(width: u32, height: u32) -> Result<Vec<u8>, Error> {
+    let len = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(4))
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| Error::Invalid(format!("{width} x {height} overflows a buffer")))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|err| {
+        Error::Invalid(format!(
+            "cannot hold a {width} x {height} image ({len} bytes) in memory: {err}"
+        ))
+    })?;
+    out.resize(len, 0);
+    Ok(out)
+}
+
 fn linear_rgba8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     let need = Codec::Rgba8.level_len(width, height);
     check(data, need)?;
@@ -45,7 +58,7 @@ fn r16_float(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
     let need = Codec::R16Float.level_len(width, height);
     check(data, need)?;
     let pixels = width as usize * height as usize;
-    let mut out = vec![0u8; pixels * 4];
+    let mut out = rgba_buffer(width, height)?;
     for i in 0..pixels {
         let bits = u16::from(data[i * 2]) | u16::from(data[i * 2 + 1]) << 8;
         let value = half::f16::from_bits(bits).to_f32();
@@ -73,7 +86,7 @@ fn compressed(
     check(data, need)?;
     let bw = width.div_ceil(4) as usize;
     let bh = height.div_ceil(4) as usize;
-    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let mut out = rgba_buffer(width, height)?;
     let stride = block_len as usize;
     for by in 0..bh {
         for bx in 0..bw {
@@ -103,7 +116,7 @@ fn compressed_r8(
     check(data, need)?;
     let bw = width.div_ceil(4) as usize;
     let bh = height.div_ceil(4) as usize;
-    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let mut out = rgba_buffer(width, height)?;
     let stride = block_len as usize;
     for by in 0..bh {
         for bx in 0..bw {
@@ -136,7 +149,7 @@ fn compressed_rg8(
     check(data, need)?;
     let bw = width.div_ceil(4) as usize;
     let bh = height.div_ceil(4) as usize;
-    let mut out = vec![0u8; width as usize * height as usize * 4];
+    let mut out = rgba_buffer(width, height)?;
     let stride = block_len as usize;
     for by in 0..bh {
         for bx in 0..bw {
