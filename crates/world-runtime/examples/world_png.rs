@@ -5,7 +5,9 @@
 //! the interactive window receives.
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use lforge_renderer::{Background, OrbitCamera, Renderer};
 use lforge_world::{DiscoveryLimits, ProbeRequest};
@@ -46,6 +48,9 @@ struct Options {
     width: u32,
     height: u32,
     max_asset_bytes: u64,
+    max_decoded_bytes: u64,
+    cancel_after_ms: Option<u64>,
+    scene_limits: lforge_world_runtime::SceneLimits,
     map_budget: usize,
     archive_budget: usize,
     support_budget: u64,
@@ -109,14 +114,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         archive_root,
         executable,
         max_asset_bytes: options.max_asset_bytes,
+        max_decoded_bytes: options.max_decoded_bytes,
         texture_root: options.textures.then(|| options.game_root.clone()),
+        scene_limits: options.scene_limits,
     };
-    let cancel = AtomicBool::new(false);
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Some(delay) = options.cancel_after_ms {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(delay));
+            cancel.store(true, Ordering::Relaxed);
+        });
+    }
     let loaded = load(&request, &cancel)?;
     for report in &loaded.reports {
         println!(
-            "probe {}: {} placements, {} resolved assets, {} terrain tiles",
+            "probe {}: status {}, {} placements, {} resolved assets, {} terrain tiles",
             report.scope,
+            report.status.name(),
             report.placements.len(),
             report.summary.resolved_assets,
             report.summary.terrain_tiles
@@ -131,14 +146,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loaded.counts.skipped_unresolved
     );
     println!(
-        "geometry: {} meshes, {} materials, {} textures, {} vertices, {} triangles, bounds {:?}",
-        loaded.scene.meshes.len(),
-        loaded.scene.materials.len(),
-        loaded.scene.textures.len(),
-        loaded.scene.vertex_count(),
-        loaded.scene.triangle_count(),
+        "geometry: {} meshes, {} materials, {} texture slots, {} vertices, {} triangles, bounds {:?}",
+        loaded.counts.scene_meshes,
+        loaded.counts.scene_materials,
+        loaded.counts.scene_textures,
+        loaded.counts.scene_vertices,
+        loaded.counts.scene_triangles,
         loaded.scene.bounds
     );
+    println!(
+        "budget: {} / {} decoded bytes ({} asset, {} texture), {} cache hits, {} unique assets",
+        loaded.budget.decoded_bytes,
+        loaded.budget.limit,
+        loaded.budget.asset_bytes,
+        loaded.budget.texture_bytes,
+        loaded.budget.cache_hits,
+        loaded.budget.unique_assets
+    );
+    if let Some(textures) = loaded.textures {
+        println!(
+            "textures: {} lookups, {} resolved, {} unique, {} missing, {} failed, {} ambiguous, {} bytes",
+            textures.lookups,
+            textures.resolved,
+            textures.unique,
+            textures.missing,
+            textures.failed,
+            textures.ambiguous,
+            textures.bytes
+        );
+    }
     for diagnostic in loaded.diagnostics.iter().take(20) {
         println!("diagnostic: {diagnostic}");
     }
@@ -183,6 +219,9 @@ fn parse_options() -> Result<Options, Box<dyn std::error::Error>> {
         width: 1280,
         height: 720,
         max_asset_bytes: 64 * 1024 * 1024,
+        max_decoded_bytes: 1024 * 1024 * 1024,
+        cancel_after_ms: None,
+        scene_limits: lforge_world_runtime::SceneLimits::default(),
         map_budget: 256,
         archive_budget: 4096,
         support_budget: 256 * 1024 * 1024,
@@ -214,6 +253,17 @@ fn parse_options() -> Result<Options, Box<dyn std::error::Error>> {
             "--asset-budget" => {
                 options.max_asset_bytes =
                     args.next().ok_or("--asset-budget needs bytes")?.parse()?
+            }
+            "--decoded-budget" => {
+                options.max_decoded_bytes =
+                    args.next().ok_or("--decoded-budget needs bytes")?.parse()?
+            }
+            "--cancel-after-ms" => {
+                options.cancel_after_ms = Some(
+                    args.next()
+                        .ok_or("--cancel-after-ms needs milliseconds")?
+                        .parse()?,
+                )
             }
             "--map-budget" => {
                 options.map_budget = args.next().ok_or("--map-budget needs a count")?.parse()?

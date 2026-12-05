@@ -119,14 +119,23 @@ impl WorldViewer {
 
         let (tx, rx) = mpsc::channel::<Request>();
         let (response_tx, response_rx) = mpsc::channel::<Response>();
-        std::thread::Builder::new()
+        if let Err(error) = std::thread::Builder::new()
             .name("world-viewer-render".into())
             .spawn(move || render_loop(scene, rx, response_tx))
-            .ok();
+        {
+            self.status = format!("Renderer thread failed to start: {error}");
+            cx.notify();
+            return;
+        }
         self.render_tx = Some(tx);
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                while let Ok(response) = response_rx.try_recv() {
+                loop {
+                    let response = match response_rx.try_recv() {
+                        Ok(response) => response,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    };
                     let result = match response {
                         Response::Ready(adapter) => this.update(cx, |this, cx| {
                             this.status = format!("Renderer ready: {adapter}");
@@ -383,7 +392,9 @@ fn build_request(options: &Options) -> WorldSceneRequest {
         archive_root: options.game_root.join("levels.rpf"),
         executable,
         max_asset_bytes: 64 * 1024 * 1024,
+        max_decoded_bytes: 1024 * 1024 * 1024,
         texture_root: options.textures.then(|| options.game_root.clone()),
+        scene_limits: lforge_world_runtime::SceneLimits::default(),
     }
 }
 

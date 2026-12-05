@@ -3,14 +3,14 @@
 //! This crate deliberately holds no persistent state. Every scene is decoded
 //! from the installed game while the caller is running, and every map, asset
 //! and texture it produces is released with the returned value. The scene is
-//! bounded by the caller's [`ProbeRequest`] limits and by a single decoded
-//! asset budget.
+//! bounded by the caller's [`ProbeRequest`] limits, per-asset and aggregate
+//! decoded-byte budgets, and expanded-scene limits.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use lforge_core::access::{
     self, AccessOptions, Archive, ExecutableContext, NameTables, NestedLimits,
@@ -59,6 +59,52 @@ pub struct SceneProbe {
     pub filter: SceneFilter,
 }
 
+/// Hard bounds on the assembled scene.
+///
+/// These are counts of the expanded scene the renderer receives, not source
+/// archive bytes. Zero is rejected because a scene with no capacity is not a
+/// useful runtime request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SceneLimits {
+    pub max_instances: usize,
+    pub max_vertices: u64,
+    pub max_triangles: u64,
+    pub max_indices: u64,
+    pub max_materials: usize,
+    pub max_textures: usize,
+}
+
+impl Default for SceneLimits {
+    fn default() -> Self {
+        Self {
+            max_instances: 100_000,
+            max_vertices: 50_000_000,
+            max_triangles: 50_000_000,
+            max_indices: 150_000_000,
+            max_materials: 1_000_000,
+            max_textures: 1_000_000,
+        }
+    }
+}
+
+impl SceneLimits {
+    fn validate(self) -> Result<(), LoadError> {
+        if self.max_instances == 0
+            || self.max_vertices == 0
+            || self.max_triangles == 0
+            || self.max_indices == 0
+            || self.max_materials == 0
+            || self.max_textures == 0
+        {
+            return Err(LoadError::InvalidRequest(
+                "scene instance, vertex, triangle, index, material and texture limits must be positive"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// One runtime load request.
 #[derive(Clone, Debug)]
 pub struct WorldSceneRequest {
@@ -69,11 +115,16 @@ pub struct WorldSceneRequest {
     pub archive_root: PathBuf,
     /// The game executable that supplies canonical names and access tables.
     pub executable: PathBuf,
-    /// Maximum bytes for one decoded asset.
+    /// Maximum bytes for one decoded asset payload.
     pub max_asset_bytes: u64,
+    /// Maximum cumulative bytes for unique decoded asset payloads and external
+    /// texture payloads. Cache hits add no bytes.
+    pub max_decoded_bytes: u64,
     /// Optional game root whose `data/ttdb` holds texture stores; `None` uses
     /// neutral material colours.
     pub texture_root: Option<PathBuf>,
+    /// Hard bounds on the expanded scene.
+    pub scene_limits: SceneLimits,
 }
 
 impl WorldSceneRequest {
@@ -85,9 +136,15 @@ impl WorldSceneRequest {
         }
         if self.max_asset_bytes == 0 {
             return Err(LoadError::InvalidRequest(
-                "the decoded asset budget must be positive".into(),
+                "the per-asset decoded byte budget must be positive".into(),
             ));
         }
+        if self.max_decoded_bytes == 0 {
+            return Err(LoadError::InvalidRequest(
+                "the aggregate decoded byte budget must be positive".into(),
+            ));
+        }
+        self.scene_limits.validate()?;
         if !self.archive_root.is_file() {
             return Err(LoadError::InvalidRequest(format!(
                 "archive root does not exist: {}",
@@ -109,6 +166,8 @@ pub struct WorldScene {
     pub scene: Scene,
     pub reports: Vec<ProbeReport>,
     pub counts: SceneCounts,
+    pub budget: BudgetReport,
+    pub textures: Option<TextureUsageReport>,
     pub diagnostics: Vec<String>,
 }
 
@@ -119,7 +178,46 @@ pub struct SceneCounts {
     pub skipped_unresolved: usize,
     pub skipped_dictionary: usize,
     pub unique_assets: usize,
+    pub cache_hits: usize,
     pub terrain_instances: usize,
+    pub scene_meshes: u64,
+    pub scene_vertices: u64,
+    pub scene_triangles: u64,
+    pub scene_indices: u64,
+    pub scene_materials: u64,
+    pub scene_textures: u64,
+}
+
+/// Byte accounting for one scene load.
+///
+/// `asset_bytes` and `texture_bytes` are cumulative unique payload bytes. They
+/// do not describe the retained decoded `Scene`, GPU memory or peak process
+/// memory. `cache_hits` counts placements that reused a decoded asset and added
+/// no payload bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BudgetReport {
+    pub limit: u64,
+    pub asset_bytes: u64,
+    pub texture_bytes: u64,
+    pub decoded_bytes: u64,
+    pub cache_hits: usize,
+    pub unique_assets: usize,
+}
+
+/// External texture-provider outcomes for one load.
+///
+/// These counters describe provider lookups, not the expanded scene's texture
+/// slots. Embedded textures are included in [`SceneCounts::scene_textures`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TextureUsageReport {
+    pub lookups: u64,
+    pub resolved: u64,
+    pub unique: u64,
+    pub missing: u64,
+    pub failed: u64,
+    pub ambiguous: u64,
+    pub bytes: u64,
+    pub limit_hit: bool,
 }
 
 /// Why a runtime scene could not be assembled.
@@ -129,6 +227,7 @@ pub enum LoadError {
     Probe(ProbeError),
     Archive(String),
     Decode(String),
+    Budget(String),
     Cancelled,
 }
 
@@ -139,6 +238,7 @@ impl fmt::Display for LoadError {
             Self::Probe(error) => write!(f, "resolver failed: {error}"),
             Self::Archive(reason) => write!(f, "asset archive error: {reason}"),
             Self::Decode(reason) => write!(f, "asset decode error: {reason}"),
+            Self::Budget(reason) => write!(f, "resource budget exceeded: {reason}"),
             Self::Cancelled => f.write_str("the scene load was cancelled"),
         }
     }
@@ -155,45 +255,191 @@ impl From<ProbeError> for LoadError {
     }
 }
 
-struct Stores(Option<StoreSet>);
+struct DecodeBudget {
+    limit: u64,
+    used: Mutex<u64>,
+    asset_used: Mutex<u64>,
+    hit: AtomicBool,
+}
 
-impl TextureProvider for Stores {
+impl DecodeBudget {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            used: Mutex::new(0),
+            asset_used: Mutex::new(0),
+            hit: AtomicBool::new(false),
+        }
+    }
+
+    fn remaining(&self) -> u64 {
+        let used = *self.used.lock().unwrap_or_else(|error| error.into_inner());
+        self.limit.saturating_sub(used)
+    }
+
+    fn reserve(&self, bytes: u64, asset: bool) -> Result<(), String> {
+        let mut used = self.used.lock().unwrap_or_else(|error| error.into_inner());
+        let next = used.checked_add(bytes).ok_or_else(|| {
+            self.hit.store(true, Ordering::Relaxed);
+            format!("the decoded byte count overflows at {used} + {bytes}")
+        })?;
+        if next > self.limit {
+            self.hit.store(true, Ordering::Relaxed);
+            return Err(format!(
+                "the decoded byte total would be {next}, over the {} byte limit",
+                self.limit
+            ));
+        }
+        *used = next;
+        if asset {
+            let mut assets = self
+                .asset_used
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *assets = assets.checked_add(bytes).unwrap_or(u64::MAX);
+        }
+        Ok(())
+    }
+
+    fn reserve_asset(&self, bytes: u64) -> Result<(), String> {
+        self.reserve(bytes, true)
+    }
+
+    fn reserve_texture(&self, bytes: u64) -> Result<(), String> {
+        self.reserve(bytes, false)
+    }
+
+    fn used(&self) -> u64 {
+        *self.used.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn asset_used(&self) -> u64 {
+        *self
+            .asset_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn limit_hit(&self) -> bool {
+        self.hit.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Default)]
+struct TextureUsage {
+    lookups: AtomicU64,
+    resolved: AtomicU64,
+    unique: Mutex<HashSet<u64>>,
+    missing: AtomicU64,
+    failed: AtomicU64,
+    ambiguous: AtomicU64,
+    bytes: AtomicU64,
+    limit_hit: AtomicBool,
+}
+
+impl TextureUsage {
+    fn report(&self) -> TextureUsageReport {
+        TextureUsageReport {
+            lookups: self.lookups.load(Ordering::Relaxed),
+            resolved: self.resolved.load(Ordering::Relaxed),
+            unique: self
+                .unique
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .len() as u64,
+            missing: self.missing.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+            ambiguous: self.ambiguous.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            limit_hit: self.limit_hit.load(Ordering::Relaxed),
+        }
+    }
+}
+
+struct Stores<'a> {
+    stores: Option<StoreSet>,
+    budget: Arc<DecodeBudget>,
+    usage: Arc<TextureUsage>,
+    cancel: &'a AtomicBool,
+}
+
+impl TextureProvider for Stores<'_> {
     fn resolve(&self, reference: &model::TextureReference) -> model::TextureResolution {
-        let Some(stores) = &self.0 else {
+        self.usage.lookups.fetch_add(1, Ordering::Relaxed);
+        let Some(stores) = &self.stores else {
+            self.usage.missing.fetch_add(1, Ordering::Relaxed);
             return model::TextureResolution::Missing;
         };
         match stores.find(reference.key64).as_slice() {
-            [] => model::TextureResolution::Missing,
+            [] => {
+                self.usage.missing.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Missing
+            }
             [(store_index, texture_index)] => {
                 let store = match stores.open(*store_index) {
                     Ok(store) => store,
-                    Err(error) => return model::TextureResolution::Failed(error.to_string()),
+                    Err(error) => {
+                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                        return model::TextureResolution::Failed(error.to_string());
+                    }
                 };
                 let Some(info) = store.textures().get(*texture_index as usize) else {
+                    self.usage.failed.fetch_add(1, Ordering::Relaxed);
                     return model::TextureResolution::Failed(
                         "texture descriptor disappeared".into(),
                     );
                 };
-                match store.level(*texture_index, 0, &AtomicBool::new(false)) {
-                    Ok(level) => model::TextureResolution::Resolved(model::ResolvedTexture {
-                        level,
-                        source: info.dimensions().to_string(),
-                    }),
-                    Err(error) => model::TextureResolution::Failed(error.to_string()),
+                match store.level(*texture_index, 0, self.cancel) {
+                    Ok(level) => {
+                        let bytes = level.data.len() as u64;
+                        let first = self
+                            .usage
+                            .unique
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(reference.key64);
+                        if first {
+                            if let Err(error) = self.budget.reserve_texture(bytes) {
+                                self.usage.limit_hit.store(true, Ordering::Relaxed);
+                                self.usage
+                                    .unique
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .remove(&reference.key64);
+                                return model::TextureResolution::Failed(error);
+                            }
+                            self.usage.bytes.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                        self.usage.resolved.fetch_add(1, Ordering::Relaxed);
+                        model::TextureResolution::Resolved(model::ResolvedTexture {
+                            level,
+                            source: info.dimensions().to_string(),
+                        })
+                    }
+                    Err(error) => {
+                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                        model::TextureResolution::Failed(error.to_string())
+                    }
                 }
             }
-            candidates => model::TextureResolution::Ambiguous(
-                candidates
-                    .iter()
-                    .map(|(store, texture)| format!("{store}#{texture}"))
-                    .collect(),
-            ),
+            candidates => {
+                self.usage.ambiguous.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Ambiguous(
+                    candidates
+                        .iter()
+                        .map(|(store, texture)| format!("{store}#{texture}"))
+                        .collect(),
+                )
+            }
         }
     }
 }
 
 /// Loads one bounded scene from the installed game.
 pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldScene, LoadError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LoadError::Cancelled);
+    }
     request.validate()?;
 
     let stores = match &request.texture_root {
@@ -203,53 +449,120 @@ pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldSce
         ),
         None => None,
     };
-    let provider = Stores(stores);
-    load_with_provider(request, &provider, cancel)
+    let budget = Arc::new(DecodeBudget::new(request.max_decoded_bytes));
+    let usage = Arc::new(TextureUsage::default());
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LoadError::Cancelled);
+    }
+    let provider = Stores {
+        stores,
+        budget: budget.clone(),
+        usage: usage.clone(),
+        cancel,
+    };
+    let mut scene = load_inner(request, &provider, cancel, budget.clone())?;
+    scene.textures = Some(usage.report());
+    Ok(scene)
 }
 
 /// Loads one bounded scene with a caller-supplied texture provider.
+///
+/// Texture payloads resolved by a caller-supplied provider are outside this
+/// crate's byte accounting; [`WorldScene::textures`] is `None` in that case.
 pub fn load_with_provider(
     request: &WorldSceneRequest,
     provider: &dyn TextureProvider,
     cancel: &AtomicBool,
 ) -> Result<WorldScene, LoadError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LoadError::Cancelled);
+    }
     request.validate()?;
+    let budget = Arc::new(DecodeBudget::new(request.max_decoded_bytes));
+    load_inner(request, provider, cancel, budget)
+}
+
+fn load_inner(
+    request: &WorldSceneRequest,
+    provider: &dyn TextureProvider,
+    cancel: &AtomicBool,
+    budget: Arc<DecodeBudget>,
+) -> Result<WorldScene, LoadError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LoadError::Cancelled);
+    }
     let reader = AssetReader::open(&request.archive_root, &request.executable, cancel)?;
 
     let mut reports = Vec::with_capacity(request.probes.len());
     let mut scene = Scene::default();
-    let mut cache: HashMap<String, Arc<Scene>> = HashMap::new();
+    let mut cache: HashMap<AssetCacheKey, Arc<DecodedAsset>> = HashMap::new();
     let mut counts = SceneCounts::default();
     let mut diagnostics = Vec::new();
+    let archive_root_name = request
+        .archive_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".into());
+    let mut executable_identity: Option<String> = None;
 
     for scene_probe in &request.probes {
         if cancel.load(Ordering::Relaxed) {
             return Err(LoadError::Cancelled);
         }
         let report = run_probe_with_cancel(&scene_probe.request, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(LoadError::Cancelled);
+        }
+        if let Some(identity) = &executable_identity {
+            if identity != &report.build.executable_sha256 {
+                return Err(LoadError::InvalidRequest(
+                    "probes resolved against different game executable builds".into(),
+                ));
+            }
+        } else {
+            executable_identity = Some(report.build.executable_sha256.clone());
+        }
+        let probe_build = format!("{}|{archive_root_name}", report.build.executable_sha256);
         for placement in &report.placements {
             if !scene_probe.filter.includes(placement) {
                 continue;
             }
-            counts.selected += 1;
+            counts.selected = counts.selected.saturating_add(1);
             if placement.map.path.display().contains("terrain") {
-                counts.terrain_instances += 1;
+                counts.terrain_instances = counts.terrain_instances.saturating_add(1);
             }
-            append_placement(
+            let result = append_placement(
                 &reader,
                 provider,
                 cancel,
+                &budget,
                 &mut scene,
                 &mut cache,
                 &mut counts,
                 &mut diagnostics,
                 placement,
                 request.max_asset_bytes,
-            )?;
+                request.scene_limits,
+                &probe_build,
+            );
+            if let Err(error) = result {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(LoadError::Cancelled);
+                }
+                return Err(error);
+            }
         }
         reports.push(report);
     }
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(LoadError::Cancelled);
+    }
+    if budget.limit_hit() {
+        return Err(LoadError::Budget(
+            "the decoded asset or texture budget was exhausted".into(),
+        ));
+    }
     if counts.placed == 0 {
         return Err(LoadError::Decode(
             "no resolved placement produced geometry".into(),
@@ -263,13 +576,144 @@ pub fn load_with_provider(
             .map(|diagnostic| diagnostic.reason),
     );
     scene.recompute_bounds();
+    counts.scene_meshes = scene.meshes.len() as u64;
+    counts.scene_vertices = scene.vertex_count() as u64;
+    counts.scene_triangles = scene.triangle_count() as u64;
+    counts.scene_indices = scene
+        .meshes
+        .iter()
+        .flat_map(|mesh| &mesh.primitives)
+        .map(|primitive| primitive.indices.len() as u64)
+        .sum();
+    counts.scene_materials = scene.materials.len() as u64;
+    counts.scene_textures = scene.textures.len() as u64;
+    let decoded_bytes = budget.used();
+    let asset_bytes = budget.asset_used();
+    let texture_bytes = decoded_bytes.saturating_sub(asset_bytes);
+    let budget_report = BudgetReport {
+        limit: request.max_decoded_bytes,
+        asset_bytes,
+        texture_bytes,
+        decoded_bytes,
+        cache_hits: counts.cache_hits,
+        unique_assets: counts.unique_assets,
+    };
 
     Ok(WorldScene {
         scene,
         reports,
         counts,
+        budget: budget_report,
+        textures: None,
         diagnostics,
     })
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct AssetCacheKey {
+    build: String,
+    identity: String,
+    kind: &'static str,
+    max_asset_bytes: u64,
+}
+
+impl AssetCacheKey {
+    fn new(build: &str, asset: &lforge_world::AssetReference, max_asset_bytes: u64) -> Self {
+        let resource = &asset.resource;
+        Self {
+            build: build.to_string(),
+            identity: format!(
+                "{}|row:{}|key32:{:?}|key64:{:?}|type:{:?}",
+                resource.path.identity(),
+                resource.row,
+                resource.key32,
+                resource.key64,
+                resource.type_id
+            ),
+            kind: asset.kind.name(),
+            max_asset_bytes,
+        }
+    }
+}
+
+struct DecodedAsset {
+    scene: Scene,
+    vertices: u64,
+    triangles: u64,
+    indices: u64,
+    materials: u64,
+    textures: u64,
+}
+
+impl DecodedAsset {
+    fn new(scene: Scene) -> Self {
+        let vertices = scene.vertex_count() as u64;
+        let triangles = scene.triangle_count() as u64;
+        let indices = scene
+            .meshes
+            .iter()
+            .flat_map(|mesh| &mesh.primitives)
+            .map(|primitive| primitive.indices.len() as u64)
+            .sum();
+        let materials = scene.materials.len() as u64;
+        let textures = scene.textures.len() as u64;
+        Self {
+            scene,
+            vertices,
+            triangles,
+            indices,
+            materials,
+            textures,
+        }
+    }
+}
+
+fn ensure_scene_limits(
+    limits: SceneLimits,
+    instances: usize,
+    vertices: u64,
+    triangles: u64,
+    indices: u64,
+    materials: u64,
+    textures: u64,
+) -> Result<(), LoadError> {
+    if instances > limits.max_instances {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {instances} instances, over the {} instance limit",
+            limits.max_instances
+        )));
+    }
+    if vertices > limits.max_vertices {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {vertices} vertices, over the {} vertex limit",
+            limits.max_vertices
+        )));
+    }
+    if triangles > limits.max_triangles {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {triangles} triangles, over the {} triangle limit",
+            limits.max_triangles
+        )));
+    }
+    if indices > limits.max_indices {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {indices} indices, over the {} index limit",
+            limits.max_indices
+        )));
+    }
+    if materials > limits.max_materials as u64 {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {materials} materials, over the {} material limit",
+            limits.max_materials
+        )));
+    }
+    if textures > limits.max_textures as u64 {
+        return Err(LoadError::Budget(format!(
+            "the scene would hold {textures} textures, over the {} texture limit",
+            limits.max_textures
+        )));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -277,15 +721,18 @@ fn append_placement(
     reader: &AssetReader,
     provider: &dyn TextureProvider,
     cancel: &AtomicBool,
+    budget: &DecodeBudget,
     scene: &mut Scene,
-    cache: &mut HashMap<String, Arc<Scene>>,
+    cache: &mut HashMap<AssetCacheKey, Arc<DecodedAsset>>,
     counts: &mut SceneCounts,
     diagnostics: &mut Vec<String>,
     placement: &Placement,
     max_asset_bytes: u64,
+    scene_limits: SceneLimits,
+    build: &str,
 ) -> Result<(), LoadError> {
     let Some(transform) = placement.transform.as_resolved() else {
-        counts.skipped_unresolved += 1;
+        counts.skipped_unresolved = counts.skipped_unresolved.saturating_add(1);
         diagnostics.push(format!(
             "placement at {:?} has no valid transform: {}",
             placement.position,
@@ -297,7 +744,7 @@ fn append_placement(
         return Ok(());
     };
     let Some(asset) = placement.asset.as_resolved() else {
-        counts.skipped_unresolved += 1;
+        counts.skipped_unresolved = counts.skipped_unresolved.saturating_add(1);
         diagnostics.push(format!(
             "placement at {:?} has no resolved asset: {}",
             placement.position,
@@ -309,7 +756,7 @@ fn append_placement(
         return Ok(());
     };
     if asset.kind == AssetKind::DrawableDictionary {
-        counts.skipped_dictionary += 1;
+        counts.skipped_dictionary = counts.skipped_dictionary.saturating_add(1);
         diagnostics.push(format!(
             "drawable dictionary {} is resolved but not decoded at runtime",
             asset.resource.path.display()
@@ -317,21 +764,71 @@ fn append_placement(
         return Ok(());
     }
 
-    let key = asset.resource.identity();
+    let key = AssetCacheKey::new(build, asset, max_asset_bytes);
     let source = if let Some(source) = cache.get(&key) {
+        counts.cache_hits = counts.cache_hits.saturating_add(1);
         Arc::clone(source)
     } else {
-        let bytes = reader.read_asset(&asset.resource, max_asset_bytes, cancel)?;
+        let remaining = budget.remaining();
+        if remaining == 0 {
+            return Err(LoadError::Budget(
+                "no aggregate decoded bytes remain for the next asset".into(),
+            ));
+        }
+        let (bytes, decoded_bytes) =
+            reader.read_asset(&asset.resource, max_asset_bytes, remaining, cancel)?;
+        budget
+            .reserve_asset(decoded_bytes)
+            .map_err(LoadError::Budget)?;
         let decoded = decode_asset(asset.kind, &bytes, provider).map_err(|error| {
             LoadError::Decode(format!("{}: {error}", asset.resource.path.display()))
         })?;
-        let source = Arc::new(decoded);
+        let source = Arc::new(DecodedAsset::new(decoded));
         cache.insert(key, Arc::clone(&source));
         source
     };
 
-    append_scene(scene, &source, transform.matrix());
-    counts.placed += 1;
+    let instances = counts
+        .placed
+        .checked_add(1)
+        .ok_or_else(|| LoadError::Budget("the scene instance count overflowed".into()))?;
+    let vertices = counts
+        .scene_vertices
+        .checked_add(source.vertices)
+        .ok_or_else(|| LoadError::Budget("the scene vertex count overflowed".into()))?;
+    let triangles = counts
+        .scene_triangles
+        .checked_add(source.triangles)
+        .ok_or_else(|| LoadError::Budget("the scene triangle count overflowed".into()))?;
+    let indices = counts
+        .scene_indices
+        .checked_add(source.indices)
+        .ok_or_else(|| LoadError::Budget("the scene index count overflowed".into()))?;
+    let materials = counts
+        .scene_materials
+        .checked_add(source.materials)
+        .ok_or_else(|| LoadError::Budget("the scene material count overflowed".into()))?;
+    let textures = counts
+        .scene_textures
+        .checked_add(source.textures)
+        .ok_or_else(|| LoadError::Budget("the scene texture count overflowed".into()))?;
+    ensure_scene_limits(
+        scene_limits,
+        instances,
+        vertices,
+        triangles,
+        indices,
+        materials,
+        textures,
+    )?;
+
+    append_scene(scene, &source.scene, transform.matrix());
+    counts.placed = instances;
+    counts.scene_vertices = vertices;
+    counts.scene_triangles = triangles;
+    counts.scene_indices = indices;
+    counts.scene_materials = materials;
+    counts.scene_textures = textures;
     Ok(())
 }
 
@@ -420,12 +917,19 @@ impl AssetReader {
     fn read_asset(
         &self,
         resource: &lforge_world::ResourceId,
-        max_bytes: u64,
+        max_asset_bytes: u64,
+        remaining_bytes: u64,
         cancel: &AtomicBool,
-    ) -> Result<Vec<u8>, LoadError> {
+    ) -> Result<(Vec<u8>, u64), LoadError> {
         let components = resource.path.components();
         if components.is_empty() {
             return Err(LoadError::Archive("resource path is empty".into()));
+        }
+        let max_bytes = max_asset_bytes.min(remaining_bytes);
+        if max_bytes == 0 {
+            return Err(LoadError::Budget(
+                "no aggregate decoded bytes remain for the next asset".into(),
+            ));
         }
         let options = AccessOptions {
             executable: Some(&self.executable),
@@ -469,17 +973,30 @@ impl AssetReader {
             .ok_or_else(|| {
                 LoadError::Archive(format!("asset not found: {}", resource.path.display()))
             })?;
+        if let Some(declared) = entry.logical_size
+            && declared > max_bytes
+        {
+            return Err(LoadError::Budget(format!(
+                "{} declares {declared} bytes, over the {max_bytes} byte asset or aggregate limit",
+                resource.path.display()
+            )));
+        }
         let mut bytes = Vec::new();
-        archive
+        let written = archive
             .write_entry(&entry, &mut bytes, max_bytes, cancel)
             .map_err(|error| {
                 if cancel.load(Ordering::Relaxed) {
                     LoadError::Cancelled
+                } else if error.contains("output limit") {
+                    LoadError::Budget(format!(
+                        "{} exceeds the {max_bytes} byte asset or aggregate limit",
+                        resource.path.display()
+                    ))
                 } else {
                     LoadError::Archive(error)
                 }
             })?;
-        Ok(bytes)
+        Ok((bytes, written.bytes))
     }
 }
 
@@ -487,8 +1004,11 @@ impl AssetReader {
 mod tests {
     use std::sync::atomic::AtomicBool;
 
+    use glam::Mat4;
+    use lforge_scene::{Material, Mesh, Primitive, Texture, TextureFormat, Vertex};
     use lforge_world::{
-        MapTier, Placement, ProbeRequest, Resolution, UnresolvedReason, probe::HierarchyStatus,
+        AssetReference, MapTier, Placement, ProbeRequest, Resolution, UnresolvedReason,
+        probe::HierarchyStatus,
     };
 
     use super::*;
@@ -538,18 +1058,341 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_cancelled_request_does_not_validate_or_open_archives() {
+        let request = WorldSceneRequest {
+            probes: Vec::new(),
+            archive_root: PathBuf::from("missing.rpf"),
+            executable: PathBuf::from("missing.exe"),
+            max_asset_bytes: 1,
+            max_decoded_bytes: 1,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        let error = load(&request, &AtomicBool::new(true))
+            .err()
+            .expect("a cancelled request must fail");
+        assert!(matches!(error, LoadError::Cancelled));
+    }
+
+    #[test]
+    fn request_rejects_zero_aggregate_and_scene_limits() {
+        let mut request = WorldSceneRequest {
+            probes: vec![SceneProbe {
+                request: ProbeRequest {
+                    archive: PathBuf::from("missing.rpf"),
+                    at: [0.0; 3],
+                    radius: 1.0,
+                    executable: None,
+                    limits: DiscoveryLimits::default(),
+                },
+                filter: SceneFilter::default(),
+            }],
+            archive_root: PathBuf::from("missing.rpf"),
+            executable: PathBuf::from("missing.exe"),
+            max_asset_bytes: 1,
+            max_decoded_bytes: 1,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        request.max_decoded_bytes = 0;
+        assert!(matches!(
+            request.validate(),
+            Err(LoadError::InvalidRequest(_))
+        ));
+        request.max_decoded_bytes = 1;
+        request.scene_limits.max_textures = 0;
+        assert!(matches!(
+            request.validate(),
+            Err(LoadError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
     fn request_without_probes_is_rejected() {
         let request = WorldSceneRequest {
             probes: Vec::new(),
             archive_root: PathBuf::from("missing.rpf"),
             executable: PathBuf::from("missing.exe"),
             max_asset_bytes: 1,
+            max_decoded_bytes: 1,
             texture_root: None,
+            scene_limits: SceneLimits::default(),
         };
         let error = load(&request, &AtomicBool::new(false))
             .err()
             .expect("request must fail");
         assert!(matches!(error, LoadError::InvalidRequest(_)));
+    }
+
+    #[test]
+    fn aggregate_budget_charges_assets_and_textures_and_reports_exhaustion() {
+        let budget = DecodeBudget::new(10);
+        assert_eq!(budget.remaining(), 10);
+        budget.reserve_asset(6).expect("six asset bytes");
+        budget.reserve_texture(4).expect("four texture bytes");
+        assert_eq!(budget.used(), 10);
+        assert_eq!(budget.asset_used(), 6);
+        assert_eq!(budget.remaining(), 0);
+        assert!(budget.reserve_asset(1).is_err());
+        assert!(budget.limit_hit());
+    }
+
+    #[test]
+    fn aggregate_budget_rejects_overflow() {
+        let budget = DecodeBudget::new(u64::MAX);
+        budget.reserve_asset(1).expect("one asset byte");
+        assert!(budget.reserve_texture(u64::MAX).is_err());
+        assert!(budget.limit_hit());
+    }
+
+    #[test]
+    fn scene_limits_accept_the_boundary_and_reject_expansion() {
+        let limits = SceneLimits {
+            max_instances: 2,
+            max_vertices: 10,
+            max_triangles: 10,
+            max_indices: 30,
+            max_materials: 2,
+            max_textures: 2,
+        };
+        assert!(ensure_scene_limits(limits, 2, 10, 10, 30, 2, 2).is_ok());
+        let error = ensure_scene_limits(limits, 3, 10, 10, 30, 2, 2)
+            .expect_err("instance limit must reject");
+        assert!(matches!(error, LoadError::Budget(_)));
+        let error =
+            ensure_scene_limits(limits, 2, 11, 10, 30, 2, 2).expect_err("vertex limit must reject");
+        assert!(matches!(error, LoadError::Budget(_)));
+    }
+
+    #[test]
+    fn cache_identity_includes_build_resource_and_kind() {
+        let resource = lforge_world::ResourceId {
+            path: ResourcePath::root("levels.rpf"),
+            row: 7,
+            key32: Some(3),
+            key64: Some(4),
+            type_id: Some(2),
+        };
+        let asset = AssetReference {
+            kind: lforge_world::AssetKind::Drawable,
+            hash64: 4,
+            resource: resource.clone(),
+            name: None,
+            dictionary_member: None,
+        };
+        let key = AssetCacheKey::new("build-a", &asset, 1024);
+        assert_eq!(key, AssetCacheKey::new("build-a", &asset, 1024));
+        assert_ne!(key, AssetCacheKey::new("build-b", &asset, 1024));
+        let mut other = asset.clone();
+        other.kind = lforge_world::AssetKind::Fragment;
+        assert_ne!(key, AssetCacheKey::new("build-a", &other, 1024));
+        let mut other = asset.clone();
+        other.resource.row = 8;
+        assert_ne!(key, AssetCacheKey::new("build-a", &other, 1024));
+    }
+
+    fn vertex(position: [f32; 3]) -> Vertex {
+        Vertex {
+            position,
+            normal: [0.0, 0.0, 1.0],
+            tangent: None,
+            uv0: [0.0, 0.0],
+            uv1: None,
+            color: [1.0; 4],
+        }
+    }
+
+    fn texture(name: &str) -> Texture {
+        Texture {
+            name: name.to_string(),
+            width: 1,
+            height: 1,
+            format: TextureFormat::Rgba8Unorm,
+            source_mip_levels: 1,
+            data: vec![0; 4],
+            source: String::new(),
+        }
+    }
+
+    #[test]
+    fn transform_and_material_texture_remapping_preserve_authored_sidedness() {
+        let mut target = Scene::default();
+        target.textures.push(texture("target"));
+        target.materials.push(Material {
+            diffuse: Some(0),
+            double_sided: false,
+            ..Material::default()
+        });
+        let mut source = Scene::default();
+        source.textures.push(texture("source"));
+        source.materials.push(Material {
+            diffuse: Some(0),
+            normal: Some(0),
+            specular: Some(0),
+            double_sided: false,
+            ..Material::default()
+        });
+        source.meshes.push(Mesh {
+            name: "source".into(),
+            primitives: vec![Primitive {
+                material: 0,
+                vertices: vec![vertex([0.0, 0.0, 0.0]), vertex([1.0, 0.0, 0.0])],
+                indices: vec![0, 1, 0],
+            }],
+            transform: Mat4::from_translation(glam::Vec3::new(1.0, 2.0, 3.0)),
+        });
+        let transform = Mat4::from_scale_rotation_translation(
+            glam::Vec3::new(2.0, 3.0, 4.0),
+            glam::Quat::from_rotation_z(0.5),
+            glam::Vec3::new(4.0, 5.0, 6.0),
+        );
+        append_scene(&mut target, &source, transform);
+        assert_eq!(target.meshes.len(), 1);
+        assert_eq!(target.textures.len(), 2);
+        assert_eq!(target.materials[1].diffuse, Some(1));
+        assert_eq!(target.materials[1].normal, Some(1));
+        assert_eq!(target.materials[1].specular, Some(1));
+        assert!(!target.materials[1].double_sided);
+        assert_eq!(target.meshes[0].primitives[0].material, 1);
+        assert_eq!(
+            target.meshes[0].transform,
+            transform * source.meshes[0].transform
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_recovered_cafe_fixture_matches_the_original_geometry() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; runtime cafe fixture skipped");
+            return;
+        };
+        let scope =
+            |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
+        let request = WorldSceneRequest {
+            probes: vec![
+                SceneProbe {
+                    request: ProbeRequest {
+                        archive: scope(
+                            "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf",
+                        ),
+                        at: [1890.0, 1160.0, 4.8],
+                        radius: 40.0,
+                        executable: Some(root.join("game_scarlett_master.exe")),
+                        limits: DiscoveryLimits {
+                            max_depth: 8,
+                            max_archives: 4096,
+                            max_maps: 128,
+                            max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+                            max_support_decoded_bytes: 1024 * 1024 * 1024,
+                        },
+                    },
+                    filter: SceneFilter {
+                        archetype_names: vec![
+                            "prop_am_chair_wicker_02c".into(),
+                            "prop_am_table_05b".into(),
+                        ],
+                        positions: Vec::new(),
+                    },
+                },
+                SceneProbe {
+                    request: ProbeRequest {
+                        archive: scope(
+                            "levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04_metadata.rpf",
+                        ),
+                        at: [1890.0, 1160.0, 4.8],
+                        radius: 80.0,
+                        executable: Some(root.join("game_scarlett_master.exe")),
+                        limits: DiscoveryLimits {
+                            max_depth: 8,
+                            max_archives: 4096,
+                            max_maps: 128,
+                            max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+                            max_support_decoded_bytes: 1024 * 1024 * 1024,
+                        },
+                    },
+                    filter: SceneFilter {
+                        archetype_names: Vec::new(),
+                        positions: vec![
+                            [1888.0, 1120.0, 3.625],
+                            [1952.0, 1120.0, 5.375],
+                            [1888.0, 1184.0, 3.8125],
+                            [1952.0, 1184.0, 4.1875],
+                        ],
+                    },
+                },
+            ],
+            archive_root: root.join("levels.rpf"),
+            executable: root.join("game_scarlett_master.exe"),
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 1024 * 1024 * 1024,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        let loaded = load(&request, &AtomicBool::new(false)).expect("native fixture");
+        assert_eq!(loaded.counts.selected, 58);
+        assert_eq!(loaded.counts.placed, 58);
+        assert_eq!(loaded.counts.unique_assets, 6);
+        assert_eq!(loaded.counts.cache_hits, 52);
+        assert_eq!(loaded.counts.terrain_instances, 4);
+        assert_eq!(loaded.counts.scene_meshes, 94);
+        assert_eq!(loaded.counts.scene_vertices, 291_197);
+        assert_eq!(loaded.counts.scene_triangles, 328_096);
+        assert_eq!(loaded.counts.scene_materials, 330);
+        assert_eq!(loaded.counts.scene_textures, 58);
+        assert_eq!(loaded.budget.asset_bytes, loaded.budget.decoded_bytes);
+        assert!(loaded.diagnostics.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_lowlands_fixture_keeps_dictionary_placements_explicit() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; runtime lowlands fixture skipped");
+            return;
+        };
+        let archive = PathBuf::from(format!(
+            "{}!levels/americas/map/environment/island_01/lo_lowlands/lo_spl/lo_spl_metadata.rpf",
+            root.join("levels.rpf").display()
+        ));
+        let request = WorldSceneRequest {
+            probes: vec![SceneProbe {
+                request: ProbeRequest {
+                    archive,
+                    at: [-1631.57, 3979.15, 37.97],
+                    radius: 200.0,
+                    executable: Some(root.join("game_scarlett_master.exe")),
+                    limits: DiscoveryLimits {
+                        max_depth: 8,
+                        max_archives: 4096,
+                        max_maps: 2048,
+                        max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+                        max_support_decoded_bytes: 1024 * 1024 * 1024,
+                    },
+                },
+                filter: SceneFilter::default(),
+            }],
+            archive_root: root.join("levels.rpf"),
+            executable: root.join("game_scarlett_master.exe"),
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 4 * 1024 * 1024 * 1024,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        let loaded = load(&request, &AtomicBool::new(false)).expect("native lowlands fixture");
+        assert_eq!(loaded.counts.selected, 119);
+        assert_eq!(loaded.counts.placed, 107);
+        assert_eq!(loaded.counts.skipped_dictionary, 12);
+        assert_eq!(loaded.counts.unique_assets, 69);
+        assert_eq!(loaded.counts.cache_hits, 38);
+        assert_eq!(loaded.counts.scene_vertices, 1_401_281);
+        assert_eq!(loaded.counts.scene_triangles, 1_241_932);
+        assert!(
+            loaded
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("drawable dictionary"))
+        );
     }
 
     #[test]
@@ -568,7 +1411,9 @@ mod tests {
             archive_root: PathBuf::from("missing.rpf"),
             executable: PathBuf::from("missing.exe"),
             max_asset_bytes: 1,
+            max_decoded_bytes: 1,
             texture_root: None,
+            scene_limits: SceneLimits::default(),
         };
         let error = load(&request, &AtomicBool::new(false))
             .err()

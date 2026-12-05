@@ -99,6 +99,8 @@ Set `RUST_LOG=warn` to see log output from debug builds. Release builds have no 
 called. It reads the resolver's bounded placements, opens the assets from the
 archive tree, decodes their geometry and textures, and applies each placement
 transform. It keeps no index, cache file or derived database between runs.
+Requests carry a per-asset byte cap, an aggregate decoded-byte cap shared with
+external texture payloads, and expanded-scene limits; cache hits add no bytes.
 
 ```sh
 cargo run -p lforge-world-runtime --example world_png -- \
