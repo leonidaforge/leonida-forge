@@ -93,6 +93,28 @@ Debug builds have a **Tools > Renderer Demo** window for the 3D renderer.
 Set `WGPU_BACKEND` (for example `vulkan`) to run it on a backend other than Direct3D 12.
 Set `RUST_LOG=warn` to see log output from debug builds. Release builds have no console.
 
+## World viewer
+
+`lforge-world-runtime` assembles a scene from the installed game when it is
+called. It reads the resolver's bounded placements, opens the assets from the
+archive tree, decodes their geometry and textures, and applies each placement
+transform. It keeps no index, cache file or derived database between runs.
+
+```sh
+cargo run -p lforge-world-runtime --example world_png -- \
+  --game-root "D:/GTA VI" \
+  --archive "D:/GTA VI/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --at 1890,1160,4.8 --radius 12 --textures --out world.png
+
+cargo run -p lforge-desktop --example world_viewer -- \
+  --game-root "D:/GTA VI" \
+  --archive "D:/GTA VI/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --at 1890,1160,4.8 --radius 12 --textures
+```
+
+The desktop example loads the scene on a background executor and renders
+offscreen; left-drag orbits, middle-drag pans, and the wheel zooms.
+
 ## Binary Inspector
 
 Double-click a file the explorer cannot otherwise open, or right-click any file and choose **Open in Binary Inspector**.

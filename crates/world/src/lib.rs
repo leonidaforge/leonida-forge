@@ -27,7 +27,10 @@ pub use discovery::{
 };
 pub use identity::{ResourceId, WorldBuildId};
 pub use placement::{MapTier, RawPlacement, SourceMap, SourceMapSummary};
-pub use probe::{Placement, ProbeReport, ProbeRequest, ProbeStatus, Summary, probe as run_probe};
+pub use probe::{
+    Placement, ProbeReport, ProbeRequest, ProbeStatus, Summary, probe as run_probe,
+    probe_with_cancel as run_probe_with_cancel,
+};
 pub use resolve::{AssetEntry, AssetKind, AssetReference, Candidate};
 pub use transform::{Transform, TransformError};
 
@@ -164,6 +167,7 @@ pub enum ProbeError {
     Open(String),
     Scope(String),
     Io(String),
+    Cancelled,
 }
 
 impl fmt::Display for ProbeError {
@@ -173,6 +177,7 @@ impl fmt::Display for ProbeError {
             Self::Open(reason) => write!(f, "cannot open the archive: {reason}"),
             Self::Scope(reason) => write!(f, "cannot open the query scope: {reason}"),
             Self::Io(reason) => f.write_str(reason),
+            Self::Cancelled => f.write_str("the operation was cancelled"),
         }
     }
 }

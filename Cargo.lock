@@ -2714,6 +2714,7 @@ dependencies = [
  "lforge-scene",
  "lforge-text",
  "lforge-texture",
+ "lforge-world-runtime",
  "log",
  "serde",
  "serde_json",
@@ -2811,6 +2812,22 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "lforge-world-runtime"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "image",
+ "lforge-core",
+ "lforge-model",
+ "lforge-renderer",
+ "lforge-scene",
+ "lforge-texture",
+ "lforge-world",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

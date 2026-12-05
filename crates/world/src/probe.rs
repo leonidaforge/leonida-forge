@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde::ser::{SerializeStruct, Serializer};
@@ -296,6 +297,17 @@ impl ProbeReport {
 
 /// Runs one bounded probe.
 pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
+    probe_with_cancel(request, &AtomicBool::new(false))
+}
+
+/// Runs one bounded probe, observing an external cancellation flag.
+pub fn probe_with_cancel(
+    request: &ProbeRequest,
+    cancel: &AtomicBool,
+) -> Result<ProbeReport, ProbeError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeError::Cancelled);
+    }
     request.validate()?;
     let executable = request.executable.as_deref();
     let build = match executable {
@@ -310,7 +322,7 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
                 .unwrap_or_else(|| "archive".to_string()),
         },
     };
-    let catalog = discovery::discover(
+    let catalog = discovery::discover_with_cancel(
         &request.archive,
         executable,
         &[],
@@ -319,6 +331,7 @@ pub fn probe(request: &ProbeRequest) -> Result<ProbeReport, ProbeError> {
             at: request.at,
             radius: request.radius,
         }),
+        cancel,
     )?;
     let mut maps = Vec::new();
     let mut placements = Vec::new();
@@ -912,6 +925,20 @@ mod tests {
         request.limits.max_archives = 1;
         request.limits.max_support_decoded_bytes = 0;
         assert!(request.validate().is_err());
+    }
+
+    #[test]
+    fn a_cancelled_probe_stops_before_validation() {
+        let request = ProbeRequest {
+            archive: PathBuf::from("missing.rpf"),
+            at: [0.0; 3],
+            radius: 1.0,
+            executable: None,
+            limits: DiscoveryLimits::default(),
+        };
+        let cancel = AtomicBool::new(true);
+        let error = probe_with_cancel(&request, &cancel).expect_err("a cancelled probe must fail");
+        assert_eq!(error, ProbeError::Cancelled);
     }
 
     fn game_root() -> Option<PathBuf> {

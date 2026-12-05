@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_core::access::{
     self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, NameTables, NestedLimits,
@@ -206,6 +206,28 @@ pub fn discover(
     limits: DiscoveryLimits,
     focus: Option<Focus>,
 ) -> Result<Catalog, ProbeError> {
+    discover_with_cancel(
+        archive,
+        executable,
+        cells,
+        limits,
+        focus,
+        &AtomicBool::new(false),
+    )
+}
+
+/// Discovers maps and support resources with an external cancellation flag.
+pub fn discover_with_cancel(
+    archive: &Path,
+    executable: Option<&Path>,
+    cells: &[String],
+    limits: DiscoveryLimits,
+    focus: Option<Focus>,
+    cancel: &AtomicBool,
+) -> Result<Catalog, ProbeError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ProbeError::Cancelled);
+    }
     let started = std::time::Instant::now();
     if limits.max_archives == 0
         || limits.max_maps == 0
@@ -222,7 +244,6 @@ pub fn discover(
             "the depth budget must be greater than zero".to_string(),
         ));
     }
-    let cancel = AtomicBool::new(false);
     let executable_context = match executable {
         Some(path) => {
             Some(ExecutableContext::open(path).map_err(|err| ProbeError::Open(err.to_string()))?)
@@ -238,10 +259,17 @@ pub fn discover(
     let options = AccessOptions {
         executable: executable_context.as_ref(),
         executable_error: None,
-        cancel: &cancel,
+        cancel,
     };
     let scope_path = ResourcePath::root(root_name.clone());
-    let scope = open_scope(&root_file, &scope_path, &components, &tables, &options)?;
+    let scope =
+        open_scope(&root_file, &scope_path, &components, &tables, &options).map_err(|error| {
+            if cancel.load(Ordering::Relaxed) {
+                ProbeError::Cancelled
+            } else {
+                error
+            }
+        })?;
 
     let mut diagnostics = DiscoveryDiagnostics {
         scope: Some(scope.path.display()),
@@ -258,6 +286,9 @@ pub fn discover(
         .collect();
     map_entries.sort_by_key(|entry| entry.row);
     for entry in map_entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProbeError::Cancelled);
+        }
         if maps.len() >= limits.max_maps {
             map_budget_reached = true;
             break;
@@ -273,7 +304,7 @@ pub fn discover(
             break;
         }
         let resource = ResourceId::from_entry(&scope, &entry);
-        match decode_odrp(&scope, &entry, remaining, &cancel) {
+        match decode_odrp(&scope, &entry, remaining, cancel) {
             Ok((document, actual_bytes)) => {
                 placement_bytes = placement_bytes.saturating_add(actual_bytes);
                 match decode_source_map(&document, resource, entry.display()) {
@@ -335,7 +366,7 @@ pub fn discover(
             root_file: &root_file,
             tables: &tables,
             executable: executable_context.as_ref(),
-            cancel: &cancel,
+            cancel,
             selected_cells: &selected_cells,
             hints: &hints,
             scope: &support_scope,
@@ -520,10 +551,16 @@ fn discover_support(request: SupportRequest<'_>, catalog: &mut Catalog) -> Resul
     let mut visited = 1usize;
     catalog.diagnostics.archives_opened = 1;
     while let Some((archive, depth)) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ProbeError::Cancelled);
+        }
         let mut entries = archive.entries(tables);
         entries.sort_by_key(|entry| priority(entry, selected_cells, hints));
         catalog.diagnostics.rows_visited += entries.len();
         for entry in &entries {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ProbeError::Cancelled);
+            }
             let path = entry_scope_path(&archive, entry);
             if !scope.includes(&path) {
                 continue;
