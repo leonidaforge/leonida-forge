@@ -157,6 +157,30 @@ impl WorldSceneRequest {
                 self.executable.display()
             )));
         }
+        let root = std::fs::canonicalize(&self.archive_root).map_err(|error| {
+            LoadError::InvalidRequest(format!(
+                "cannot resolve archive root {}: {error}",
+                self.archive_root.display()
+            ))
+        })?;
+        for probe in &self.probes {
+            let scope = probe.request.archive.to_string_lossy();
+            let scope_root = scope
+                .split_once('!')
+                .map_or(probe.request.archive.as_path(), |(root, _)| Path::new(root));
+            let resolved = std::fs::canonicalize(scope_root).map_err(|error| {
+                LoadError::InvalidRequest(format!(
+                    "cannot resolve probe archive {}: {error}",
+                    probe.request.archive.display()
+                ))
+            })?;
+            if resolved != root {
+                return Err(LoadError::InvalidRequest(format!(
+                    "probe archive {} does not belong to the request archive root",
+                    probe.request.archive.display()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -498,11 +522,11 @@ fn load_inner(
     let mut cache: HashMap<AssetCacheKey, Arc<DecodedAsset>> = HashMap::new();
     let mut counts = SceneCounts::default();
     let mut diagnostics = Vec::new();
-    let archive_root_name = request
+    let archive_root_identity = request
         .archive_root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "archive".into());
+        .canonicalize()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| request.archive_root.to_string_lossy().into_owned());
     let mut executable_identity: Option<String> = None;
 
     for scene_probe in &request.probes {
@@ -522,7 +546,7 @@ fn load_inner(
         } else {
             executable_identity = Some(report.build.executable_sha256.clone());
         }
-        let probe_build = format!("{}|{archive_root_name}", report.build.executable_sha256);
+        let probe_build = format!("{}|{archive_root_identity}", report.build.executable_sha256);
         for placement in &report.placements {
             if !scene_probe.filter.includes(placement) {
                 continue;
@@ -841,6 +865,9 @@ fn append_scene(target: &mut Scene, source: &Scene, transform: glam::Mat4) {
         material.diffuse = material.diffuse.map(|index| index + texture_base);
         material.normal = material.normal.map(|index| index + texture_base);
         material.specular = material.specular.map(|index| index + texture_base);
+        for binding in &mut material.bindings {
+            binding.texture += texture_base;
+        }
         target.materials.push(material);
     }
     for mesh in &source.meshes {
@@ -1005,7 +1032,9 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     use glam::Mat4;
-    use lforge_scene::{Material, Mesh, Primitive, Texture, TextureFormat, Vertex};
+    use lforge_scene::{
+        Material, Mesh, Primitive, Texture, TextureBinding, TextureFormat, TextureSemantic, Vertex,
+    };
     use lforge_world::{
         AssetReference, MapTier, Placement, ProbeRequest, Resolution, UnresolvedReason,
         probe::HierarchyStatus,
@@ -1101,6 +1130,39 @@ mod tests {
         ));
         request.max_decoded_bytes = 1;
         request.scene_limits.max_textures = 0;
+        assert!(matches!(
+            request.validate(),
+            Err(LoadError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn request_rejects_probe_scopes_outside_the_archive_root() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let other = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("README.md");
+        let probe = |archive: PathBuf| SceneProbe {
+            request: ProbeRequest {
+                archive,
+                at: [0.0; 3],
+                radius: 1.0,
+                executable: None,
+                limits: DiscoveryLimits::default(),
+            },
+            filter: SceneFilter::default(),
+        };
+        let mut request = WorldSceneRequest {
+            probes: vec![probe(PathBuf::from(format!("{}!nested", root.display())))],
+            archive_root: root,
+            executable: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+            max_asset_bytes: 1,
+            max_decoded_bytes: 1,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        request
+            .validate()
+            .expect("a nested probe under the root is valid");
+        request.probes[0].request.archive = PathBuf::from(format!("{}!nested", other.display()));
         assert!(matches!(
             request.validate(),
             Err(LoadError::InvalidRequest(_))
@@ -1230,6 +1292,11 @@ mod tests {
             normal: Some(0),
             specular: Some(0),
             double_sided: false,
+            bindings: vec![TextureBinding {
+                parameter: 1,
+                texture: 0,
+                semantic: TextureSemantic::Diffuse,
+            }],
             ..Material::default()
         });
         source.meshes.push(Mesh {
@@ -1252,6 +1319,7 @@ mod tests {
         assert_eq!(target.materials[1].diffuse, Some(1));
         assert_eq!(target.materials[1].normal, Some(1));
         assert_eq!(target.materials[1].specular, Some(1));
+        assert_eq!(target.materials[1].bindings[0].texture, 1);
         assert!(!target.materials[1].double_sided);
         assert_eq!(target.meshes[0].primitives[0].material, 1);
         assert_eq!(
@@ -1330,6 +1398,45 @@ mod tests {
             scene_limits: SceneLimits::default(),
         };
         let loaded = load(&request, &AtomicBool::new(false)).expect("native fixture");
+        let chairs = loaded.reports[0]
+            .placements
+            .iter()
+            .filter(|placement| {
+                matches!(
+                    &placement.archetype_name,
+                    Resolution::Resolved(name) if name == "prop_am_chair_wicker_02c"
+                )
+            })
+            .count();
+        let tables = loaded.reports[0]
+            .placements
+            .iter()
+            .filter(|placement| {
+                matches!(
+                    &placement.archetype_name,
+                    Resolution::Resolved(name) if name == "prop_am_table_05b"
+                )
+            })
+            .count();
+        for expected in [
+            [1888.0, 1120.0, 3.625],
+            [1952.0, 1120.0, 5.375],
+            [1888.0, 1184.0, 3.8125],
+            [1952.0, 1184.0, 4.1875],
+        ] {
+            assert!(
+                loaded.reports[1]
+                    .placements
+                    .iter()
+                    .any(|placement| placement.position[0..3]
+                        .iter()
+                        .zip(expected)
+                        .all(|(actual, expected)| (actual - expected).abs() < 1e-3)),
+                "missing terrain tile at {expected:?}"
+            );
+        }
+        assert_eq!(chairs, 36);
+        assert_eq!(tables, 18);
         assert_eq!(loaded.counts.selected, 58);
         assert_eq!(loaded.counts.placed, 58);
         assert_eq!(loaded.counts.unique_assets, 6);

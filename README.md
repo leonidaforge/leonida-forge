@@ -104,13 +104,13 @@ external texture payloads, and expanded-scene limits; cache hits add no bytes.
 
 ```sh
 cargo run -p lforge-world-runtime --example world_png -- \
-  --game-root "D:/GTA VI" \
-  --archive "D:/GTA VI/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --game-root "$GTA6_ROOT" \
+  --archive "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
   --at 1890,1160,4.8 --radius 12 --textures --out world.png
 
 cargo run -p lforge-desktop --example world_viewer -- \
-  --game-root "D:/GTA VI" \
-  --archive "D:/GTA VI/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --game-root "$GTA6_ROOT" \
+  --archive "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
   --at 1890,1160,4.8 --radius 12 --textures
 ```
 

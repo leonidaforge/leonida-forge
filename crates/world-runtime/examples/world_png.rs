@@ -258,6 +258,12 @@ fn parse_options() -> Result<Options, Box<dyn std::error::Error>> {
                 options.max_decoded_bytes =
                     args.next().ok_or("--decoded-budget needs bytes")?.parse()?
             }
+            "--max-instances" => {
+                options.scene_limits.max_instances = args
+                    .next()
+                    .ok_or("--max-instances needs a count")?
+                    .parse()?
+            }
             "--cancel-after-ms" => {
                 options.cancel_after_ms = Some(
                     args.next()
