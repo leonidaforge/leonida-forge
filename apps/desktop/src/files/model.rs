@@ -1334,6 +1334,59 @@ mod tests {
         assert!(err.contains("cancelled"), "{err}");
     }
 
+    #[test]
+    fn an_oversized_source_excludes_others_until_it_is_released() {
+        let budget = Arc::new(MemoryBudget::new(10));
+        let large = budget
+            .acquire(12, &AtomicBool::new(false))
+            .expect("the whole budget is taken by one source");
+        assert_eq!(budget.used(), 12);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiting = budget.clone();
+        let thread = std::thread::spawn(move || {
+            let permit = waiting.acquire(1, &AtomicBool::new(false));
+            sender.send(permit.is_ok()).unwrap();
+            drop(permit);
+        });
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "nothing is admitted while the oversized source holds the budget"
+        );
+        drop(large);
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("the release admits the waiter"),
+            "the waiter is admitted"
+        );
+        thread.join().unwrap();
+        assert_eq!(budget.used(), 0, "both permits were released");
+    }
+
+    #[test]
+    fn two_sources_that_fit_are_admitted_together() {
+        let budget = Arc::new(MemoryBudget::new(10));
+        let first = budget
+            .acquire(4, &AtomicBool::new(false))
+            .expect("first source");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiting = budget.clone();
+        let thread = std::thread::spawn(move || {
+            let second = waiting.acquire(4, &AtomicBool::new(false)).expect("second");
+            sender.send(waiting.used()).unwrap();
+            drop(second);
+        });
+        let used = receiver
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .expect("both fit at once");
+        assert_eq!(used, 8);
+        drop(first);
+        thread.join().unwrap();
+        assert_eq!(budget.used(), 0);
+    }
+
     /// Surveys every declared type-4 row in a directory of extracted archives.
     ///
     /// Ignored by default. `LF_TEST_ARCHIVE_DIR` names the directory,
