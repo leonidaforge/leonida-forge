@@ -26,29 +26,13 @@ use crate::encoding::{self, Encoding};
 pub const CHUNK: usize = 1024 * 1024;
 /// Columns a tab advances to the next multiple of.
 pub const TAB_WIDTH: u32 = 4;
-/// Lines a document may have. Beyond this the line index would hold more
-/// memory than the payload justifies, so the document is refused rather than
-/// truncated.
-pub const MAX_LINES: usize = 10_000_000;
 /// Bytes one block request may span; a request is split instead of refused.
 pub const MAX_BLOCK_BYTES: u64 = 8 * 1024 * 1024;
-/// Bytes one line may occupy. A longer line is refused rather than loaded
-/// whole, because rendering it would hold that many bytes for one row.
-pub const MAX_LINE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
     Io(io::Error),
     Cancelled,
-    /// The payload has more lines than [`MAX_LINES`].
-    TooManyLines {
-        found: usize,
-    },
-    /// One line is longer than [`MAX_LINE_BYTES`].
-    LineTooLong {
-        line: usize,
-        len: u64,
-    },
 }
 
 impl std::fmt::Display for Error {
@@ -56,15 +40,6 @@ impl std::fmt::Display for Error {
         match self {
             Error::Io(err) => err.fmt(f),
             Error::Cancelled => f.write_str("cancelled"),
-            Error::TooManyLines { found } => write!(
-                f,
-                "the payload has more than {MAX_LINES} lines (stopped after {found})"
-            ),
-            Error::LineTooLong { line, len } => write!(
-                f,
-                "line {} is {len} bytes, longer than the {MAX_LINE_BYTES}-byte limit",
-                line + 1
-            ),
         }
     }
 }
@@ -243,13 +218,17 @@ impl Document {
                 end += 1;
             }
             let range = self.starts[line]..self.starts.get(end).copied().unwrap_or(self.len);
-            if range.end - range.start > MAX_LINE_BYTES && end == line + 1 {
-                return Err(Error::LineTooLong {
-                    line,
-                    len: range.end - range.start,
-                });
-            }
-            let mut bytes = vec![0u8; usize::try_from(range.end - range.start).unwrap_or(0)];
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(usize::try_from(range.end - range.start).unwrap_or(0))
+                .map_err(|err| {
+                    Error::Io(io::Error::other(format!(
+                        "cannot hold line {} of {} bytes: {err}",
+                        line + 1,
+                        range.end - range.start
+                    )))
+                })?;
+            bytes.resize(usize::try_from(range.end - range.start).unwrap_or(0), 0);
             let read = read_at(&self.source, range.start, &mut bytes)?;
             bytes.truncate(read);
             for index in line..end {
@@ -554,11 +533,20 @@ impl Indexer<'_> {
     }
 
     fn push_line(&mut self) -> Result<(), Error> {
-        if self.starts.len() >= MAX_LINES {
-            return Err(Error::TooManyLines {
-                found: self.starts.len(),
-            });
-        }
+        // The index is the payload's line table: a payload the process cannot
+        // hold a table for is a resource failure, not a document refusal.
+        self.starts.try_reserve(1).map_err(|err| {
+            Error::Io(io::Error::other(format!(
+                "cannot index more than {} lines: {err}",
+                self.starts.len()
+            )))
+        })?;
+        self.columns.try_reserve(1).map_err(|err| {
+            Error::Io(io::Error::other(format!(
+                "cannot index more than {} lines: {err}",
+                self.starts.len()
+            )))
+        })?;
         if self.starts.len().is_multiple_of(4096) {
             cancelled(self.cancel)?;
         }
@@ -954,22 +942,44 @@ mod tests {
     }
 
     #[test]
-    fn a_line_beyond_the_limit_is_refused_not_truncated() {
+    fn a_line_beyond_the_former_limit_reads_whole() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
-        // One line of MAX_LINE_BYTES + 1 bytes, written without allocating it.
+        // One line of 64 MiB + 1 bytes, written without allocating it.
+        let size = 64 * 1024 * 1024 + 1u64;
         let chunk = vec![b'x'; 1024 * 1024];
         let mut written = 0u64;
-        while written < MAX_LINE_BYTES + 1 {
-            std::io::Write::write_all(&mut file, &chunk).unwrap();
-            written += chunk.len() as u64;
+        while written < size {
+            let take = (chunk.len() as u64).min(size - written) as usize;
+            std::io::Write::write_all(&mut file, &chunk[..take]).unwrap();
+            written += take as u64;
         }
         let source = Source::open(file.path()).unwrap();
         let document =
             Document::load(source, Encoding::Utf8, &AtomicBool::new(false), |_, _| {}).unwrap();
         assert_eq!(document.line_count(), 1);
-        assert!(matches!(
-            document.read_line(0),
-            Err(Error::LineTooLong { line: 0, .. })
-        ));
+        let line = document.read_line(0).unwrap();
+        assert_eq!(line.len() as u64, size);
+    }
+
+    /// The former index refused a payload above 10,000,000 lines. The index is
+    /// reserved fallibly now, so the same payload opens and its last line is
+    /// reachable.
+    #[test]
+    #[ignore = "stress: indexes 10,000,001 lines"]
+    fn a_payload_beyond_the_former_line_limit_is_indexed() {
+        const LINES: usize = 10_000_001;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        let chunk = b"x\n".repeat(1 << 20);
+        let mut written = 0usize;
+        while written < LINES {
+            let take = (LINES - written).min(1 << 20);
+            std::io::Write::write_all(&mut file, &chunk[..take * 2]).unwrap();
+            written += take;
+        }
+        let source = Source::open(file.path()).unwrap();
+        let document =
+            Document::load(source, Encoding::Utf8, &AtomicBool::new(false), |_, _| {}).unwrap();
+        assert_eq!(document.line_count(), LINES);
+        assert_eq!(document.read_line(LINES - 1).unwrap(), "x");
     }
 }
