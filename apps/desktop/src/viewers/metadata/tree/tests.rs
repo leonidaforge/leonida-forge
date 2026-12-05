@@ -94,9 +94,81 @@ fn the_rows_are_a_pre_order_walk() {
     assert!(labels[5].starts_with("block 1"));
     assert!(labels[6].starts_with("record 64"));
     assert_eq!(tree.status, "decoded");
-    assert!(!tree.truncated);
+    assert!(!tree.has_more);
+    assert_eq!(tree.loaded, tree.rows.len());
     let depths: Vec<usize> = tree.rows.iter().map(|row| row.depth).collect();
     assert_eq!(depths, [0, 1, 2, 2, 0, 1, 2, 3, 3]);
+}
+
+/// Collects the labels a viewer shows by walking every page from the start.
+///
+/// The viewer reaches rows past the first page with these same calls, so the
+/// collected labels are exactly what a reader can reach.
+fn page_walk(mut page: impl FnMut(usize) -> Tree) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut start = 0;
+    for _ in 0..64 {
+        let tree = page(start);
+        assert_eq!(tree.loaded, start + tree.rows.len());
+        labels.extend(tree.rows.iter().map(|row| row.label.clone()));
+        if !tree.has_more {
+            return labels;
+        }
+        assert!(
+            !tree.rows.is_empty(),
+            "a page with more rows makes progress"
+        );
+        start = tree.loaded;
+    }
+    panic!("the walk never ended: {} rows in", labels.len());
+}
+
+#[test]
+fn a_row_past_the_first_page_is_reachable() {
+    let document = document();
+    let whole: Vec<String> = build_page_with(&document, &Catalog::new(), 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    let paged = page_walk(|skip| build_page_with(&document, &Catalog::new(), skip, 4));
+    assert!(whole.len() > 4, "the document spans more than one page");
+    assert_eq!(paged, whole);
+}
+
+#[test]
+fn a_document_longer_than_one_page_is_walked_page_by_page() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("the fixture holds records");
+    };
+    let template = records[0].clone();
+    records.clear();
+    for index in 0..12_000u32 {
+        let mut record = template.clone();
+        record.offset = template.offset + index * 8;
+        records.push(record);
+    }
+    // One unbounded page is every row the document holds; the walk must match
+    // it, so no row is lost or repeated at a page boundary.
+    let whole: Vec<String> = build_page_with(&document, &Catalog::new(), 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    assert!(
+        whole.len() > PAGE_ROWS,
+        "the fixture must need a second page: {} rows",
+        whole.len()
+    );
+    let first = build_page(&document, &Catalog::new(), 0);
+    assert_eq!(first.rows.len(), PAGE_ROWS);
+    assert!(first.has_more);
+    assert_eq!(first.loaded, PAGE_ROWS);
+    assert_eq!(
+        page_walk(|skip| build_page(&document, &Catalog::new(), skip)),
+        whole
+    );
 }
 
 #[test]
@@ -510,7 +582,8 @@ fn an_rbf0_document_shows_elements_attributes_and_values() {
     assert_eq!(labels[6], "name table");
     assert!(labels[7].starts_with("[0] "));
     assert_eq!(tree.status, "decoded");
-    assert!(!tree.truncated);
+    assert!(!tree.has_more);
+    assert_eq!(tree.loaded, tree.rows.len());
 
     let depths: Vec<usize> = tree.rows.iter().map(|row| row.depth).collect();
     assert_eq!(depths, [0, 1, 2, 2, 2, 3, 1, 2, 2, 2, 2]);
@@ -777,7 +850,8 @@ fn a_fresh_rbf0_viewer_shows_the_root_and_every_child() {
     assert_eq!(depths, [0, 1, 2, 2, 2, 2, 2, 3, 4, 5]);
     assert!(tree.rows[1].expandable, "the root folds and unfolds");
     assert_eq!(tree.status, "decoded");
-    assert!(!tree.truncated);
+    assert!(!tree.has_more);
+    assert_eq!(tree.loaded, tree.rows.len());
 }
 
 #[test]
@@ -839,12 +913,30 @@ fn an_rbf0_filter_that_matches_nothing_shows_no_row() {
 }
 
 #[test]
-fn the_rbf0_row_cap_truncates_and_says_so() {
-    let tree = build_rbf0_with(&deep_rbf0_document(), 4);
-    assert_eq!(tree.rows.len(), 4);
-    assert!(tree.truncated);
-    let labels: Vec<&str> = tree.rows.iter().map(|row| row.label.as_str()).collect();
+fn the_rbf0_walk_reaches_every_row_through_pages() {
+    let document = deep_rbf0_document();
+    let whole: Vec<String> = build_rbf0_page_with(&document, 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    assert!(whole.len() > 4, "the document spans more than one page");
+    let first = build_rbf0_page_with(&document, 0, 4);
+    let labels: Vec<&str> = first.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(labels, ["document", "screen", "@kind", "text"]);
+    assert!(first.has_more);
+    let paged = page_walk(|skip| build_rbf0_page_with(&document, skip, 4));
+    assert_eq!(paged, whole);
+}
+
+#[test]
+fn a_page_that_ends_exactly_on_the_last_row_is_complete() {
+    let document = deep_rbf0_document();
+    let total = build_rbf0_page_with(&document, 0, usize::MAX).rows.len();
+    let tree = build_rbf0_page_with(&document, 0, total);
+    assert_eq!(tree.rows.len(), total);
+    assert!(!tree.has_more, "a page holding every row has no more");
+    assert_eq!(tree.loaded, total);
 }
 
 #[test]
@@ -1019,13 +1111,16 @@ fn a_resource_block_names_its_segment_and_offset() {
 }
 
 #[test]
-fn a_resource_row_cap_is_reported_as_truncation() {
-    let tree = build_odrp_with(&resource_document(), &Catalog::new(), 2);
-    assert!(
-        tree.truncated,
-        "the status bar must say the rows are capped"
-    );
-    assert_eq!(tree.rows.len(), 2);
+fn a_resource_row_past_the_first_page_is_reachable() {
+    let document = resource_document();
+    let whole: Vec<String> = build_odrp_page_with(&document, &Catalog::new(), 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    let paged = page_walk(|skip| build_odrp_page_with(&document, &Catalog::new(), skip, 2));
+    assert!(whole.len() > 2, "the document spans more than one page");
+    assert_eq!(paged, whole);
 }
 
 /// A document whose first field is named by `hash`.
@@ -1588,10 +1683,21 @@ fn a_pmap_identifier_section_shows_its_tables() {
 }
 
 #[test]
-fn a_pmap_row_cap_is_reported() {
-    let tree = build_pmap_with(&pmap_document(), &Catalog::new(), 3);
-    assert!(tree.truncated);
-    assert_eq!(tree.rows.len(), 3);
+fn a_pmap_row_past_the_first_page_is_reachable() {
+    let document = pmap_document();
+    let whole: Vec<String> = build_pmap_page_with(&document, &Catalog::new(), 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    let first = build_pmap_page_with(&document, &Catalog::new(), 0, 3);
+    assert_eq!(first.rows.len(), 3);
+    assert!(
+        first.has_more,
+        "a three-row page holds part of the document"
+    );
+    let paged = page_walk(|skip| build_pmap_page_with(&document, &Catalog::new(), skip, 3));
+    assert_eq!(paged, whole);
 }
 
 #[test]

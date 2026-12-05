@@ -17,11 +17,10 @@ use lforge_rage9::psin::pso::{
 use lforge_rage9::rbf0 as rbf;
 use lforge_rage9::schema::{Catalog, Resolution};
 
-/// The most rows a view builds. A very large container reports the limit
-/// instead of exhausting memory.
-pub const MAX_ROWS: usize = 200_000;
-/// The most array elements or pool entries listed under one row.
-const MAX_CHILDREN: usize = 512;
+/// Rows one page materializes. The view keeps every row reachable: a page
+/// larger than this is walked on demand, and its rows are appended, so a
+/// document with millions of rows never has to be held at once.
+pub const PAGE_ROWS: usize = 20_000;
 /// The most bytes of an unresolved value the detail line shows.
 const MAX_BYTES_SHOWN: usize = 12;
 
@@ -57,8 +56,11 @@ pub struct Tree {
     pub status: &'static str,
     pub summary: String,
     pub issues: Vec<String>,
-    /// Whether the row limit cut the walk short.
-    pub truncated: bool,
+    /// Whether the document holds rows beyond `rows`.
+    pub has_more: bool,
+    /// The number of document rows this tree covers, pages included. The next
+    /// page starts here.
+    pub loaded: usize,
 }
 
 impl Tree {
@@ -529,31 +531,44 @@ fn field_label(field: &Field, names: &Catalog) -> String {
 struct Walker<'a> {
     names: &'a Catalog,
     rows: Vec<Row>,
-    truncated: bool,
-    max_rows: usize,
+    /// Document rows to walk past before the first kept row.
+    skip: usize,
+    /// Rows one page keeps.
+    page: usize,
+    /// Document rows visited so far.
+    visited: usize,
+    /// Whether a row after this page exists.
+    more: bool,
 }
 
 impl<'a> Walker<'a> {
-    fn new(names: &'a Catalog) -> Self {
-        Self::with_max_rows(names, MAX_ROWS)
-    }
-
-    fn with_max_rows(names: &'a Catalog, max_rows: usize) -> Self {
+    fn with_page(names: &'a Catalog, skip: usize, page: usize) -> Self {
         Self {
             names,
             rows: Vec::new(),
-            truncated: false,
-            max_rows,
+            skip,
+            page,
+            visited: 0,
+            more: false,
         }
     }
 
     fn push(&mut self, row: Row) -> bool {
-        if self.rows.len() >= self.max_rows {
-            self.truncated = true;
+        self.visited += 1;
+        if self.visited <= self.skip {
+            return true;
+        }
+        if self.rows.len() >= self.page {
+            self.more = true;
             return false;
         }
         self.rows.push(row);
         true
+    }
+
+    /// Document rows this page covers; the next page starts here.
+    fn loaded(&self) -> usize {
+        self.skip + self.rows.len()
     }
 
     fn group(&mut self, depth: usize, label: String, detail: String, expandable: bool) {
@@ -828,21 +843,13 @@ impl<'a> Walker<'a> {
     fn content_rows(&mut self, base: usize, content: &Content) {
         match content {
             Content::Records { records, .. } => {
-                let shown: Vec<&Record> = records.iter().take(MAX_CHILDREN).collect();
+                let shown: Vec<&Record> = records.iter().collect();
                 for record in shown {
                     self.record_rows(base, record);
                 }
-                if records.len() > MAX_CHILDREN {
-                    self.group(
-                        base,
-                        format!("… {} more records", records.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
-                }
             }
             Content::Pool { entries, .. } => {
-                for (index, entry) in entries.iter().take(MAX_CHILDREN).enumerate() {
+                for (index, entry) in entries.iter().enumerate() {
                     let (text, tone, full) = match entry {
                         PoolEntry::Text(text) => (format!("\"{text}\""), Tone::Normal, None),
                         PoolEntry::Hash32(value) => (
@@ -875,17 +882,9 @@ impl<'a> Walker<'a> {
                         tone,
                     });
                 }
-                if entries.len() > MAX_CHILDREN {
-                    self.group(
-                        base,
-                        format!("… {} more elements", entries.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
-                }
             }
             Content::Elements { entries, .. } => {
-                for (index, entry) in entries.iter().take(MAX_CHILDREN).enumerate() {
+                for (index, entry) in entries.iter().enumerate() {
                     let text = format!("{} {}", entry.type_name(), scalar_text(entry));
                     self.push(Row {
                         depth: base,
@@ -896,20 +895,11 @@ impl<'a> Walker<'a> {
                         tone: Tone::Muted,
                     });
                 }
-                if entries.len() > MAX_CHILDREN {
-                    self.group(
-                        base,
-                        format!("… {} more elements", entries.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
-                }
             }
             Content::Unsupported { .. } => {}
             Content::Words { width, bytes, .. } => {
                 let width = (*width).max(1) as usize;
-                let count = bytes.len() / width;
-                for (index, chunk) in bytes.chunks_exact(width).take(MAX_CHILDREN).enumerate() {
+                for (index, chunk) in bytes.chunks_exact(width).enumerate() {
                     let text = bytes_text(chunk);
                     self.push(Row {
                         depth: base,
@@ -920,17 +910,9 @@ impl<'a> Walker<'a> {
                         tone: Tone::Muted,
                     });
                 }
-                if count > MAX_CHILDREN {
-                    self.group(
-                        base,
-                        format!("… {} more elements", count - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
-                }
             }
             Content::ArrayHeaders { headers, .. } => {
-                for (index, header) in headers.iter().take(MAX_CHILDREN).enumerate() {
+                for (index, header) in headers.iter().enumerate() {
                     let block = header.reference & 0xf_ffff;
                     let offset = header.reference >> 20;
                     let text = if header.reference == 0 {
@@ -952,14 +934,6 @@ impl<'a> Walker<'a> {
                         expandable: false,
                         tone: Tone::Muted,
                     });
-                }
-                if headers.len() > MAX_CHILDREN {
-                    self.group(
-                        base,
-                        format!("… {} more headers", headers.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
                 }
             }
         }
@@ -1019,7 +993,7 @@ impl<'a> Walker<'a> {
             Value::Array(array) => match &array.elements {
                 Err(_) => {}
                 Ok(ArrayElements::Structure { links, .. }) => {
-                    for link in links.iter().take(MAX_CHILDREN) {
+                    for link in links.iter() {
                         self.group(
                             depth + 1,
                             format!(
@@ -1038,7 +1012,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 Ok(ArrayElements::Reference { links }) => {
-                    for (index, reference) in links.iter().take(MAX_CHILDREN).enumerate() {
+                    for (index, reference) in links.iter().enumerate() {
                         let (text, tone) = reference_text(reference);
                         self.push(Row {
                             depth: depth + 1,
@@ -1051,7 +1025,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 Ok(ArrayElements::Hash32 { values }) => {
-                    for (index, value) in values.iter().take(MAX_CHILDREN).enumerate() {
+                    for (index, value) in values.iter().enumerate() {
                         self.push(Row {
                             depth: depth + 1,
                             label: format!("[{index}]"),
@@ -1063,7 +1037,7 @@ impl<'a> Walker<'a> {
                     }
                 }
                 Ok(ArrayElements::Enum32 { values, .. }) => {
-                    for (index, value) in values.iter().take(MAX_CHILDREN).enumerate() {
+                    for (index, value) in values.iter().enumerate() {
                         self.push(Row {
                             depth: depth + 1,
                             label: format!("[{index}]"),
@@ -1075,12 +1049,12 @@ impl<'a> Walker<'a> {
                     }
                 }
                 Ok(ArrayElements::Records { records }) => {
-                    for record in records.iter().take(MAX_CHILDREN) {
+                    for record in records.iter() {
                         self.record_rows(depth + 1, record);
                     }
                 }
                 Ok(ArrayElements::Scalars { values, .. }) => {
-                    for (index, value) in values.iter().take(MAX_CHILDREN).enumerate() {
+                    for (index, value) in values.iter().enumerate() {
                         let text = format!("{} {}", value.type_name(), scalar_text(value));
                         self.push(Row {
                             depth: depth + 1,
@@ -1095,7 +1069,7 @@ impl<'a> Walker<'a> {
                 Ok(ArrayElements::Empty { .. }) => {}
                 Ok(ArrayElements::Kept { width, bytes, .. }) => {
                     let width = (*width).max(1) as usize;
-                    for (index, chunk) in bytes.chunks_exact(width).take(MAX_CHILDREN).enumerate() {
+                    for (index, chunk) in bytes.chunks_exact(width).enumerate() {
                         let text = bytes_text(chunk);
                         self.push(Row {
                             depth: depth + 1,
@@ -1106,22 +1080,11 @@ impl<'a> Walker<'a> {
                             tone: Tone::Muted,
                         });
                     }
-                    if bytes.len() / width > MAX_CHILDREN {
-                        self.group(
-                            depth + 1,
-                            format!(
-                                "\u{2026} {} more elements",
-                                bytes.len() / width - MAX_CHILDREN
-                            ),
-                            String::new(),
-                            false,
-                        );
-                    }
                 }
             },
             Value::Map(map) => {
                 if let Ok(entries) = &map.entries {
-                    for (index, link) in entries.links.iter().take(MAX_CHILDREN).enumerate() {
+                    for (index, link) in entries.links.iter().enumerate() {
                         // A map entry is the link, not the structure it points
                         // at: the target block and record are what identifies
                         // it, so the detail and the copy both carry them.
@@ -1172,9 +1135,31 @@ impl<'a> Walker<'a> {
 }
 
 /// Builds the rows of one decoded document.
+#[cfg(test)]
 pub fn build(document: &Document, names: &Catalog) -> Tree {
+    build_page(document, names, 0)
+}
+
+/// The rows of the page starting at document row `skip`, whichever encoding the
+/// container was decoded from.
+pub fn page_of(document: &lforge_core::metadata::Document, names: &Catalog, skip: usize) -> Tree {
+    match document {
+        lforge_core::metadata::Document::Pso(document) => build_page(document, names, skip),
+        lforge_core::metadata::Document::Pmap(document) => build_pmap_page(document, names, skip),
+        lforge_core::metadata::Document::Rbf0(document) => build_rbf0_page(document, skip),
+        lforge_core::metadata::Document::Odrp(document) => build_odrp_page(document, names, skip),
+    }
+}
+
+/// [`build`] starting at document row `skip`, so a document larger than one
+/// page stays reachable page by page.
+pub fn build_page(document: &Document, names: &Catalog, skip: usize) -> Tree {
+    build_page_with(document, names, skip, PAGE_ROWS)
+}
+
+fn build_page_with(document: &Document, names: &Catalog, skip: usize, page: usize) -> Tree {
     let records = document.record_count();
-    let mut walker = Walker::new(names);
+    let mut walker = Walker::with_page(names, skip, page);
     walker.group(
         0,
         "schema".to_string(),
@@ -1239,33 +1224,45 @@ pub fn build(document: &Document, names: &Catalog) -> Tree {
             records
         ),
     };
+    let has_more = walker.more;
+    let loaded = walker.loaded();
     Tree {
         rows: walker.rows,
         status,
         summary,
         issues,
-        truncated: walker.truncated,
+        has_more,
+        loaded,
     }
 }
 
 /// Builds the rows of one decoded `0DRP` metadata resource.
+#[cfg(test)]
 ///
 /// The rows show what the resource stores: its header, the schema, every block
 /// with its segment and offset, the root blocks no reference reaches, and the
 /// decoder's notes. A block expands to its records; a record expands to its
 /// fields; a text value shows the string its reference names.
 pub fn build_odrp(document: &lforge_rage9::odrp::Document, names: &Catalog) -> Tree {
-    build_odrp_with(document, names, MAX_ROWS)
+    build_odrp_page(document, names, 0)
 }
 
-/// [`build_odrp`] with an explicit row cap, so truncation can be exercised
-/// without building a document large enough to hit the real one.
-fn build_odrp_with(
+/// [`build_odrp`] starting at document row `skip`.
+pub fn build_odrp_page(
     document: &lforge_rage9::odrp::Document,
     names: &Catalog,
-    max_rows: usize,
+    skip: usize,
 ) -> Tree {
-    let mut walker = Walker::with_max_rows(names, max_rows);
+    build_odrp_page_with(document, names, skip, PAGE_ROWS)
+}
+
+fn build_odrp_page_with(
+    document: &lforge_rage9::odrp::Document,
+    names: &Catalog,
+    skip: usize,
+    page: usize,
+) -> Tree {
+    let mut walker = Walker::with_page(names, skip, page);
     let header = document.header;
     walker.group(
         0,
@@ -1408,14 +1405,17 @@ fn build_odrp_with(
         document.text_count(),
         document.depth()
     );
+    let has_more = walker.more;
+    let loaded = walker.loaded();
     Tree {
         rows: walker.rows,
         status: document.status(),
         summary,
         issues,
-        // A row cap hides records just as a decoder limit does, so the status
-        // bar says so in either case.
-        truncated: document.truncated || walker.truncated,
+        // A cut decode reports itself in `status`, so `has_more` is about rows
+        // this page did not reach.
+        has_more,
+        loaded,
     }
 }
 
@@ -1423,23 +1423,29 @@ fn build_odrp_with(
 const MAX_RBF0_TEXT: usize = 160;
 
 /// Builds the rows of one decoded `RBF0` document.
+#[cfg(test)]
 ///
 /// The rows follow the document: the root element, then its attributes, then
 /// its body in the order the payload stores it. Repeated sibling elements are
 /// the document's own way of writing a list, so they are kept as they are
 /// rather than folded into an array the payload does not have.
 pub fn build_rbf0(document: &rbf::Document) -> Tree {
-    build_rbf0_with(document, MAX_ROWS)
+    build_rbf0_page(document, 0)
 }
 
-/// [`build_rbf0`] with an explicit row cap, so truncation can be exercised
-/// without building a document large enough to hit the real one.
-fn build_rbf0_with(document: &rbf::Document, max_rows: usize) -> Tree {
+/// [`build_rbf0`] starting at document row `skip`.
+pub fn build_rbf0_page(document: &rbf::Document, skip: usize) -> Tree {
+    build_rbf0_page_with(document, skip, PAGE_ROWS)
+}
+
+fn build_rbf0_page_with(document: &rbf::Document, skip: usize, page: usize) -> Tree {
     let mut walker = Rbf0Walker {
         document,
         rows: Vec::new(),
-        truncated: false,
-        max_rows,
+        skip,
+        page,
+        visited: 0,
+        more: false,
     };
     walker.group(
         0,
@@ -1478,7 +1484,7 @@ fn build_rbf0_with(document: &rbf::Document, max_rows: usize) -> Tree {
                 expandable: false,
                 tone: Tone::Muted,
             });
-            if walker.truncated {
+            if walker.more {
                 break;
             }
         }
@@ -1498,7 +1504,7 @@ fn build_rbf0_with(document: &rbf::Document, max_rows: usize) -> Tree {
                 expandable: false,
                 tone: Tone::Warning,
             });
-            if walker.truncated {
+            if walker.more {
                 break;
             }
         }
@@ -1531,6 +1537,8 @@ fn build_rbf0_with(document: &rbf::Document, max_rows: usize) -> Tree {
             tone: Tone::Warning,
         });
     }
+    let has_more = walker.more;
+    let loaded = walker.loaded();
     Tree {
         rows: walker.rows,
         status: document.status(),
@@ -1541,25 +1549,36 @@ fn build_rbf0_with(document: &rbf::Document, max_rows: usize) -> Tree {
             document.depth()
         ),
         issues,
-        truncated: walker.truncated,
+        has_more,
+        loaded,
     }
 }
 
 struct Rbf0Walker<'a> {
     document: &'a rbf::Document,
     rows: Vec<Row>,
-    truncated: bool,
-    max_rows: usize,
+    skip: usize,
+    page: usize,
+    visited: usize,
+    more: bool,
 }
 
 impl<'a> Rbf0Walker<'a> {
     fn push(&mut self, row: Row) -> bool {
-        if self.rows.len() >= self.max_rows {
-            self.truncated = true;
+        self.visited += 1;
+        if self.visited <= self.skip {
+            return true;
+        }
+        if self.rows.len() >= self.page {
+            self.more = true;
             return false;
         }
         self.rows.push(row);
         true
+    }
+
+    fn loaded(&self) -> usize {
+        self.skip + self.rows.len()
     }
 
     fn group(&mut self, depth: usize, label: String, detail: String) {
@@ -1605,9 +1624,6 @@ impl<'a> Rbf0Walker<'a> {
         }
         let mut shown = 0usize;
         for attribute in &element.attributes {
-            if shown >= MAX_CHILDREN {
-                break;
-            }
             shown += 1;
             let name = self.name(attribute.index);
             let (detail, tone) = self.value_text(&attribute.value);
@@ -1624,9 +1640,6 @@ impl<'a> Rbf0Walker<'a> {
             }
         }
         for node in &element.children {
-            if shown >= MAX_CHILDREN {
-                break;
-            }
             shown += 1;
             match node {
                 rbf::Node::Element(child) => self.element_rows(depth + 1, child),
@@ -1677,7 +1690,7 @@ impl<'a> Rbf0Walker<'a> {
                     }
                 }
             }
-            if self.truncated {
+            if self.more {
                 return;
             }
         }
@@ -1754,6 +1767,7 @@ impl<'a> Rbf0Walker<'a> {
 }
 
 /// Builds the rows of one decoded `PMAP` metadata container.
+#[cfg(test)]
 ///
 /// A `PMAP` document is not an `LSCH` one: its schema is a list of structures
 /// and enumerations keyed by a 32-bit type id, and its instance blocks hold
@@ -1762,13 +1776,21 @@ impl<'a> Rbf0Walker<'a> {
 /// beside them — and show, for every field, the extent the schema implies and
 /// the value the decoder established, or the exact bytes it kept instead.
 pub fn build_pmap(document: &pmap::Document, names: &Catalog) -> Tree {
-    build_pmap_with(document, names, MAX_ROWS)
+    build_pmap_page(document, names, 0)
 }
 
-/// [`build_pmap`] with an explicit row cap, so truncation can be exercised
-/// without building a document large enough to hit the real one.
-fn build_pmap_with(document: &pmap::Document, names: &Catalog, max_rows: usize) -> Tree {
-    let mut walker = Walker::with_max_rows(names, max_rows);
+/// [`build_pmap`] starting at document row `skip`.
+pub fn build_pmap_page(document: &pmap::Document, names: &Catalog, skip: usize) -> Tree {
+    build_pmap_page_with(document, names, skip, PAGE_ROWS)
+}
+
+fn build_pmap_page_with(
+    document: &pmap::Document,
+    names: &Catalog,
+    skip: usize,
+    page: usize,
+) -> Tree {
+    let mut walker = Walker::with_page(names, skip, page);
     walker.group(
         0,
         "schema".to_string(),
@@ -1857,12 +1879,15 @@ fn build_pmap_with(document: &pmap::Document, names: &Catalog, max_rows: usize) 
         document.types.len(),
         document.instance_blocks()
     );
+    let has_more = walker.more;
+    let loaded = walker.loaded();
     Tree {
         rows: walker.rows,
         status,
         summary,
         issues,
-        truncated: walker.truncated,
+        has_more,
+        loaded,
     }
 }
 
@@ -2048,20 +2073,12 @@ impl Walker<'_> {
         });
         match &block.content {
             pmap::Content::Instances { records, .. } => {
-                for record in records.iter().take(MAX_CHILDREN) {
+                for record in records.iter() {
                     self.pmap_record_rows(2, record);
-                }
-                if records.len() > MAX_CHILDREN {
-                    self.group(
-                        2,
-                        format!("\u{2026} {} more records", records.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
                 }
             }
             pmap::Content::Names(entries) => {
-                for entry in entries.iter().take(MAX_CHILDREN) {
+                for entry in entries.iter() {
                     let (text, tone) = match &entry.text {
                         Ok(text) => (format!("\"{text}\""), Tone::Normal),
                         Err(reason) => (reason.clone(), Tone::Warning),
@@ -2074,14 +2091,6 @@ impl Walker<'_> {
                         expandable: false,
                         tone,
                     });
-                }
-                if entries.len() > MAX_CHILDREN {
-                    self.group(
-                        2,
-                        format!("\u{2026} {} more strings", entries.len() - MAX_CHILDREN),
-                        String::new(),
-                        false,
-                    );
                 }
             }
             pmap::Content::Opaque { .. } => {}
@@ -2149,7 +2158,7 @@ impl Walker<'_> {
             expandable: !identifiers.tables.is_empty(),
             tone,
         });
-        for table in identifiers.tables.iter().take(MAX_CHILDREN) {
+        for table in identifiers.tables.iter() {
             let label = table
                 .id
                 .map_or_else(|| "table".to_string(), |id| format!("table 0x{id:08X}"));
@@ -2162,17 +2171,6 @@ impl Walker<'_> {
                 expandable: false,
                 tone: Tone::Muted,
             });
-        }
-        if identifiers.tables.len() > MAX_CHILDREN {
-            self.group(
-                2,
-                format!(
-                    "\u{2026} {} more tables",
-                    identifiers.tables.len() - MAX_CHILDREN
-                ),
-                String::new(),
-                false,
-            );
         }
     }
 }

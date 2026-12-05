@@ -48,6 +48,28 @@ struct Ready {
     /// What naming the document offers: the hashes a name table resolves, or
     /// the names the payload itself defines.
     names: String,
+    /// The decoded container, kept so the rows after the first page can be
+    /// built without reading the file again.
+    document: Arc<lforge_core::metadata::Document>,
+    /// The names that label the rows of a later page.
+    catalog: Arc<Catalog>,
+}
+
+impl Ready {
+    /// Whether `index` is the row that loads the next page rather than a row of
+    /// the document. It sits last while the document holds more rows.
+    fn at_more(&self, index: usize) -> bool {
+        self.tree.has_more && index + 1 == self.tree.rows.len()
+    }
+}
+
+/// A decoded container and the two things a later page needs: the document and
+/// the names that label it.
+struct Decoded {
+    tree: tree::Tree,
+    names: String,
+    document: Arc<lforge_core::metadata::Document>,
+    catalog: Arc<Catalog>,
 }
 
 /// A window over one metadata container.
@@ -62,6 +84,8 @@ pub struct MetadataViewer {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _load: Task<()>,
+    /// The page read in progress, if any.
+    _page: Option<Task<()>>,
 }
 
 impl MetadataViewer {
@@ -83,12 +107,23 @@ impl MetadataViewer {
             let result = decode.await;
             this.update(cx, |this, cx| {
                 this.state = match result {
-                    Ok((tree, names)) => {
+                    Ok(decoded) => {
                         let source = this.title.clone();
+                        let Decoded {
+                            mut tree,
+                            names,
+                            document,
+                            catalog,
+                        } = decoded;
+                        if tree.has_more {
+                            tree.rows.push(more_row(tree.loaded));
+                        }
                         State::Ready(Box::new(Ready {
                             tree,
                             source,
                             names,
+                            document,
+                            catalog,
                         }))
                     }
                     Err(err) => State::Failed(err),
@@ -107,6 +142,7 @@ impl MetadataViewer {
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _load: load,
+            _page: None,
         }
     }
 
@@ -115,6 +151,67 @@ impl MetadataViewer {
             State::Ready(ready) => Some(ready),
             _ => None,
         }
+    }
+
+    fn ready_mut(&mut self) -> Option<&mut Ready> {
+        match &mut self.state {
+            State::Ready(ready) => Some(ready),
+            _ => None,
+        }
+    }
+
+    /// Whether the row at `index` is the row that loads the next page.
+    fn at_more(&self, index: usize) -> bool {
+        self.ready().is_some_and(|ready| ready.at_more(index))
+    }
+
+    /// Builds the page after the rows already loaded and appends its rows.
+    ///
+    /// The rows already on screen keep their indices, so the collapse set and
+    /// the selection stay on the rows the user chose.
+    fn extend_page(&mut self, cx: &mut Context<Self>) {
+        if self._page.is_some() {
+            return;
+        }
+        let Some(ready) = self.ready() else {
+            return;
+        };
+        if !ready.tree.has_more {
+            return;
+        }
+        let skip = ready.tree.loaded;
+        let document = ready.document.clone();
+        let catalog = ready.catalog.clone();
+        self._page = Some(cx.spawn(async move |this, cx| {
+            let page = cx
+                .background_spawn(async move { tree::page_of(&document, &catalog, skip) })
+                .await;
+            this.update(cx, |this, cx| {
+                this._page = None;
+                this.append_page(page, cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn append_page(&mut self, page: tree::Tree, cx: &mut Context<Self>) {
+        let Some(ready) = self.ready_mut() else {
+            return;
+        };
+        if ready.tree.has_more {
+            ready.tree.rows.pop();
+        }
+        ready.tree.rows.extend(page.rows);
+        ready.tree.has_more = page.has_more;
+        ready.tree.loaded = page.loaded;
+        ready.tree.status = page.status;
+        ready.tree.issues.extend(page.issues);
+        if ready.tree.has_more {
+            let loaded = ready.tree.loaded;
+            ready.tree.rows.push(more_row(loaded));
+        }
+        cx.notify();
     }
 
     fn visible(&self, cx: &Context<Self>) -> Vec<usize> {
@@ -142,6 +239,9 @@ impl MetadataViewer {
         let Some(&row) = visible.get(self.selected) else {
             return;
         };
+        if self.at_more(row) {
+            return;
+        }
         let Some(item) = self.ready().and_then(|ready| ready.tree.rows.get(row)) else {
             return;
         };
@@ -221,8 +321,12 @@ impl MetadataViewer {
             "enter" | "space" => {
                 let visible = self.visible(cx);
                 if let Some(&row) = visible.get(self.selected) {
-                    self.toggle(row);
-                    cx.notify();
+                    if self.at_more(row) {
+                        self.extend_page(cx);
+                    } else {
+                        self.toggle(row);
+                        cx.notify();
+                    }
                 }
             }
             "c" if shortcut => self.copy_row(cx),
@@ -293,9 +397,13 @@ impl MetadataViewer {
                     cx.stop_propagation();
                     this.focus.focus(window, cx);
                     this.selected = position;
-                    // A row that holds others folds and unfolds on a click,
-                    // which is what a read-only tree is expected to do.
-                    this.toggle(index);
+                    // The last row of a document larger than one page loads
+                    // the next page; every other row folds and unfolds.
+                    if this.at_more(index) {
+                        this.extend_page(cx);
+                    } else {
+                        this.toggle(index);
+                    }
                     cx.notify();
                 }),
             )
@@ -357,8 +465,13 @@ impl Render for MetadataViewer {
             ),
         };
         let issues = self.ready().map_or(0, |ready| ready.tree.issues.len());
-        let truncated = self.ready().is_some_and(|ready| ready.tree.truncated);
-        let row_count = self.ready().map_or(0, |ready| ready.tree.rows.len());
+        let more = self.ready().is_some_and(|ready| ready.tree.has_more);
+        let loaded = self.ready().map_or(0, |ready| ready.tree.loaded);
+        let rows_line = if more {
+            format!("{loaded} rows loaded")
+        } else {
+            format!("{loaded} rows")
+        };
 
         let content: AnyElement = match content_area(&self.state, visible.len()) {
             ContentArea::Rows => uniform_list(
@@ -480,14 +593,14 @@ impl Render for MetadataViewer {
                             }),
                     )
                     .child(format!(
-                        "{status}  \u{00B7}  {row_count} rows  \u{00B7}  {names}{}{}{}",
+                        "{status}  \u{00B7}  {rows_line}  \u{00B7}  {names}{}{}{}",
                         if issues > 0 {
                             format!("  \u{00B7}  {issues} issues")
                         } else {
                             String::new()
                         },
-                        if truncated {
-                            "  \u{00B7}  row limit reached"
+                        if more {
+                            "  \u{00B7}  more rows below, click the last row"
                         } else {
                             ""
                         },
@@ -543,6 +656,19 @@ fn page_rows(window: &Window) -> isize {
 fn page_rows_for(viewport_height: f32) -> isize {
     let rows = ((viewport_height - TOOLBAR_HEIGHT - STATUS_BAR_HEIGHT) / ROW_HEIGHT).floor();
     (rows as isize - 1).max(1)
+}
+
+/// The row a document longer than one page ends with. It is not a document
+/// row: clicking it or pressing Enter on it loads the next page.
+fn more_row(loaded: usize) -> tree::Row {
+    tree::Row {
+        depth: 0,
+        label: "Load more rows".to_string(),
+        detail: format!("{loaded} rows loaded so far"),
+        copy: String::new(),
+        expandable: false,
+        tone: tree::Tone::Accent,
+    }
 }
 
 /// Keeps the selected position inside a list of `visible` rows.
@@ -602,7 +728,7 @@ fn content_area(state: &State, visible: usize) -> ContentArea {
 /// The format comes from the payload's own signature: a `PSIN` container is
 /// decoded by its schema, an `RBF0` payload by its grammar, and both become the
 /// same rows. What names the document is what its status line reports.
-fn decode(path: &Path, access: &Access) -> Result<(tree::Tree, String), String> {
+fn decode(path: &Path, access: &Access) -> Result<Decoded, String> {
     let bytes = crate::files::read_with(path, access).map_err(|err| err.to_string())?;
     // A `0DRP` resource stores a graphics segment after its system pages. The
     // row's page table says where the second segment starts, so it is read
@@ -621,43 +747,33 @@ fn decode(path: &Path, access: &Access) -> Result<(tree::Tree, String), String> 
     };
     let document =
         lforge_core::metadata::decode_with_split(&bytes, split).map_err(|err| err.to_string())?;
-    let names = names_for(path);
-    match &document {
-        lforge_core::metadata::Document::Pso(document) => {
-            let mut tree = tree::build(document, &names.0);
-            note_naming(&mut tree, names.1);
-            Ok((tree, named_line(&names.0)))
+    let (catalog, naming) = names_for(path);
+    let catalog = Arc::new(catalog);
+    let mut tree = tree::page_of(&document, &catalog, 0);
+    note_naming(&mut tree, naming);
+    let names = match &document {
+        lforge_core::metadata::Document::Pso(_) => named_line(&catalog),
+        lforge_core::metadata::Document::Pmap(document) => format!(
+            "{}  \u{00B7}  {} types  \u{00B7}  {} records",
+            named_line(&catalog),
+            document.types.len(),
+            document.record_count()
+        ),
+        lforge_core::metadata::Document::Rbf0(document) => {
+            format!("{} names in the document", document.names.len())
         }
-        lforge_core::metadata::Document::Pmap(document) => {
-            let mut tree = tree::build_pmap(document, &names.0);
-            note_naming(&mut tree, names.1);
-            Ok((
-                tree,
-                format!(
-                    "{}  \u{00B7}  {} types  \u{00B7}  {} records",
-                    named_line(&names.0),
-                    document.types.len(),
-                    document.record_count()
-                ),
-            ))
-        }
-        lforge_core::metadata::Document::Rbf0(document) => Ok((
-            tree::build_rbf0(document),
-            format!("{} names in the document", document.names.len()),
-        )),
-        lforge_core::metadata::Document::Odrp(document) => {
-            let mut tree = tree::build_odrp(document, &names.0);
-            note_naming(&mut tree, names.1);
-            Ok((
-                tree,
-                format!(
-                    "{}  \u{00B7}  {} text values",
-                    named_line(&names.0),
-                    document.text_count()
-                ),
-            ))
-        }
-    }
+        lforge_core::metadata::Document::Odrp(document) => format!(
+            "{}  \u{00B7}  {} text values",
+            named_line(&catalog),
+            document.text_count()
+        ),
+    };
+    Ok(Decoded {
+        tree,
+        names,
+        document: Arc::new(document),
+        catalog,
+    })
 }
 
 /// A name table that could not be read is reported with the row list, because
@@ -759,26 +875,61 @@ mod tests {
     }
 
     fn ready(rows: usize, issues: &[&str]) -> State {
+        ready_with(rows, issues, false)
+    }
+
+    /// A ready state over `rows` document rows, optionally ending with the row
+    /// that loads the next page.
+    fn ready_with(rows: usize, issues: &[&str], more: bool) -> State {
+        let mut tree = super::tree::Tree {
+            rows: (0..rows)
+                .map(|index| super::tree::Row {
+                    depth: 0,
+                    label: format!("row {index}"),
+                    detail: String::new(),
+                    copy: String::new(),
+                    expandable: false,
+                    tone: super::tree::Tone::Normal,
+                })
+                .collect(),
+            status: "decoded",
+            summary: String::new(),
+            issues: issues.iter().map(|issue| issue.to_string()).collect(),
+            has_more: more,
+            loaded: rows,
+        };
+        if more {
+            tree.rows.push(super::more_row(rows));
+        }
         State::Ready(Box::new(Ready {
-            tree: super::tree::Tree {
-                rows: (0..rows)
-                    .map(|index| super::tree::Row {
-                        depth: 0,
-                        label: format!("row {index}"),
-                        detail: String::new(),
-                        copy: String::new(),
-                        expandable: false,
-                        tone: super::tree::Tone::Normal,
-                    })
-                    .collect(),
-                status: "decoded",
-                summary: String::new(),
-                issues: issues.iter().map(|issue| issue.to_string()).collect(),
-                truncated: false,
-            },
+            tree,
             source: String::new(),
             names: String::new(),
+            document: std::sync::Arc::new(lforge_core::metadata::Document::Pso(
+                lforge_rage9::psin::pso::Document {
+                    structures: Vec::new(),
+                    enums: Vec::new(),
+                    blocks: Vec::new(),
+                    header: None,
+                    truncated: false,
+                    issues: Vec::new(),
+                },
+            )),
+            catalog: std::sync::Arc::new(lforge_rage9::schema::Catalog::new()),
         }))
+    }
+
+    #[test]
+    fn the_row_that_loads_the_next_page_is_last_and_not_a_document_row() {
+        let State::Ready(paged) = ready_with(3, &[], true) else {
+            panic!("a ready state");
+        };
+        assert!(paged.at_more(3), "the last row loads the next page");
+        assert!(!paged.at_more(2), "a document row does not load a page");
+        let State::Ready(done) = ready(3, &[]) else {
+            panic!("a ready state");
+        };
+        assert!(!done.at_more(3), "a whole document has no load-more row");
     }
 
     #[test]
