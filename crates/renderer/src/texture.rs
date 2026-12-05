@@ -582,6 +582,64 @@ mod tests {
     }
 
     #[test]
+    fn a_banded_upload_of_an_unaligned_pitch_keeps_every_row_aligned() {
+        let Ok(renderer) = crate::Renderer::new() else {
+            eprintln!("SKIP: no GPU adapter");
+            return;
+        };
+        // 63 texels of 4 bytes: 252 bytes per row, which is not a multiple of
+        // the 256-byte copy alignment. A banded upload must still land row for
+        // row, so the pitch is the source pitch and not a padded one.
+        let (width, height) = (63u32, 40u32);
+        let bytes_per_row = u64::from(width) * 4;
+        let mut data = Vec::new();
+        for y in 0..height {
+            for x in 0..width {
+                data.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 9, 255]);
+            }
+        }
+        let banded = upload_with_chunk(
+            &renderer.device,
+            &renderer.queue,
+            "unaligned banded",
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &data,
+            // Five rows a band: eight bands, the last one short.
+            bytes_per_row * 5,
+        )
+        .expect("banded upload");
+        assert_eq!(
+            plan_bands(bytes_per_row, height, bytes_per_row * 5),
+            [
+                (0, 5),
+                (5, 5),
+                (10, 5),
+                (15, 5),
+                (20, 5),
+                (25, 5),
+                (30, 5),
+                (35, 5)
+            ]
+        );
+        let whole = upload_with_chunk(
+            &renderer.device,
+            &renderer.queue,
+            "unaligned whole",
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8Unorm,
+            &data,
+            DEFAULT_UPLOAD_CHUNK,
+        )
+        .expect("single upload");
+        let banded_pixels = read_back(&renderer, &banded, width, height);
+        assert_eq!(banded_pixels, data, "the banded rows match the source");
+        assert_eq!(banded_pixels, read_back(&renderer, &whole, width, height));
+    }
+
+    #[test]
     fn a_banded_compressed_upload_keeps_whole_block_rows() {
         let Ok(renderer) = crate::Renderer::new() else {
             eprintln!("SKIP: no GPU adapter");
