@@ -1,5 +1,6 @@
-# Builds both release binaries with the static MSVC CRT. Local build paths are
-# remapped so the packaged binaries do not reveal the build machine.
+# Builds the Windows release executables with the static MSVC CRT. Local
+# build paths are remapped so the packaged binaries do not reveal the build
+# machine.
 
 [CmdletBinding()]
 param()
@@ -27,7 +28,7 @@ $flags = @(
 Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1F
 
-cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-desktop -p lforge-cli
+cargo build --release --locked --target x86_64-pc-windows-msvc -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'release build failed'
 }

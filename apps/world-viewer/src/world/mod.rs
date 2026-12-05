@@ -56,6 +56,37 @@ impl LoadGate {
     }
 }
 
+/// At most one render request is in flight. Requests that arrive meanwhile
+/// collapse into the next frame instead of filling an unbounded channel.
+#[derive(Default)]
+struct FrameGate {
+    pending: bool,
+    dirty: bool,
+}
+
+impl FrameGate {
+    fn begin(&mut self) -> bool {
+        if self.pending {
+            self.dirty = true;
+            return false;
+        }
+        self.pending = true;
+        true
+    }
+
+    /// Clears the in-flight request and reports whether another frame is
+    /// already waiting for the renderer.
+    fn complete(&mut self) -> bool {
+        self.pending = false;
+        std::mem::take(&mut self.dirty)
+    }
+
+    fn reset(&mut self) {
+        self.pending = false;
+        self.dirty = false;
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct LoadSummary {
     selected: usize,
@@ -142,11 +173,10 @@ pub struct WorldViewer {
     loads: LoadGate,
     cancel_requested: bool,
     load_cancel: Option<Arc<AtomicBool>>,
-    scene_generation: u64,
     render_generation: u64,
     render_tx: Option<mpsc::Sender<RenderRequest>>,
     render_poll: Option<Task<()>>,
-    submitted: u64,
+    frames: FrameGate,
     last_tick: Instant,
     focus_handle: FocusHandle,
     _ticker: Task<()>,
@@ -200,11 +230,10 @@ impl WorldViewer {
             loads: LoadGate::default(),
             cancel_requested: false,
             load_cancel: None,
-            scene_generation: 0,
             render_generation: 0,
             render_tx: None,
             render_poll: None,
-            submitted: 0,
+            frames: FrameGate::default(),
             last_tick: Instant::now(),
             focus_handle,
             _ticker: ticker,
@@ -309,14 +338,13 @@ impl WorldViewer {
         };
 
         self.area = area;
-        self.scene_generation += 1;
-        self.submitted = 0;
         let generation = self.loads.begin();
         self.cancel_requested = false;
         self.phase = Phase::Loading;
         self.image = None;
         self.render_tx = None;
         self.render_poll = None;
+        self.frames.reset();
         self.status = "Loading native world data…".into();
         self.detail = Some(format!(
             "Placement radius {:.0} · terrain radius {:.0} · HD terrain only",
@@ -460,18 +488,39 @@ impl WorldViewer {
             self.phase = Phase::Failed;
             self.status = "Renderer thread failed to start.".into();
             self.detail = Some(error.to_string());
+            self.frames.reset();
             cx.notify();
             return;
         }
         self.render_generation = generation;
         self.render_tx = Some(tx);
+        self.frames.reset();
+        let poll_generation = generation;
         let poll = cx.spawn(async move |this, cx| {
             loop {
                 loop {
                     let response = match response_rx.try_recv() {
                         Ok(response) => response,
                         Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => return,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            this.update(cx, |this, cx| {
+                                if this.render_generation == poll_generation
+                                    && this.render_tx.is_some()
+                                {
+                                    this.phase = Phase::Failed;
+                                    this.status = "Renderer stopped.".into();
+                                    this.detail = Some(
+                                        "The render thread ended before the window closed.".into(),
+                                    );
+                                    this.render_tx = None;
+                                    this.image = None;
+                                    this.frames.reset();
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                            return;
+                        }
                     };
                     let result = match response {
                         RenderResponse::Ready(generation, adapter) => {
@@ -487,6 +536,9 @@ impl WorldViewer {
                             if this.render_generation == generation {
                                 let image = to_render_image(frame);
                                 this.stale_images.extend(this.image.replace(image));
+                                if this.frames.complete() {
+                                    this.request_frame();
+                                }
                                 cx.notify();
                             }
                             Ok::<(), ()>(())
@@ -498,6 +550,7 @@ impl WorldViewer {
                                 this.detail = Some(error);
                                 this.render_tx = None;
                                 this.image = None;
+                                this.frames.reset();
                                 cx.notify();
                             }
                             Ok::<(), ()>(())
@@ -519,17 +572,25 @@ impl WorldViewer {
         if self.size.width.0 <= 0 || self.size.height.0 <= 0 {
             return;
         }
-        let Some(tx) = &self.render_tx else {
+        let Some(tx) = self.render_tx.clone() else {
             return;
         };
-        self.submitted = self.submitted.wrapping_add(1);
+        if !self.frames.begin() {
+            return;
+        }
         let width = self.size.width.0.max(1) as u32;
         let height = self.size.height.0.max(1) as u32;
-        let _ = tx.send(RenderRequest {
-            generation: self.render_generation,
-            size: self.size,
-            view: self.camera.camera_view(width as f32 / height as f32),
-        });
+        if tx
+            .send(RenderRequest {
+                generation: self.render_generation,
+                size: self.size,
+                view: self.camera.camera_view(width as f32 / height as f32),
+            })
+            .is_err()
+        {
+            self.frames.reset();
+            self.render_tx = None;
+        }
     }
 
     fn resize(&mut self, size: Size<DevicePixels>) {
@@ -633,8 +694,11 @@ impl WorldViewer {
         match parse_coordinate(self.camera_coordinate.read(cx).text()) {
             Ok(position) => {
                 self.camera.go_to(Vec3::from_array(position));
-                self.status = "Camera moved within the loaded scene.".into();
-                self.detail = Some("Load Area retrieves a different native scope.".into());
+                self.status = "Camera moved; Go does not load geometry.".into();
+                self.detail = Some(
+                    "Press Load Area after changing the scope and centre to request native geometry."
+                        .into(),
+                );
                 self.request_frame();
                 cx.notify();
             }
@@ -1063,5 +1127,18 @@ mod tests {
         let generation = gate.begin();
         assert_eq!(generation, 0);
         assert!(gate.is_active());
+    }
+
+    #[test]
+    fn render_requests_collapse_to_one_in_flight_frame() {
+        let mut gate = FrameGate::default();
+        assert!(gate.begin());
+        assert!(!gate.begin());
+        assert!(!gate.begin());
+        assert!(gate.complete(), "the latest dirty frame survives");
+        assert!(!gate.complete(), "completion without a dirty frame is idle");
+        assert!(gate.begin());
+        gate.reset();
+        assert!(gate.begin(), "reset lets a new renderer request a frame");
     }
 }

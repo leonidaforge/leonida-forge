@@ -159,6 +159,59 @@ struct ScrollDrag {
     grab: f32,
 }
 
+const WORLD_VIEWER_EXE: &str = "leonida-forge-world-viewer.exe";
+
+fn world_viewer_beside(desktop: &Path) -> Result<PathBuf, String> {
+    let directory = desktop
+        .parent()
+        .ok_or_else(|| "The desktop executable has no parent directory.".to_string())?;
+    let viewer = directory.join(WORLD_VIEWER_EXE);
+    if !viewer.is_file() {
+        return Err(format!(
+            "World Viewer is missing beside the desktop executable: {}. Reinstall the Windows package or build lforge-world-viewer.",
+            viewer.display()
+        ));
+    }
+    Ok(viewer)
+}
+
+fn world_viewer_installation<'a>(
+    game_root: Option<&'a Path>,
+    executable: Option<&'a Path>,
+) -> Result<(&'a Path, &'a Path), String> {
+    let game_root = game_root
+        .ok_or("Choose File > Set GTA VI Folder before opening World Viewer.".to_string())?;
+    if !game_root.is_dir() {
+        return Err(format!(
+            "The configured GTA VI folder is not available: {}. Choose File > Set GTA VI Folder.",
+            game_root.display()
+        ));
+    }
+    let executable = executable
+        .ok_or("Choose File > Select Game Executable before opening World Viewer.".to_string())?;
+    if !executable.is_file() {
+        return Err(format!(
+            "The configured game executable is not available: {}. Choose File > Select Game Executable.",
+            executable.display()
+        ));
+    }
+    Ok((game_root, executable))
+}
+
+fn world_viewer_command(
+    viewer: &Path,
+    game_root: &Path,
+    executable: &Path,
+) -> std::process::Command {
+    let mut command = std::process::Command::new(viewer);
+    command
+        .arg("--game-root")
+        .arg(game_root)
+        .arg("--executable")
+        .arg(executable);
+    command
+}
+
 fn clamp_details_column(width: f32) -> f32 {
     width.clamp(MIN_DETAILS_COLUMN, MAX_DETAILS_COLUMN)
 }
@@ -292,6 +345,7 @@ pub struct Explorer {
     details_widths: [f32; 3],
     export: Option<Export>,
     export_requests: ExportRequests,
+    viewer_error: Option<String>,
     thumbnail: Option<Thumbnail>,
     shell: Option<ShellWorker>,
     /// Keyed by lowercase extension. `None` while loading, or when Windows
@@ -346,6 +400,7 @@ impl Explorer {
             details_widths: settings.details_widths.map(clamp_details_column),
             export: None,
             export_requests: ExportRequests::default(),
+            viewer_error: None,
             thumbnail: None,
             shell: ShellWorker::start()
                 .inspect_err(|err| log::error!("failed to start shell thread: {err}"))
@@ -1153,33 +1208,23 @@ impl Explorer {
             .then(|| root.to_path_buf())
     }
 
-    fn launch_world_viewer(&mut self) {
-        let Ok(current) = std::env::current_exe() else {
-            log::error!("cannot locate the desktop executable to find the World Viewer");
-            return;
-        };
-        let Some(directory) = current.parent() else {
-            log::error!("the desktop executable has no parent directory");
-            return;
-        };
-        let viewer = directory.join("leonida-forge-world-viewer.exe");
-        if !viewer.is_file() {
-            log::error!(
-                "World Viewer executable is missing beside the desktop app: {}",
-                viewer.display()
-            );
-            return;
-        }
-        let mut command = std::process::Command::new(viewer);
-        if let Some(game_root) = &self.workspace.gta {
-            command.arg("--game-root").arg(game_root);
-        }
-        if let Some(executable) = &self.configured_executable {
-            command.arg("--executable").arg(executable);
-        }
-        if let Err(error) = command.spawn() {
-            log::error!("failed to start World Viewer: {error}");
-        }
+    fn launch_world_viewer(&mut self) -> Result<(), String> {
+        let current = std::env::current_exe()
+            .map_err(|error| format!("Could not locate the desktop executable: {error}"))?;
+        let viewer = world_viewer_beside(&current)?;
+        let (game_root, executable) = world_viewer_installation(
+            self.workspace.gta.as_deref(),
+            self.configured_executable.as_deref(),
+        )?;
+        world_viewer_command(&viewer, game_root, executable)
+            .spawn()
+            .map_err(|error| {
+                format!(
+                    "Could not start World Viewer at {}: {error}",
+                    viewer.display()
+                )
+            })?;
+        Ok(())
     }
 
     fn open_renderer_demo(&mut self, cx: &mut Context<Self>) {
@@ -1521,6 +1566,9 @@ impl Render for Explorer {
             .child(self.render_resize_tracker(cx))
             .when(self.export.is_some(), |el| {
                 el.child(self.render_export_toast(cx))
+            })
+            .when_some(self.viewer_error.clone(), |el, message| {
+                el.child(self.render_viewer_error(&message, cx))
             })
             .when_some(self.open_menu.clone(), |el, menu| {
                 el.child(self.render_menu_overlay(&menu, cx))
@@ -2006,6 +2054,47 @@ impl Explorer {
                 .child(separator())
             })
             .child(format!("{} view", self.view_mode.label()))
+    }
+
+    /// A launch failure is actionable, unlike a log line that a release build
+    /// does not show. The card names the failed path or configuration and stays
+    /// until dismissed or a later launch succeeds.
+    fn render_viewer_error(&self, message: &str, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .right(px(16.))
+            .top(px(MENU_BAR_HEIGHT + 12.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(440.))
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::ERROR))
+            .bg(rgb(theme::SURFACE))
+            .shadow_lg()
+            .text_sm()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::ERROR))
+                    .child("World Viewer did not open"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT))
+                    .child(message.to_string()),
+            )
+            .child(div().flex().justify_end().child(
+                ui::button("dismiss-viewer-error", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.viewer_error = None;
+                        cx.notify();
+                    },
+                )),
+            ))
     }
 
     /// A small card in the corner showing an export's progress or result. It
@@ -2620,6 +2709,83 @@ mod export_tests {
         assert!(
             !opens_as_text(Some(classification.capability), true),
             "its names are payload text, but the structured view is the honest one"
+        );
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use std::ffi::OsString;
+
+    use super::*;
+
+    #[test]
+    fn viewer_is_resolved_beside_the_desktop_executable() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("Leonida Forge Beta");
+        std::fs::create_dir_all(&directory).unwrap();
+        let desktop = directory.join("leonida-forge.exe");
+        let viewer = directory.join(WORLD_VIEWER_EXE);
+        std::fs::write(&desktop, b"desktop").unwrap();
+        std::fs::write(&viewer, b"viewer").unwrap();
+
+        assert_eq!(world_viewer_beside(&desktop).unwrap(), viewer);
+    }
+
+    #[test]
+    fn a_missing_viewer_names_the_expected_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("app folder");
+        std::fs::create_dir_all(&directory).unwrap();
+        let desktop = directory.join("leonida-forge.exe");
+        let error = world_viewer_beside(&desktop).unwrap_err();
+        assert!(error.contains(&directory.join(WORLD_VIEWER_EXE).display().to_string()));
+        assert!(error.contains("Reinstall"));
+    }
+
+    #[test]
+    fn installation_errors_are_actionable() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing game");
+        let error = world_viewer_installation(Some(&missing), None).unwrap_err();
+        assert!(error.contains("Set GTA VI Folder"), "{error}");
+        let error = world_viewer_installation(None, None).unwrap_err();
+        assert!(error.contains("Set GTA VI Folder"), "{error}");
+
+        let root = temp.path().join("GTA VI");
+        std::fs::create_dir_all(&root).unwrap();
+        let missing_exe = root.join("missing.exe");
+        let error = world_viewer_installation(Some(&root), Some(&missing_exe)).unwrap_err();
+        assert!(error.contains("Select Game Executable"), "{error}");
+
+        let executable = root.join("game.exe");
+        std::fs::write(&executable, b"game").unwrap();
+        assert_eq!(
+            world_viewer_installation(Some(&root), Some(&executable)).unwrap(),
+            (root.as_path(), executable.as_path())
+        );
+    }
+
+    #[test]
+    fn viewer_arguments_preserve_paths_without_shell_interpolation() {
+        let temp = tempfile::tempdir().unwrap();
+        let viewer = temp
+            .path()
+            .join("folder with spaces")
+            .join(WORLD_VIEWER_EXE);
+        let root = temp.path().join("GTA VI");
+        let executable = root.join("game_scarlett_master.exe");
+        let command = world_viewer_command(&viewer, &root, &executable);
+        assert_eq!(command.get_program(), viewer.as_os_str());
+        let arguments: Vec<OsString> = command.get_args().map(|arg| arg.to_owned()).collect();
+        assert_eq!(
+            arguments,
+            vec![
+                OsString::from("--game-root"),
+                root.into_os_string(),
+                OsString::from("--executable"),
+                executable.into_os_string(),
+            ]
         );
     }
 }

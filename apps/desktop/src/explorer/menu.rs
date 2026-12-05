@@ -312,7 +312,13 @@ impl Explorer {
                     ui::menu_item("world-viewer", "World Viewer", false, true, None).on_click(
                         self.menu_action(
                             |this, _, cx| {
-                                this.launch_world_viewer();
+                                match this.launch_world_viewer() {
+                                    Ok(()) => this.viewer_error = None,
+                                    Err(message) => {
+                                        log::error!("{message}");
+                                        this.viewer_error = Some(message);
+                                    }
+                                }
                                 cx.notify();
                             },
                             cx,

@@ -32,6 +32,7 @@ if (-not $Version) {
 
 $desktop = Join-Path $BinDir 'leonida-forge.exe'
 $cli = Join-Path $BinDir 'lforge.exe'
+$viewer = Join-Path $BinDir 'leonida-forge-world-viewer.exe'
 
 function Read-AsciiZ {
     param([byte[]]$Bytes, [int]$Offset)
@@ -161,9 +162,10 @@ function Get-ThirdPartyNotices {
 
 $desktopPe = Get-PeImage $desktop
 $cliPe = Get-PeImage $cli
+$viewerPe = Get-PeImage $viewer
 
 $privatePaths = @($env:USERPROFILE, $root) | Where-Object { $_ }
-foreach ($image in @($desktopPe, $cliPe)) {
+foreach ($image in @($desktopPe, $cliPe, $viewerPe)) {
     if ($image.Machine -ne 0x8664) {
         throw "$($image.Path) is not an x64 executable"
     }
@@ -185,6 +187,9 @@ if ($desktopPe.Subsystem -ne 2) {
 }
 if ($cliPe.Subsystem -ne 3) {
     throw 'lforge.exe does not use the Windows console subsystem'
+}
+if ($viewerPe.Subsystem -ne 2) {
+    throw 'leonida-forge-world-viewer.exe does not use the Windows GUI subsystem'
 }
 
 $help = & $cli --help 2>&1
@@ -208,9 +213,9 @@ if (Test-Path -LiteralPath $stage) {
     Remove-Item -LiteralPath $stage -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item -LiteralPath $desktop, $cli, (Join-Path $root 'LICENSE.md') -Destination $stage
+Copy-Item -LiteralPath $desktop, $cli, $viewer, (Join-Path $root 'LICENSE.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'packaging\README.md') -Destination (Join-Path $stage 'README.md')
-$tree = cargo tree --locked --target x86_64-pc-windows-msvc --edges normal --prefix none -p lforge-desktop -p lforge-cli
+$tree = cargo tree --locked --target x86_64-pc-windows-msvc --edges normal --prefix none -p lforge-desktop -p lforge-cli -p lforge-world-viewer
 if ($LASTEXITCODE -ne 0) {
     throw 'cargo tree failed'
 }

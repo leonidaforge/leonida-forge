@@ -1,12 +1,14 @@
 # Leonida Forge internal Beta for Windows x64
 
 This is an internal Beta for exploring GTA VI archives. Unpack the ZIP and run
-either executable. Nothing is installed. Windows 11 x64 is the only
-supported target.
+an executable. Nothing is installed. Windows 11 x64 is the only supported
+target.
 
 ## Contents
 
 - `leonida-forge.exe`: desktop explorer.
+- `leonida-forge-world-viewer.exe`: standalone World Viewer, opened from the
+  desktop **Tools > World Viewer** menu.
 - `lforge.exe`: command-line interface.
 - `LICENSE.md`: GNU General Public License v3.0 or later.
 - `THIRD-PARTY-NOTICES.md`: bundled components and their licenses.
@@ -20,6 +22,11 @@ files read-only.
 Double-click `leonida-forge.exe`. The explorer opens the last folder you used,
 or the configured GTA VI folder. Use **File > Set GTA VI Folder** or **File >
 Open Folder** to choose one.
+
+The World Viewer is a separate executable beside the desktop app. Set the GTA VI
+folder and executable first, then choose **Tools > World Viewer**. The desktop
+app reports a missing viewer, a missing installation, or a failed launch in a
+message card; it does not embed the viewer.
 
 For the CLI:
 
@@ -103,8 +110,8 @@ authentic original file.
 
 ## Verification
 
-This Beta requires no Visual C++ Redistributable. Both executables use the
-static MSVC runtime and import only Windows system DLLs.
+This Beta requires no Visual C++ Redistributable. The packaged executables use
+the static MSVC runtime and import only Windows system DLLs.
 
 ## License and disclaimer
 
