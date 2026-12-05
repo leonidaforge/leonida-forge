@@ -20,6 +20,8 @@ const TEXT_INSET: f32 = 9.;
 pub enum TextFieldEvent {
     /// Enter was pressed; `shift` is set for Shift+Enter.
     Submit { shift: bool },
+    /// The text changed, whether by a key, a paste or [`TextField::clear`].
+    Changed,
 }
 
 pub struct TextField {
@@ -57,6 +59,7 @@ impl TextField {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.text.clear();
         self.cursor = 0;
+        cx.emit(TextFieldEvent::Changed);
         cx.notify();
     }
 
@@ -111,6 +114,7 @@ impl TextField {
         let modifiers = keystroke.modifiers;
         // AltGr arrives as Ctrl+Alt and still types characters.
         let shortcut = (modifiers.control && !modifiers.alt) || modifiers.platform;
+        let before = self.text.clone();
         match keystroke.key.as_str() {
             "enter" => {
                 cx.emit(TextFieldEvent::Submit {
@@ -142,6 +146,9 @@ impl TextField {
             },
         }
         cx.stop_propagation();
+        if self.text != before {
+            cx.emit(TextFieldEvent::Changed);
+        }
         cx.notify();
     }
 }

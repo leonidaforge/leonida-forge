@@ -8,6 +8,7 @@
 //! Nothing here needs a window, so it can be tested on its own.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lforge_rage9::psin::pmap;
 use lforge_rage9::psin::pso::{
@@ -21,6 +22,10 @@ use lforge_rage9::schema::{Catalog, Resolution};
 /// larger than this is walked on demand, and its rows are appended, so a
 /// document with millions of rows never has to be held at once.
 pub const PAGE_ROWS: usize = 20_000;
+/// Rows one page of a scan or a filtered view walks. Smaller than
+/// [`PAGE_ROWS`] because a scan is cancelled between pages, and a cancelled
+/// keystroke must not wait for twenty thousand rows.
+const SCAN_PAGE: usize = 4_096;
 /// The most bytes of an unresolved value the detail line shows.
 const MAX_BYTES_SHOWN: usize = 12;
 
@@ -1155,6 +1160,192 @@ pub fn page_of(document: &lforge_core::metadata::Document, names: &Catalog, skip
 /// page stays reachable page by page.
 pub fn build_page(document: &Document, names: &Catalog, skip: usize) -> Tree {
     build_page_with(document, names, skip, PAGE_ROWS)
+}
+
+/// [`page_of`] with an explicit page size, so a scan and a filtered view can
+/// walk a document without materializing a production-sized page at a time.
+fn page_of_with(
+    document: &lforge_core::metadata::Document,
+    names: &Catalog,
+    skip: usize,
+    page: usize,
+) -> Tree {
+    match document {
+        lforge_core::metadata::Document::Pso(document) => {
+            build_page_with(document, names, skip, page)
+        }
+        lforge_core::metadata::Document::Pmap(document) => {
+            build_pmap_page_with(document, names, skip, page)
+        }
+        lforge_core::metadata::Document::Rbf0(document) => {
+            build_rbf0_page_with(document, skip, page)
+        }
+        lforge_core::metadata::Document::Odrp(document) => {
+            build_odrp_page_with(document, names, skip, page)
+        }
+    }
+}
+
+/// One bit per document row: the rows a filter keeps, which are the rows whose
+/// text matches and the ancestors that hold them.
+///
+/// A bit per row is what lets the whole document be searched while only one
+/// page of rows is ever materialized: a million-row document needs 128 KiB.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Kept {
+    words: Vec<u64>,
+    /// How many document rows the walk decided, which is the rows scanned.
+    rows: usize,
+}
+
+impl Kept {
+    /// A kept set over `rows` document rows with `marks` kept, so a filter's
+    /// result can be built without scanning a document.
+    #[cfg(test)]
+    pub fn from_marks(marks: &[usize], rows: usize) -> Self {
+        let mut kept = Self::default();
+        for &mark in marks {
+            kept.mark(mark);
+        }
+        kept.rows = rows;
+        kept
+    }
+
+    /// Marks document row `index` as kept.
+    fn mark(&mut self, index: usize) {
+        let word = index / 64;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1 << (index % 64);
+    }
+
+    /// Whether document row `index` is kept.
+    pub fn contains(&self, index: usize) -> bool {
+        self.words
+            .get(index / 64)
+            .is_some_and(|word| word & (1 << (index % 64)) != 0)
+    }
+
+    /// The document rows the walk decided.
+    pub fn scanned(&self) -> usize {
+        self.rows
+    }
+
+    /// The rows the filter keeps, matches and the ancestors that hold them.
+    pub fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|word| word.count_ones() as usize)
+            .sum()
+    }
+}
+
+/// Walks every page of `document` and keeps the rows that match `needle`
+/// together with the ancestors that hold them.
+///
+/// `None` means the scan was cancelled. One page of rows is materialized at a
+/// time and dropped before the next, so a document of any size is searched
+/// inside a page of memory.
+pub fn scan(
+    document: &lforge_core::metadata::Document,
+    names: &Catalog,
+    needle: &str,
+    cancel: &AtomicBool,
+) -> Option<Kept> {
+    let needle = needle.trim().to_lowercase();
+    let mut kept = Kept::default();
+    // The open ancestors of the row being read, by document row and depth. The
+    // stack carries across pages because the walk is in document order.
+    let mut ancestors: Vec<(usize, usize)> = Vec::new();
+    let mut skip = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let page = page_of_with(document, names, skip, SCAN_PAGE);
+        for row in &page.rows {
+            while ancestors
+                .last()
+                .is_some_and(|&(_, depth)| depth >= row.depth)
+            {
+                ancestors.pop();
+            }
+            let index = kept.rows;
+            if contains(row, &needle) {
+                kept.mark(index);
+                for &(ancestor, _) in &ancestors {
+                    kept.mark(ancestor);
+                }
+            }
+            ancestors.push((index, row.depth));
+            kept.rows += 1;
+        }
+        if !page.has_more || page.rows.is_empty() {
+            return Some(kept);
+        }
+        skip = page.loaded;
+    }
+}
+
+/// The rows of a filtered view: the kept rows from `skip` on, at most `page` of
+/// them, with the hierarchy that holds them.
+///
+/// The document is walked page by page, so a filtered page costs one page of
+/// the document and the rows it keeps, never the whole document.
+pub fn filtered_page(
+    document: &lforge_core::metadata::Document,
+    names: &Catalog,
+    kept: &Kept,
+    skip: usize,
+    page: usize,
+) -> Tree {
+    let mut rows = Vec::new();
+    let mut has_more = false;
+    let mut seen = 0usize;
+    let mut index = 0usize;
+    let mut document_skip = 0usize;
+    // Every page of a document carries the same document-wide status, summary
+    // and notes, so the first one is the whole answer.
+    let mut status = "decoded";
+    let mut summary = String::new();
+    let mut issues: Vec<String> = Vec::new();
+    let mut first = true;
+    'walk: loop {
+        let document_page = page_of_with(document, names, document_skip, SCAN_PAGE);
+        if first {
+            status = document_page.status;
+            summary = document_page.summary.clone();
+            issues = document_page.issues.clone();
+            first = false;
+        }
+        let walked = document_page.rows.len();
+        for row in document_page.rows {
+            if kept.contains(index) {
+                if seen >= skip {
+                    if rows.len() >= page {
+                        has_more = true;
+                        break 'walk;
+                    }
+                    rows.push(row);
+                }
+                seen += 1;
+            }
+            index += 1;
+        }
+        if !document_page.has_more || walked == 0 {
+            break;
+        }
+        document_skip = document_page.loaded;
+    }
+    Tree {
+        loaded: skip + rows.len(),
+        rows,
+        status,
+        summary,
+        issues,
+        has_more,
+    }
 }
 
 fn build_page_with(document: &Document, names: &Catalog, skip: usize, page: usize) -> Tree {

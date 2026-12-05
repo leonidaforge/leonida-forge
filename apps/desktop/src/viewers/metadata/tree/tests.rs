@@ -136,6 +136,133 @@ fn a_row_past_the_first_page_is_reachable() {
     assert_eq!(paged, whole);
 }
 
+/// The `document()` fixture with `count` records, each at its own offset.
+fn many_records(count: u32) -> Document {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("the fixture holds records");
+    };
+    let template = records[0].clone();
+    records.clear();
+    for index in 0..count {
+        let mut record = template.clone();
+        record.offset = template.offset + index * 8;
+        records.push(record);
+    }
+    document
+}
+
+/// Walks every filtered page of `kept` and returns the labels shown.
+fn filtered_walk(
+    document: &lforge_core::metadata::Document,
+    names: &Catalog,
+    kept: &Kept,
+    page: usize,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut skip = 0;
+    loop {
+        let tree = filtered_page(document, names, kept, skip, page);
+        assert_eq!(tree.loaded, skip + tree.rows.len());
+        labels.extend(tree.rows.iter().map(|row| row.label.clone()));
+        if !tree.has_more {
+            return labels;
+        }
+        assert!(!tree.rows.is_empty(), "a filtered page makes progress");
+        skip = tree.loaded;
+    }
+}
+
+#[test]
+fn a_match_past_the_first_page_is_found_with_the_rows_that_hold_it() {
+    let document = many_records(12_000);
+    let whole = lforge_core::metadata::Document::Pso(document.clone());
+    let names = Catalog::new();
+    // The last record's row, which no first page holds.
+    let needle = format!("record {}", 64 + 11_999 * 8);
+    let first = build_page(&document, &names, 0);
+    assert!(
+        first.rows.iter().all(|row| row.label.as_str() != needle),
+        "the fixture must put the match past the first page"
+    );
+    let kept = scan(
+        &whole,
+        &names,
+        &needle,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("a finished scan");
+    assert!(
+        kept.count() > 1,
+        "the match and the rows that hold it are kept, not only the match"
+    );
+    assert!(
+        kept.scanned() > PAGE_ROWS,
+        "the scan covered the whole document"
+    );
+    let labels = filtered_walk(&whole, &names, &kept, 64);
+    assert!(
+        labels.iter().any(|label| label.starts_with(&needle)),
+        "the match is reachable: {} rows shown",
+        labels.len()
+    );
+    // Paging the kept rows loses and repeats nothing.
+    let every: Vec<String> = filtered_page(&whole, &names, &kept, 0, usize::MAX)
+        .rows
+        .iter()
+        .map(|row| row.label.clone())
+        .collect();
+    assert_eq!(labels, every);
+}
+
+#[test]
+fn a_child_past_the_former_child_limit_is_found_with_its_record() {
+    let mut document = document();
+    let Content::Records { records, .. } = &mut document.blocks[0].content else {
+        panic!("the fixture holds records");
+    };
+    let template = records[0].fields[0].clone();
+    records[0].fields = (0..600u32)
+        .map(|index| {
+            let mut field = template.clone();
+            field.field.name = 0xbbbb_0000 + index;
+            field.value = Value::Scalar(Scalar::Hash32(0xbbbb_0000 + index));
+            field
+        })
+        .collect();
+    let names = Catalog::new();
+    let needle = format!("0x{:08X}", 0xbbbb_0000u32 + 599);
+    let whole = lforge_core::metadata::Document::Pso(document);
+    let kept = scan(
+        &whole,
+        &names,
+        &needle,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .expect("a finished scan");
+    let labels = filtered_walk(&whole, &names, &kept, 32);
+    let at = labels
+        .iter()
+        .position(|label| label.starts_with(&needle))
+        .unwrap_or_else(|| panic!("the 600th field is kept: {labels:?}"));
+    assert!(
+        labels[..at]
+            .iter()
+            .any(|label| label.starts_with("record ")),
+        "the record that holds the field is kept above it"
+    );
+}
+
+#[test]
+fn a_cancelled_scan_reports_nothing() {
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let whole = lforge_core::metadata::Document::Pso(document());
+    assert!(
+        scan(&whole, &Catalog::new(), "record", &cancel).is_none(),
+        "a cancelled scan must not be reported as a finished one"
+    );
+}
+
 #[test]
 fn a_document_longer_than_one_page_is_walked_page_by_page() {
     let mut document = document();

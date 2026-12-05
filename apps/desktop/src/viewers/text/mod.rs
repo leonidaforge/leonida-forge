@@ -399,16 +399,18 @@ impl TextViewer {
                 &find_field,
                 window,
                 |this, _, event: &TextFieldEvent, _, cx| {
-                    let TextFieldEvent::Submit { shift } = event;
-                    this.submit_find(*shift, cx)
+                    if let TextFieldEvent::Submit { shift } = event {
+                        this.submit_find(*shift, cx)
+                    }
                 },
             ),
             cx.subscribe_in(
                 &goto_field,
                 window,
                 |this, _, event: &TextFieldEvent, window, cx| {
-                    let TextFieldEvent::Submit { .. } = event;
-                    this.submit_goto(window, cx)
+                    if matches!(event, TextFieldEvent::Submit { .. }) {
+                        this.submit_goto(window, cx)
+                    }
                 },
             ),
         ];

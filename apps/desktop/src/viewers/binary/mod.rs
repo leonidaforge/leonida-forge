@@ -222,8 +222,9 @@ impl BinaryInspector {
                 &search_field,
                 window,
                 |this, _, event: &TextFieldEvent, _, cx| {
-                    let TextFieldEvent::Submit { shift } = event;
-                    this.find(*shift, cx)
+                    if let TextFieldEvent::Submit { shift } = event {
+                        this.find(*shift, cx)
+                    }
                 },
             ),
         ];
