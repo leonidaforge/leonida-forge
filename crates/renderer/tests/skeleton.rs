@@ -120,6 +120,7 @@ fn render(renderer: &mut Renderer, scene: &Scene, overlay: Overlay) -> Frame {
 }
 #[test]
 fn the_overlay_is_absent_by_default() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -131,6 +132,7 @@ fn the_overlay_is_absent_by_default() {
 
 #[test]
 fn a_depth_independent_overlay_draws_over_opaque_geometry() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -151,6 +153,7 @@ fn a_depth_independent_overlay_draws_over_opaque_geometry() {
 
 #[test]
 fn a_depth_tested_overlay_is_hidden_by_the_mesh() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -166,6 +169,7 @@ fn a_depth_tested_overlay_is_hidden_by_the_mesh() {
 
 #[test]
 fn hiding_the_mesh_reveals_a_depth_tested_overlay() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -192,6 +196,7 @@ fn hiding_the_mesh_reveals_a_depth_tested_overlay() {
 
 #[test]
 fn the_selected_bone_is_highlighted() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -213,6 +218,7 @@ fn the_selected_bone_is_highlighted() {
 
 #[test]
 fn the_overlay_renders_into_a_caller_owned_target() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };

@@ -221,6 +221,7 @@ fn compare(renderer: &Renderer, scene: &Scene, pose: &Pose, label: &str) {
 
 #[test]
 fn gpu_matches_the_cpu_reference_at_the_reference_pose() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -252,6 +253,7 @@ fn gpu_matches_the_cpu_reference_at_the_reference_pose() {
 
 #[test]
 fn gpu_matches_the_cpu_for_rigid_weighted_and_hierarchical_poses() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -302,6 +304,7 @@ fn gpu_matches_the_cpu_for_rigid_weighted_and_hierarchical_poses() {
 /// authored direction, exactly as the CPU reference does.
 #[test]
 fn a_primitive_without_tangents_skins_like_the_cpu_reference() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -375,6 +378,7 @@ fn a_primitive_without_tangents_skins_like_the_cpu_reference() {
 /// re-upload between the two renders.
 #[test]
 fn the_gpu_applies_the_same_inferred_policy_as_the_cpu() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -460,6 +464,7 @@ fn the_gpu_applies_the_same_inferred_policy_as_the_cpu() {
 
 #[test]
 fn gpu_handles_a_596_bone_palette() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -496,6 +501,7 @@ fn gpu_handles_a_596_bone_palette() {
 
 #[test]
 fn the_renderer_uploads_pose_state_without_touching_the_authored_buffer() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -566,6 +572,7 @@ fn the_renderer_uploads_pose_state_without_touching_the_authored_buffer() {
 
 #[test]
 fn the_influence_view_colours_only_influenced_geometry() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };

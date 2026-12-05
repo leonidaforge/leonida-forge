@@ -286,6 +286,20 @@ pub(crate) struct FallbackTextures {
     checker: texture::GpuTexture,
 }
 
+/// Serializes the tests that create a GPU device in one process.
+///
+/// This machine's D3D12 stack intermittently raises an exception inside
+/// KERNELBASE (`0x87d`, no message, no faulting test) when two tests hold a
+/// device at the same time, which kills the test process before any test can
+/// report: with sixteen tests in flight it happened in 16 of 50 runs, while 32
+/// runs one test at a time never failed. Holding this for the life of a test
+/// changes when devices exist, never what a test asserts or whether it runs.
+#[doc(hidden)]
+pub fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 /// A wgpu device, pipeline and readback target. Create one per viewer or per
 /// exporter process; upload scenes through [`Renderer::upload_scene`] and
 /// render them repeatedly.

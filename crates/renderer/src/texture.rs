@@ -528,6 +528,7 @@ mod tests {
 
     #[test]
     fn a_banded_upload_matches_a_single_write() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(renderer) = crate::Renderer::new() else {
             eprintln!("SKIP: no GPU adapter");
             return;
@@ -583,6 +584,7 @@ mod tests {
 
     #[test]
     fn a_banded_upload_of_an_unaligned_pitch_keeps_every_row_aligned() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(renderer) = crate::Renderer::new() else {
             eprintln!("SKIP: no GPU adapter");
             return;
@@ -641,6 +643,7 @@ mod tests {
 
     #[test]
     fn a_banded_compressed_upload_keeps_whole_block_rows() {
+        let _gpu = crate::gpu_test_lock();
         let Ok(renderer) = crate::Renderer::new() else {
             eprintln!("SKIP: no GPU adapter");
             return;

@@ -113,6 +113,7 @@ fn center(frame: &Frame) -> [u8; 4] {
 
 #[test]
 fn renders_a_synthetic_mesh_over_the_background() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -135,6 +136,7 @@ fn renders_a_synthetic_mesh_over_the_background() {
 
 #[test]
 fn renders_a_textured_mesh() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -158,6 +160,7 @@ fn renders_a_textured_mesh() {
 
 #[test]
 fn multiple_meshes_and_materials_share_one_scene() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -259,6 +262,7 @@ fn count_channels(frame: &Frame) -> (usize, usize) {
 
 #[test]
 fn independently_transformed_components_are_placed_by_their_transforms() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -275,6 +279,7 @@ fn independently_transformed_components_are_placed_by_their_transforms() {
 
 #[test]
 fn a_hidden_component_is_not_drawn() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -300,6 +305,7 @@ fn a_hidden_component_is_not_drawn() {
 
 #[test]
 fn offscreen_rendering_can_be_repeated_without_a_window() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -313,6 +319,7 @@ fn offscreen_rendering_can_be_repeated_without_a_window() {
 
 #[test]
 fn a_scene_can_be_rendered_again_after_another_upload() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -350,6 +357,7 @@ fn a_scene_can_be_rendered_again_after_another_upload() {
 
 #[test]
 fn transparent_background_keeps_zero_alpha() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -368,6 +376,7 @@ fn transparent_background_keeps_zero_alpha() {
 
 #[test]
 fn resizing_updates_the_target_and_aspect_ratio() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -388,6 +397,7 @@ fn resizing_updates_the_target_and_aspect_ratio() {
 
 #[test]
 fn blend_material_is_supported() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -406,6 +416,7 @@ fn blend_material_is_supported() {
 
 #[test]
 fn a_missing_texture_uses_the_checker_fallback() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -434,6 +445,7 @@ fn a_missing_texture_uses_the_checker_fallback() {
 
 #[test]
 fn an_empty_scene_is_reported() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -445,6 +457,7 @@ fn an_empty_scene_is_reported() {
 
 #[test]
 fn renders_into_a_gpu_target_without_readback() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -465,6 +478,7 @@ fn renders_into_a_gpu_target_without_readback() {
 
 #[test]
 fn a_zero_sized_gpu_target_is_rejected() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -492,6 +506,7 @@ fn solid_bc1_texture(width: u32, height: u32) -> Texture {
 
 #[test]
 fn bc3_srgb_texture_uploads_and_samples() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -529,6 +544,7 @@ fn bc3_srgb_texture_uploads_and_samples() {
 
 #[test]
 fn an_oversized_target_is_refused_rather_than_shrunk() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
@@ -548,6 +564,7 @@ fn an_oversized_target_is_refused_rather_than_shrunk() {
 
 #[test]
 fn a_texture_above_the_device_dimension_is_reported() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
         return;
     };
@@ -580,6 +597,7 @@ fn a_texture_above_the_device_dimension_is_reported() {
 
 #[test]
 fn small_compressed_textures_upload_and_sample() {
+    let _gpu = lforge_renderer::gpu_test_lock();
     let Some(mut renderer) = renderer() else {
         return;
     };
