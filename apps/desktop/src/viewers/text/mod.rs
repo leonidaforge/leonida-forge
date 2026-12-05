@@ -163,46 +163,8 @@ struct Open {
 
 enum State {
     Loading,
-    Failed(Failure),
+    Failed(String),
     Ready(Open),
-}
-
-/// Why a payload did not open, kept apart so a payload that is valid text but
-/// larger than the viewer's indexing budgets is not reported as unreadable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Failure {
-    /// The payload is text, but indexing it needs more memory than the viewer
-    /// reserves for a line index.
-    Limit(String),
-    /// The payload could not be read, or is not text.
-    Read(String),
-}
-
-impl Failure {
-    /// The title shown above the reason.
-    pub fn title(&self) -> &'static str {
-        match self {
-            Self::Limit(_) => "This file is text, but too large to index in the viewer.",
-            Self::Read(_) => "This file cannot be opened as text.",
-        }
-    }
-
-    /// The reason, as the document pass reported it.
-    pub fn reason(&self) -> &str {
-        match self {
-            Self::Limit(reason) | Self::Read(reason) => reason,
-        }
-    }
-
-    /// Classifies a document pass failure.
-    pub fn from_document(err: lforge_text::Error) -> Self {
-        match err {
-            lforge_text::Error::TooManyLines { .. } | lforge_text::Error::LineTooLong { .. } => {
-                Self::Limit(err.to_string())
-            }
-            other => Self::Read(other.to_string()),
-        }
-    }
 }
 
 enum SearchState {
@@ -316,7 +278,7 @@ fn prepare_and_open(
         let head = match head.await {
             Ok(head) => head,
             Err(err) => {
-                cx.update(|cx| open_failed(path, Failure::Read(err.to_string()), cx));
+                cx.update(|cx| open_failed(path, err.to_string(), cx));
                 return;
             }
         };
@@ -379,14 +341,14 @@ fn open_window(
     }
 }
 
-fn open_failed(path: PathBuf, failure: Failure, cx: &mut App) {
+fn open_failed(path: PathBuf, reason: String, cx: &mut App) {
     let title = window_name(&path, None);
     let mut options =
         crate::explorer::window_options(&title, gpui::size(gpui::px(640.), gpui::px(320.)), cx);
     options.window_min_size = Some(gpui::size(gpui::px(400.), gpui::px(240.)));
     if let Err(err) = cx.open_window(options, |window, cx| {
         crate::ui::close_through_gpui(window, cx);
-        cx.new(|_| FailedView { failure })
+        cx.new(|_| FailedView { reason })
     }) {
         log::error!("failed to open text viewer: {err:#}");
     }
@@ -408,14 +370,14 @@ fn window_name(path: &Path, resource: Option<&ResourcePath>) -> String {
 
 /// A window that only says why nothing could be read.
 struct FailedView {
-    failure: Failure,
+    reason: String,
 }
 
 impl Render for FailedView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         crate::ui::centered_message(
-            self.failure.title(),
-            Some(self.failure.reason().to_string()),
+            "This file cannot be opened as text.",
+            Some(self.reason.clone()),
         )
     }
 }
@@ -536,13 +498,13 @@ impl TextViewer {
             let cancel = cancel.clone();
             let progress = progress.clone();
             async move {
-                let file = files::open_binary_with(&path, &access)
-                    .map_err(|err| Failure::Read(err.to_string()))?;
+                let file =
+                    files::open_binary_with(&path, &access).map_err(|err| err.to_string())?;
                 let document = Document::load(file.source, encoding, &cancel, |read, total| {
                     progress.read.store(read, Ordering::Relaxed);
                     progress.total.store(total, Ordering::Relaxed);
                 })
-                .map_err(Failure::from_document)?;
+                .map_err(|err| err.to_string())?;
                 // An extension names the language; content only fills a gap.
                 let language = match extension.as_deref().and_then(Language::from_extension) {
                     Some(named) => named,
@@ -551,7 +513,7 @@ impl TextViewer {
                         Err(_) => language,
                     },
                 };
-                Ok::<_, Failure>((document, language, extension))
+                Ok::<_, String>((document, language, extension))
             }
         });
         let task = cx.spawn(async move |this, cx| {

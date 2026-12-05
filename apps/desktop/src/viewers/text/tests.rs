@@ -43,26 +43,6 @@ fn a_very_wide_line_is_shown_without_highlighting() {
 }
 
 #[test]
-fn an_indexing_budget_is_not_reported_as_unreadable_content() {
-    let too_many = super::Failure::from_document(lforge_text::Error::TooManyLines {
-        found: lforge_text::document::MAX_LINES,
-    });
-    assert!(matches!(too_many, super::Failure::Limit(_)));
-    assert!(too_many.title().contains("too large to index"));
-
-    let long_line = super::Failure::from_document(lforge_text::Error::LineTooLong {
-        line: 3,
-        len: lforge_text::document::MAX_LINE_BYTES + 1,
-    });
-    assert!(matches!(long_line, super::Failure::Limit(_)));
-    assert!(long_line.reason().contains("line 4"));
-
-    let unreadable = super::Failure::from_document(lforge_text::Error::Cancelled);
-    assert!(matches!(unreadable, super::Failure::Read(_)));
-    assert!(!unreadable.title().contains("too large"));
-}
-
-#[test]
 fn a_multiline_comment_colours_the_lines_it_covers() {
     let (first, state) = page_line("/* open", Language::JavaScript, State::Plain);
     assert_eq!(state, State::BlockComment);
