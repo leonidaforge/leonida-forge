@@ -1153,6 +1153,35 @@ impl Explorer {
             .then(|| root.to_path_buf())
     }
 
+    fn launch_world_viewer(&mut self) {
+        let Ok(current) = std::env::current_exe() else {
+            log::error!("cannot locate the desktop executable to find the World Viewer");
+            return;
+        };
+        let Some(directory) = current.parent() else {
+            log::error!("the desktop executable has no parent directory");
+            return;
+        };
+        let viewer = directory.join("leonida-forge-world-viewer.exe");
+        if !viewer.is_file() {
+            log::error!(
+                "World Viewer executable is missing beside the desktop app: {}",
+                viewer.display()
+            );
+            return;
+        }
+        let mut command = std::process::Command::new(viewer);
+        if let Some(game_root) = &self.workspace.gta {
+            command.arg("--game-root").arg(game_root);
+        }
+        if let Some(executable) = &self.configured_executable {
+            command.arg("--executable").arg(executable);
+        }
+        if let Err(error) = command.spawn() {
+            log::error!("failed to start World Viewer: {error}");
+        }
+    }
+
     fn open_renderer_demo(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.renderer_demo
             && handle

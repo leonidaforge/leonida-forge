@@ -20,10 +20,7 @@ impl Explorer {
             .bg(rgb(theme::BACKGROUND))
             .child(self.render_menu_title(Menu::File, "File", cx))
             .child(self.render_menu_title(Menu::View, "View", cx))
-            // The renderer demo is a development tool.
-            .when(cfg!(debug_assertions), |el| {
-                el.child(self.render_menu_title(Menu::Tools, "Tools", cx))
-            })
+            .child(self.render_menu_title(Menu::Tools, "Tools", cx))
     }
 
     fn render_menu_title(
@@ -310,10 +307,26 @@ impl Explorer {
                     ui::menu_item("refresh", "Refresh", false, true, Some("F5"))
                         .on_click(self.menu_action(|this, _, cx| this.refresh(cx), cx)),
                 ),
-            Menu::Tools => panel.child(
-                ui::menu_item("renderer-demo", "Renderer Demo", false, true, None)
-                    .on_click(self.menu_action(|this, _, cx| this.open_renderer_demo(cx), cx)),
-            ),
+            Menu::Tools => panel
+                .child(
+                    ui::menu_item("world-viewer", "World Viewer", false, true, None).on_click(
+                        self.menu_action(
+                            |this, _, cx| {
+                                this.launch_world_viewer();
+                                cx.notify();
+                            },
+                            cx,
+                        ),
+                    ),
+                )
+                .when(cfg!(debug_assertions), |el| {
+                    el.child(ui::menu_separator()).child(
+                        ui::menu_item("renderer-demo", "Renderer Demo", false, true, None)
+                            .on_click(
+                                self.menu_action(|this, _, cx| this.open_renderer_demo(cx), cx),
+                            ),
+                    )
+                }),
             Menu::Sort => panel
                 .children(
                     [

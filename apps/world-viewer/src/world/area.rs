@@ -1,0 +1,514 @@
+//! Production area request and material presentation policy.
+
+use std::path::{Path, PathBuf};
+
+use lforge_scene::Scene;
+use lforge_world_runtime::{
+    DiscoveryLimits, MapTier, ProbeRequest, SceneFilter, SceneLimits, SceneProbe, WorldSceneRequest,
+};
+use serde::Deserialize;
+
+const DEFAULT_PLACEMENT_SCOPE: &str =
+    "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf";
+const DEFAULT_TERRAIN_SCOPE: &str =
+    "levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04_metadata.rpf";
+const DEFAULT_CENTER: [f32; 3] = [1890.0, 1160.0, 4.8];
+const DEFAULT_PLACEMENT_RADIUS: f32 = 8.0;
+const DEFAULT_TERRAIN_RADIUS: f32 = 80.0;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WorldViewerConfig {
+    pub game_root: Option<PathBuf>,
+    pub executable: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AreaOverride {
+    placement_scope: Option<String>,
+    terrain_scope: Option<String>,
+    center: Option<[f32; 3]>,
+    placement_radius: Option<f32>,
+    terrain_radius: Option<f32>,
+}
+
+impl AreaOverride {
+    fn apply(&self, mut area: AreaConfig, root: Option<&Path>) -> AreaConfig {
+        if let Some(scope) = &self.placement_scope {
+            area.placement_scope = expand_scope(root, scope);
+        }
+        if let Some(scope) = &self.terrain_scope {
+            area.terrain_scope = expand_scope(root, scope);
+        }
+        if let Some(center) = self.center {
+            area.center = center;
+        }
+        if let Some(radius) = self.placement_radius {
+            area.placement_radius = radius;
+        }
+        if let Some(radius) = self.terrain_radius {
+            area.terrain_radius = radius;
+        }
+        area
+    }
+}
+
+fn expand_scope(root: Option<&Path>, scope: &str) -> String {
+    let scope = scope.trim();
+    if scope.is_empty() || scope.contains('!') {
+        return scope.to_string();
+    }
+    match root {
+        Some(root) => format!("{}!{scope}", root.join("levels.rpf").display()),
+        None => scope.to_string(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConfigSource {
+    command_line: Option<WorldViewerConfig>,
+    area: AreaOverride,
+    textures: bool,
+    settings_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct StoredSettings {
+    gta_directory: Option<PathBuf>,
+    executable: Option<PathBuf>,
+}
+
+impl ConfigSource {
+    pub(crate) fn from_args(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let mut game_root = None;
+        let mut executable = None;
+        let mut area = AreaOverride::default();
+        let mut textures = false;
+        let mut args = args.into_iter();
+        while let Some(argument) = args.next() {
+            match argument.as_str() {
+                "--game-root" => {
+                    game_root = Some(PathBuf::from(
+                        args.next().ok_or("--game-root needs a directory")?,
+                    ))
+                }
+                "--executable" => {
+                    executable = Some(PathBuf::from(
+                        args.next().ok_or("--executable needs a file")?,
+                    ))
+                }
+                "--placement-scope" => {
+                    area.placement_scope = Some(
+                        args.next()
+                            .ok_or("--placement-scope needs a metadata scope")?,
+                    )
+                }
+                "--terrain-scope" => {
+                    area.terrain_scope = Some(
+                        args.next()
+                            .ok_or("--terrain-scope needs a metadata scope, or an empty string")?,
+                    )
+                }
+                "--center" => {
+                    let value = args.next().ok_or("--center needs x,y,z")?;
+                    area.center = Some(parse_coordinate(&value)?);
+                }
+                "--placement-radius" => {
+                    let value = args.next().ok_or("--placement-radius needs a number")?;
+                    area.placement_radius = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "--placement-radius needs a number")?,
+                    );
+                }
+                "--terrain-radius" => {
+                    let value = args.next().ok_or("--terrain-radius needs a number")?;
+                    area.terrain_radius = Some(
+                        value
+                            .parse()
+                            .map_err(|_| "--terrain-radius needs a number")?,
+                    );
+                }
+                "--textures" => textures = true,
+                other => return Err(format!("unexpected argument {other}")),
+            }
+        }
+        Ok(Self {
+            command_line: (game_root.is_some() || executable.is_some()).then_some(
+                WorldViewerConfig {
+                    game_root,
+                    executable,
+                },
+            ),
+            area,
+            textures,
+            settings_path: default_settings_path(),
+        })
+    }
+
+    pub(crate) fn current(&self) -> WorldViewerConfig {
+        if let Some(config) = &self.command_line {
+            return config.clone();
+        }
+        let Some(path) = &self.settings_path else {
+            return WorldViewerConfig::default();
+        };
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StoredSettings>(&bytes).ok())
+            .map(|settings| WorldViewerConfig {
+                game_root: settings.gta_directory,
+                executable: settings.executable,
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn area(&self, host: &WorldViewerConfig) -> AreaConfig {
+        let base = AreaConfig::for_game_root(host.game_root.as_deref());
+        self.area.apply(base, host.game_root.as_deref())
+    }
+
+    pub(crate) fn textures(&self) -> bool {
+        self.textures
+    }
+}
+
+fn default_settings_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|path| path.join("Leonida Forge").join("settings.json"))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AreaConfig {
+    pub placement_scope: String,
+    pub terrain_scope: String,
+    pub center: [f32; 3],
+    pub placement_radius: f32,
+    pub terrain_radius: f32,
+}
+
+impl AreaConfig {
+    pub(crate) fn for_game_root(root: Option<&Path>) -> Self {
+        let scope = |suffix: &str| match root {
+            Some(root) => format!("{}!{suffix}", root.join("levels.rpf").display()),
+            None => String::new(),
+        };
+        Self {
+            placement_scope: scope(DEFAULT_PLACEMENT_SCOPE),
+            terrain_scope: scope(DEFAULT_TERRAIN_SCOPE),
+            center: DEFAULT_CENTER,
+            placement_radius: DEFAULT_PLACEMENT_RADIUS,
+            terrain_radius: DEFAULT_TERRAIN_RADIUS,
+        }
+    }
+
+    pub(crate) fn validated(self) -> Result<Self, String> {
+        if self.placement_scope.trim().is_empty() {
+            return Err("A placement metadata scope is required.".into());
+        }
+        if !self.center.iter().all(|value| value.is_finite()) {
+            return Err("The area center must contain three finite numbers.".into());
+        }
+        for (label, radius) in [
+            ("placement", self.placement_radius),
+            ("terrain", self.terrain_radius),
+        ] {
+            if !radius.is_finite() || radius <= 0.0 || radius > 5_000.0 {
+                return Err(format!(
+                    "The {label} radius must be greater than zero and at most 5000."
+                ));
+            }
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn build_request(
+        &self,
+        host: &WorldViewerConfig,
+        textures: bool,
+    ) -> Result<WorldSceneRequest, String> {
+        let game_root = host
+            .game_root
+            .as_deref()
+            .ok_or("No GTA VI folder is selected.")?;
+        if !game_root.is_dir() {
+            return Err("The selected GTA VI folder is not available.".into());
+        }
+        let executable = host
+            .executable
+            .clone()
+            .ok_or("No GTA VI executable is selected.")?;
+        if !executable.is_file() {
+            return Err("The selected GTA VI executable is not available.".into());
+        }
+        let archive_root = game_root.join("levels.rpf");
+        if !archive_root.is_file() {
+            return Err("The selected GTA VI folder does not contain levels.rpf.".into());
+        }
+        let limits = DiscoveryLimits {
+            max_depth: 8,
+            max_archives: 4_096,
+            max_maps: 2_048,
+            max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+            max_support_decoded_bytes: 1024 * 1024 * 1024,
+        };
+        let probe = |archive: String, radius: f32, terrain: Option<bool>| SceneProbe {
+            request: ProbeRequest {
+                archive: PathBuf::from(archive),
+                at: self.center,
+                radius,
+                executable: Some(executable.clone()),
+                limits,
+            },
+            filter: SceneFilter {
+                // Placement scopes keep every authored tier. A lowlands scope
+                // can consist almost entirely of LOD placements, and hiding
+                // them would present an empty world. Terrain is different:
+                // only HD tiles are rendered so overlapping LOD tiles do not
+                // duplicate the ground.
+                tiers: match terrain {
+                    Some(true) => vec![MapTier::Hd],
+                    _ => Vec::new(),
+                },
+                terrain,
+                ..SceneFilter::default()
+            },
+        };
+        let mut probes = vec![probe(
+            self.placement_scope.clone(),
+            self.placement_radius,
+            None,
+        )];
+        if !self.terrain_scope.trim().is_empty() {
+            probes.push(probe(
+                self.terrain_scope.clone(),
+                self.terrain_radius,
+                Some(true),
+            ));
+        }
+        Ok(WorldSceneRequest {
+            probes,
+            archive_root,
+            executable,
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 1024 * 1024 * 1024,
+            texture_root: textures.then(|| game_root.to_path_buf()),
+            scene_limits: SceneLimits::default(),
+        })
+    }
+}
+
+/// Replaces every texture binding on a private scene clone with a neutral
+/// material. The runtime's authored scene remains untouched and no unresolved
+/// texture is presented as resolved.
+pub(crate) fn neutral_scene(mut scene: Scene) -> Scene {
+    for material in &mut scene.materials {
+        material.diffuse = None;
+        material.normal = None;
+        material.specular = None;
+        material.bindings.clear();
+        material.missing_texture = false;
+        material.base_color = [0.72, 0.72, 0.74, 1.0];
+        material.metallic = 0.0;
+        material.roughness = 0.72;
+        material.emissive = 0.0;
+    }
+    scene.textures.clear();
+    scene
+}
+
+pub(crate) fn parse_coordinate(text: &str) -> Result<[f32; 3], String> {
+    let values: Vec<f32> = text
+        .split(|character: char| character == ',' || character.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .map_err(|_| "Enter three numbers as x,y,z.".to_string())?;
+    if values.len() != 3 || !values.iter().all(|value| value.is_finite()) {
+        return Err("Enter three finite numbers as x,y,z.".into());
+    }
+    Ok([values[0], values[1], values[2]])
+}
+
+#[cfg(test)]
+mod tests {
+    use lforge_scene::{
+        Material, Mesh, Primitive, Texture, TextureBinding, TextureFormat, TextureSemantic, Vertex,
+    };
+
+    use super::*;
+
+    fn temporary_game() -> (tempfile::TempDir, WorldViewerConfig) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("game");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("levels.rpf"), b"not an archive in this unit test").unwrap();
+        let executable = root.join("game.exe");
+        std::fs::write(&executable, b"synthetic executable").unwrap();
+        (
+            temp,
+            WorldViewerConfig {
+                game_root: Some(root),
+                executable: Some(executable),
+            },
+        )
+    }
+
+    #[test]
+    fn default_area_has_no_model_or_tile_selection() {
+        let area = AreaConfig::for_game_root(Some(Path::new(r"C:\games\GTA VI")));
+        assert!(area.placement_scope.contains("sb1_metadata.rpf"));
+        assert!(area.terrain_scope.contains("n01_e01_n04_e04_metadata.rpf"));
+        assert_eq!(area.center, DEFAULT_CENTER);
+    }
+
+    #[test]
+    fn request_uses_hd_tiers_and_keeps_terrain_optional() {
+        let (_temp, host) = temporary_game();
+        let area = AreaConfig::for_game_root(host.game_root.as_deref());
+        let request = area.build_request(&host, false).unwrap();
+        assert_eq!(request.probes.len(), 2);
+        assert!(request.probes[0].filter.tiers.is_empty());
+        assert_eq!(request.probes[0].filter.terrain, None);
+        assert_eq!(request.probes[0].request.limits.max_archives, 4_096);
+        assert_eq!(request.probes[0].request.limits.max_maps, 2_048);
+        assert_eq!(request.probes[1].filter.tiers, vec![MapTier::Hd]);
+        assert_eq!(request.probes[1].filter.terrain, Some(true));
+        assert!(request.texture_root.is_none());
+
+        let mut without_terrain = area;
+        without_terrain.terrain_scope.clear();
+        let request = without_terrain.build_request(&host, true).unwrap();
+        assert_eq!(request.probes.len(), 1);
+        assert_eq!(request.texture_root, host.game_root.clone());
+    }
+
+    #[test]
+    fn command_line_paths_take_precedence_over_stored_settings() {
+        let source = ConfigSource::from_args([
+            "--game-root".to_string(),
+            "C:/game".to_string(),
+            "--executable".to_string(),
+            "C:/game/game.exe".to_string(),
+        ])
+        .unwrap();
+        let config = source.current();
+        assert_eq!(config.game_root, Some(PathBuf::from("C:/game")));
+        assert_eq!(config.executable, Some(PathBuf::from("C:/game/game.exe")));
+    }
+
+    #[test]
+    fn command_line_area_overrides_the_default_scope() {
+        let source = ConfigSource::from_args([
+            "--game-root".to_string(),
+            "C:/game".to_string(),
+            "--executable".to_string(),
+            "C:/game/game.exe".to_string(),
+            "--placement-scope".to_string(),
+            "levels/custom/metadata.rpf".to_string(),
+            "--terrain-scope".to_string(),
+            String::new(),
+            "--center".to_string(),
+            "-1.5, 2, 3.25".to_string(),
+            "--placement-radius".to_string(),
+            "200".to_string(),
+            "--terrain-radius".to_string(),
+            "80".to_string(),
+            "--textures".to_string(),
+        ])
+        .unwrap();
+        let area = source.area(&source.current());
+        assert_eq!(
+            area.placement_scope,
+            format!(
+                "{}!levels/custom/metadata.rpf",
+                Path::new("C:/game").join("levels.rpf").display()
+            )
+        );
+        assert!(area.terrain_scope.is_empty());
+        assert_eq!(area.center, [-1.5, 2.0, 3.25]);
+        assert_eq!(area.placement_radius, 200.0);
+        assert_eq!(area.terrain_radius, 80.0);
+        assert!(source.textures());
+    }
+
+    #[test]
+    fn missing_installation_is_a_clear_error() {
+        let area = AreaConfig::for_game_root(None);
+        let error = area
+            .build_request(&WorldViewerConfig::default(), false)
+            .unwrap_err();
+        assert!(error.contains("folder"));
+    }
+
+    #[test]
+    fn coordinates_and_radii_are_validated() {
+        assert_eq!(parse_coordinate("1, 2, 3").unwrap(), [1.0, 2.0, 3.0]);
+        assert_eq!(parse_coordinate("1 2 3").unwrap(), [1.0, 2.0, 3.0]);
+        assert!(parse_coordinate("1,2").is_err());
+        assert!(parse_coordinate("1,NaN,3").is_err());
+        let area = AreaConfig {
+            placement_scope: "x!y".into(),
+            terrain_scope: String::new(),
+            center: [0.0; 3],
+            placement_radius: 0.0,
+            terrain_radius: 1.0,
+        };
+        assert!(area.validated().is_err());
+    }
+
+    #[test]
+    fn neutral_presentation_keeps_geometry_but_clears_texture_bindings() {
+        let scene = || Scene {
+            textures: vec![Texture {
+                name: "source".into(),
+                width: 1,
+                height: 1,
+                format: TextureFormat::Rgba8Unorm,
+                source_mip_levels: 1,
+                data: vec![255; 4],
+                source: String::new(),
+            }],
+            materials: vec![Material {
+                diffuse: Some(0),
+                normal: Some(0),
+                specular: Some(0),
+                bindings: vec![TextureBinding {
+                    parameter: 1,
+                    texture: 0,
+                    semantic: TextureSemantic::Diffuse,
+                }],
+                ..Material::default()
+            }],
+            meshes: vec![{
+                let mut mesh = Mesh::new("mesh");
+                mesh.primitives.push(Primitive {
+                    material: 0,
+                    vertices: vec![Vertex {
+                        position: [0.0; 3],
+                        normal: [0.0, 0.0, 1.0],
+                        tangent: None,
+                        uv0: [0.0; 2],
+                        uv1: None,
+                        color: [1.0; 4],
+                    }],
+                    indices: vec![0],
+                });
+                mesh
+            }],
+            ..Scene::default()
+        };
+        let authored = scene();
+        let neutral = neutral_scene(authored.clone());
+        assert_eq!(neutral.meshes.len(), 1);
+        assert!(neutral.textures.is_empty());
+        let material = &neutral.materials[0];
+        assert_eq!(material.diffuse, None);
+        assert_eq!(material.normal, None);
+        assert_eq!(material.specular, None);
+        assert!(material.bindings.is_empty());
+        assert!(!material.missing_texture);
+        assert_eq!(authored.textures.len(), 1);
+        assert_eq!(authored.materials[0].diffuse, Some(0));
+    }
+}

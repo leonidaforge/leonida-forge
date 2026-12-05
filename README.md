@@ -90,10 +90,53 @@ adapter; `cargo test --workspace` runs them when one exists.
 The desktop executable is `leonida-forge.exe` and the CLI is `lforge.exe`.
 The desktop app stores its settings in `%APPDATA%\Leonida Forge\settings.json`.
 Debug builds have a **Tools > Renderer Demo** window for the 3D renderer.
-Set `WGPU_BACKEND` (for example `vulkan`) to run it on a backend other than Direct3D 12.
+**Tools > World Viewer** opens the standalone World Viewer executable with the
+configured installation. Set `WGPU_BACKEND` (for example `vulkan`) to run it on
+a backend other than Direct3D 12.
 Set `RUST_LOG=warn` to see log output from debug builds. Release builds have no console.
 
 ## World viewer
+
+The World Viewer is a standalone executable, `leonida-forge-world-viewer.exe`
+(package `lforge-world-viewer`). It loads native world data, renders it in a
+GPUI window, and supports free-flight navigation. It reads the installation
+paths from `%APPDATA%\Leonida Forge\settings.json` unless `--game-root` and
+`--executable` are given on the command line. The desktop app launches the same
+executable from **Tools > World Viewer**; it does not embed a viewer.
+
+```sh
+cargo run -p lforge-world-viewer --bin leonida-forge-world-viewer -- \
+  --game-root "$GTA6_ROOT" \
+  --executable "$GTA6_ROOT/game.exe"
+```
+
+The default area covers the café placement scope near `1890,1160,4.8`. The
+standalone viewer also accepts area overrides, which are useful for checking a
+different native scope without editing the sidebar fields:
+
+```sh
+cargo run -p lforge-world-viewer --bin leonida-forge-world-viewer -- \
+  --game-root "$GTA6_ROOT" \
+  --executable "$GTA6_ROOT/game.exe" \
+  --placement-scope "levels/americas/map/environment/island_01/lo_lowlands/lo_spl/lo_spl_metadata.rpf" \
+  --terrain-scope "" \
+  --center "-1631.57,3979.15,37.97" \
+  --placement-radius 200 \
+  --terrain-radius 1
+```
+
+Relative scopes are expanded under `<game-root>/levels.rpf!`; a value that
+already contains `!` is used as written. An empty terrain scope disables the
+terrain probe. `--textures` starts in textured mode; the sidebar toggles it
+later. `--placement-radius` and `--terrain-radius` must both be positive even
+when terrain is disabled.
+
+The viewer loads on a background executor. **Load Area** requests the edited
+fields, **Cancel** stops the active load, and **Retry** re-reads the installation
+settings. WASD moves, Q/E moves down/up, right-drag looks, Shift is faster, and
+the wheel changes speed. **Go** moves the camera to the typed `X,Y,Z`
+coordinate. The camera starts near the requested centre and the status bar
+reports the selected, placed, skipped and terrain counts.
 
 `lforge-world-runtime` assembles a scene from the installed game when it is
 called. It reads the resolver's bounded placements, opens the assets from the

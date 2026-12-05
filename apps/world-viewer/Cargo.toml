@@ -1,0 +1,28 @@
+[package]
+name = "lforge-world-viewer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "leonida-forge-world-viewer"
+path = "src/main.rs"
+
+[dependencies]
+env_logger.workspace = true
+glam.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+lforge-renderer.workspace = true
+lforge-scene.workspace = true
+lforge-world-runtime.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

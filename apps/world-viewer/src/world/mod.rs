@@ -1,0 +1,1067 @@
+//! The supported World Viewer: a native-data scene with free-flight navigation.
+
+mod area;
+mod camera;
+
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use glam::Vec3;
+use gpui::{
+    App, Bounds, Context, DevicePixels, DispatchPhase, FocusHandle, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, RenderImage,
+    ScrollEvent, ScrollHandle, Size, Task, Window, canvas, div, prelude::*, px, rgb, size,
+};
+use image::{Frame as ImageFrame, RgbaImage};
+use lforge_renderer::{Background, CameraView, Frame, Renderer};
+use lforge_world_runtime::{LoadError, ProbeStatus, WorldScene, load};
+
+use crate::text_field::TextField;
+use crate::{theme, ui};
+
+use area::{AreaConfig, neutral_scene, parse_coordinate};
+pub(crate) use area::{ConfigSource, WorldViewerConfig};
+use camera::{FreeCamera, MoveKey};
+
+const SIDEBAR_WIDTH: f32 = 360.0;
+const TICK: Duration = Duration::from_millis(16);
+
+#[derive(Default)]
+struct LoadGate {
+    next: u64,
+    active: Option<u64>,
+}
+
+impl LoadGate {
+    fn begin(&mut self) -> u64 {
+        self.next = self.next.wrapping_add(1);
+        self.active = Some(self.next);
+        self.next
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        self.active == Some(generation)
+    }
+
+    fn finish(&mut self, generation: u64) {
+        if self.accepts(generation) {
+            self.active = None;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LoadSummary {
+    selected: usize,
+    placed: usize,
+    skipped_dictionary: usize,
+    skipped_unresolved: usize,
+    unique_assets: usize,
+    terrain_instances: usize,
+    meshes: u64,
+    materials: u64,
+    vertices: u64,
+    triangles: u64,
+    texture_slots: u64,
+    partial: bool,
+}
+
+impl LoadSummary {
+    fn from_scene(scene: &WorldScene) -> Self {
+        Self {
+            selected: scene.counts.selected,
+            placed: scene.counts.placed,
+            skipped_dictionary: scene.counts.skipped_dictionary,
+            skipped_unresolved: scene.counts.skipped_unresolved,
+            unique_assets: scene.counts.unique_assets,
+            terrain_instances: scene.counts.terrain_instances,
+            meshes: scene.counts.scene_meshes,
+            materials: scene.counts.scene_materials,
+            vertices: scene.counts.scene_vertices,
+            triangles: scene.counts.scene_triangles,
+            texture_slots: scene.counts.scene_textures,
+            partial: scene
+                .reports
+                .iter()
+                .any(|report| report.status != ProbeStatus::Complete),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Idle,
+    Loading,
+    Cancelling,
+    Ready,
+    Failed,
+}
+
+struct RenderRequest {
+    generation: u64,
+    size: Size<DevicePixels>,
+    view: CameraView,
+}
+
+enum RenderResponse {
+    Ready(u64, String),
+    Frame(u64, Frame),
+    Failed(u64, String),
+}
+
+pub struct WorldViewer {
+    source: ConfigSource,
+    config: WorldViewerConfig,
+    area: AreaConfig,
+    default_area: AreaConfig,
+    placement_scope: gpui::Entity<TextField>,
+    terrain_scope: gpui::Entity<TextField>,
+    area_center: gpui::Entity<TextField>,
+    placement_radius: gpui::Entity<TextField>,
+    terrain_radius: gpui::Entity<TextField>,
+    camera_coordinate: gpui::Entity<TextField>,
+    sidebar_scroll: ScrollHandle,
+    textures: bool,
+    camera: FreeCamera,
+    keys: HashSet<MoveKey>,
+    fast: bool,
+    looking: bool,
+    last_look: Option<Point<Pixels>>,
+    size: Size<DevicePixels>,
+    image: Option<Arc<RenderImage>>,
+    stale_images: Vec<Arc<RenderImage>>,
+    status: String,
+    detail: Option<String>,
+    phase: Phase,
+    loads: LoadGate,
+    cancel_requested: bool,
+    load_cancel: Option<Arc<AtomicBool>>,
+    scene_generation: u64,
+    render_generation: u64,
+    render_tx: Option<mpsc::Sender<RenderRequest>>,
+    render_poll: Option<Task<()>>,
+    submitted: u64,
+    last_tick: Instant,
+    focus_handle: FocusHandle,
+    _ticker: Task<()>,
+}
+
+impl WorldViewer {
+    pub(crate) fn new(source: ConfigSource, cx: &mut Context<Self>) -> Self {
+        let config = source.current();
+        let default_area = source.area(&config);
+        let area = default_area.clone();
+        let placement_scope = text_field(cx, &area.placement_scope);
+        let terrain_scope = text_field(cx, &area.terrain_scope);
+        let area_center = text_field(cx, &format_center(area.center));
+        let placement_radius = text_field(cx, &format!("{:.1}", area.placement_radius));
+        let terrain_radius = text_field(cx, &format!("{:.1}", area.terrain_radius));
+        let camera_coordinate = text_field(cx, &format_center(area.center));
+        let focus_handle = cx.focus_handle();
+        let textures = source.textures();
+        let ticker = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut this = Self {
+            source,
+            config,
+            area,
+            default_area,
+            placement_scope,
+            terrain_scope,
+            area_center,
+            placement_radius,
+            terrain_radius,
+            camera_coordinate,
+            sidebar_scroll: ScrollHandle::new(),
+            textures,
+            camera: FreeCamera::looking_at(Vec3::ZERO, Vec3::ZERO),
+            keys: HashSet::new(),
+            fast: false,
+            looking: false,
+            last_look: None,
+            size: Size::default(),
+            image: None,
+            stale_images: Vec::new(),
+            status: "Preparing World Viewer…".into(),
+            detail: None,
+            phase: Phase::Idle,
+            loads: LoadGate::default(),
+            cancel_requested: false,
+            load_cancel: None,
+            scene_generation: 0,
+            render_generation: 0,
+            render_tx: None,
+            render_poll: None,
+            submitted: 0,
+            last_tick: Instant::now(),
+            focus_handle,
+            _ticker: ticker,
+        };
+        if this.config.game_root.is_some() && this.config.executable.is_some() {
+            this.start_load(cx);
+        } else {
+            this.phase = Phase::Failed;
+            this.status = "World Viewer needs a game installation.".into();
+            this.detail = Some(
+                "Select the GTA VI folder and executable in the main window, then Retry.".into(),
+            );
+        }
+        this
+    }
+
+    pub(crate) fn focus_handle(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick).as_secs_f32();
+        self.last_tick = now;
+        if !self.keys.is_empty() {
+            self.camera.move_by(&self.keys, self.fast, dt);
+            self.request_frame();
+            cx.notify();
+        }
+    }
+
+    fn read_area(&self, cx: &Context<Self>) -> Result<AreaConfig, String> {
+        let placement_radius = self
+            .placement_radius
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| "Enter a placement radius.")?;
+        let terrain_radius = self
+            .terrain_radius
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<f32>()
+            .map_err(|_| "Enter a terrain radius.")?;
+        AreaConfig {
+            placement_scope: self.placement_scope.read(cx).text().to_string(),
+            terrain_scope: self.terrain_scope.read(cx).text().to_string(),
+            center: parse_coordinate(self.area_center.read(cx).text())?,
+            placement_radius,
+            terrain_radius,
+        }
+        .validated()
+    }
+
+    fn set_area_fields(&self, area: &AreaConfig, cx: &mut Context<Self>) {
+        self.placement_scope.update(cx, |field, cx| {
+            field.set_text(area.placement_scope.clone(), cx)
+        });
+        self.terrain_scope.update(cx, |field, cx| {
+            field.set_text(area.terrain_scope.clone(), cx)
+        });
+        self.area_center.update(cx, |field, cx| {
+            field.set_text(format_center(area.center), cx)
+        });
+        self.placement_radius.update(cx, |field, cx| {
+            field.set_text(format!("{:.1}", area.placement_radius), cx)
+        });
+        self.terrain_radius.update(cx, |field, cx| {
+            field.set_text(format!("{:.1}", area.terrain_radius), cx)
+        });
+        self.camera_coordinate.update(cx, |field, cx| {
+            field.set_text(format_center(area.center), cx)
+        });
+    }
+
+    fn start_load(&mut self, cx: &mut Context<Self>) {
+        if self.loads.is_active() {
+            self.detail = Some("Cancel the current load before requesting another area.".into());
+            cx.notify();
+            return;
+        }
+        let area = match self.read_area(cx) {
+            Ok(area) => area,
+            Err(error) => {
+                self.status = "Area request is invalid.".into();
+                self.detail = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let request = match area.build_request(&self.config, self.textures) {
+            Ok(request) => request,
+            Err(error) => {
+                self.phase = Phase::Failed;
+                self.status = "World Viewer cannot load the selected installation.".into();
+                self.detail = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+
+        self.area = area;
+        self.scene_generation += 1;
+        self.submitted = 0;
+        let generation = self.loads.begin();
+        self.cancel_requested = false;
+        self.phase = Phase::Loading;
+        self.image = None;
+        self.render_tx = None;
+        self.render_poll = None;
+        self.status = "Loading native world data…".into();
+        self.detail = Some(format!(
+            "Placement radius {:.0} · terrain radius {:.0} · HD terrain only",
+            self.area.placement_radius, self.area.terrain_radius
+        ));
+        cx.notify();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.load_cancel = Some(cancel.clone());
+        let work = cx.background_spawn(async move { load(&request, &cancel) });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            this.update(cx, |this, cx| this.finish_load(generation, result, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn finish_load(
+        &mut self,
+        generation: u64,
+        result: Result<WorldScene, LoadError>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.loads.accepts(generation) {
+            return;
+        }
+        self.loads.finish(generation);
+        self.load_cancel = None;
+        if self.cancel_requested || matches!(result, Err(LoadError::Cancelled)) {
+            self.cancel_requested = false;
+            self.phase = Phase::Idle;
+            self.status = "World load cancelled.".into();
+            self.detail = None;
+            self.image = None;
+            cx.notify();
+            return;
+        }
+        match result {
+            Ok(loaded) => {
+                let summary = LoadSummary::from_scene(&loaded);
+                let scene = if self.textures {
+                    loaded.scene
+                } else {
+                    neutral_scene(loaded.scene)
+                };
+                let center = self.area.center;
+                let target = Vec3::from_array(center);
+                let offset = Vec3::new(
+                    self.area.placement_radius.max(8.0),
+                    self.area.placement_radius.max(8.0),
+                    self.area.placement_radius.max(6.0) * 0.7,
+                );
+                self.camera = FreeCamera::looking_at(target + offset, target);
+                self.camera.speed = (self.area.placement_radius.max(self.area.terrain_radius)
+                    * 0.5)
+                    .clamp(10.0, 100.0);
+                self.camera_coordinate.update(cx, |field, cx| {
+                    field.set_text(format_vec(self.camera.position), cx)
+                });
+                let partial = if summary.partial {
+                    "Partial scope · "
+                } else {
+                    ""
+                };
+                self.status = format!(
+                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved",
+                    summary.placed,
+                    summary.selected,
+                    summary.terrain_instances,
+                    summary.skipped_dictionary,
+                    summary.skipped_unresolved
+                );
+                self.detail = Some(format!(
+                    "{} unique assets · {} meshes · {} materials · {} texture slots · {} vertices · {} triangles",
+                    summary.unique_assets,
+                    summary.meshes,
+                    summary.materials,
+                    summary.texture_slots,
+                    summary.vertices,
+                    summary.triangles
+                ));
+                self.phase = Phase::Ready;
+                self.image = None;
+                self.spawn_render(Arc::new(scene), generation, cx);
+            }
+            Err(error) => {
+                self.phase = Phase::Failed;
+                self.status = "World load failed.".into();
+                self.detail = Some(error.to_string());
+                self.image = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn cancel_load(&mut self, cx: &mut Context<Self>) {
+        if !self.loads.is_active() || self.cancel_requested {
+            return;
+        }
+        self.cancel_requested = true;
+        self.phase = Phase::Cancelling;
+        self.status = "Cancelling world load…".into();
+        if let Some(cancel) = &self.load_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        if self.loads.is_active() {
+            self.detail = Some("The current load is still running.".into());
+            cx.notify();
+            return;
+        }
+        self.config = self.source.current();
+        let old = self.default_area.clone();
+        let current_placement = self.placement_scope.read(cx).text().to_string();
+        let current_terrain = self.terrain_scope.read(cx).text().to_string();
+        if current_placement == old.placement_scope && current_terrain == old.terrain_scope {
+            self.default_area = self.source.area(&self.config);
+            self.area = self.default_area.clone();
+            self.set_area_fields(&self.default_area.clone(), cx);
+        }
+        self.start_load(cx);
+    }
+
+    fn spawn_render(
+        &mut self,
+        scene: Arc<lforge_scene::Scene>,
+        generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = mpsc::channel::<RenderRequest>();
+        let (response_tx, response_rx) = mpsc::channel::<RenderResponse>();
+        let thread_generation = generation;
+        if let Err(error) = std::thread::Builder::new()
+            .name("world-viewer-render".into())
+            .spawn(move || render_loop(scene, rx, response_tx, thread_generation))
+        {
+            self.phase = Phase::Failed;
+            self.status = "Renderer thread failed to start.".into();
+            self.detail = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        self.render_generation = generation;
+        self.render_tx = Some(tx);
+        let poll = cx.spawn(async move |this, cx| {
+            loop {
+                loop {
+                    let response = match response_rx.try_recv() {
+                        Ok(response) => response,
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => return,
+                    };
+                    let result = match response {
+                        RenderResponse::Ready(generation, adapter) => {
+                            this.update(cx, |this, cx| {
+                                if this.render_generation == generation {
+                                    this.detail = Some(format!("Renderer ready: {adapter}"));
+                                    cx.notify();
+                                }
+                                Ok::<(), ()>(())
+                            })
+                        }
+                        RenderResponse::Frame(generation, frame) => this.update(cx, |this, cx| {
+                            if this.render_generation == generation {
+                                let image = to_render_image(frame);
+                                this.stale_images.extend(this.image.replace(image));
+                                cx.notify();
+                            }
+                            Ok::<(), ()>(())
+                        }),
+                        RenderResponse::Failed(generation, error) => this.update(cx, |this, cx| {
+                            if this.render_generation == generation {
+                                this.phase = Phase::Failed;
+                                this.status = "Renderer failed.".into();
+                                this.detail = Some(error);
+                                this.render_tx = None;
+                                this.image = None;
+                                cx.notify();
+                            }
+                            Ok::<(), ()>(())
+                        }),
+                    };
+                    if result.is_err() {
+                        return;
+                    }
+                }
+                cx.background_executor().timer(TICK).await;
+            }
+        });
+        self.render_poll = Some(poll);
+        self.request_frame();
+        cx.notify();
+    }
+
+    fn request_frame(&mut self) {
+        if self.size.width.0 <= 0 || self.size.height.0 <= 0 {
+            return;
+        }
+        let Some(tx) = &self.render_tx else {
+            return;
+        };
+        self.submitted = self.submitted.wrapping_add(1);
+        let width = self.size.width.0.max(1) as u32;
+        let height = self.size.height.0.max(1) as u32;
+        let _ = tx.send(RenderRequest {
+            generation: self.render_generation,
+            size: self.size,
+            view: self.camera.camera_view(width as f32 / height as f32),
+        });
+    }
+
+    fn resize(&mut self, size: Size<DevicePixels>) {
+        if self.size == size {
+            return;
+        }
+        self.size = size;
+        self.request_frame();
+    }
+
+    fn begin_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_motion();
+        self.looking = true;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn end_look(&mut self, cx: &mut Context<Self>) {
+        self.looking = false;
+        self.last_look = None;
+        cx.notify();
+    }
+
+    fn mouse_move(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.looking {
+            return;
+        }
+        if let Some(last) = self.last_look {
+            self.camera.orbit(
+                f32::from(position.x - last.x),
+                f32::from(position.y - last.y),
+            );
+            self.request_frame();
+            cx.notify();
+        }
+        self.last_look = Some(position);
+    }
+
+    fn scroll(&mut self, event: &ScrollEvent, window: &Window, cx: &mut Context<Self>) {
+        let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
+        self.camera.change_speed(delta);
+        self.request_frame();
+        cx.notify();
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.typing(window, cx) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "shift" {
+            self.fast = true;
+            return;
+        }
+        if let Some(movement) = MoveKey::from_key(key) {
+            self.keys.insert(movement);
+            self.fast = event.keystroke.modifiers.shift;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent, window: &Window, cx: &mut Context<Self>) {
+        if self.typing(window, cx) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "shift" {
+            self.fast = false;
+            return;
+        }
+        if let Some(movement) = MoveKey::from_key(key) {
+            self.keys.remove(&movement);
+            self.fast = event.keystroke.modifiers.shift;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn typing(&self, window: &Window, cx: &Context<Self>) -> bool {
+        [
+            &self.placement_scope,
+            &self.terrain_scope,
+            &self.area_center,
+            &self.placement_radius,
+            &self.terrain_radius,
+            &self.camera_coordinate,
+        ]
+        .iter()
+        .any(|field| field.read(cx).is_focused(window))
+    }
+
+    fn clear_motion(&mut self) {
+        self.keys.clear();
+        self.fast = false;
+        self.looking = false;
+        self.last_look = None;
+    }
+
+    fn go_to_coordinate(&mut self, cx: &mut Context<Self>) {
+        match parse_coordinate(self.camera_coordinate.read(cx).text()) {
+            Ok(position) => {
+                self.camera.go_to(Vec3::from_array(position));
+                self.status = "Camera moved within the loaded scene.".into();
+                self.detail = Some("Load Area retrieves a different native scope.".into());
+                self.request_frame();
+                cx.notify();
+            }
+            Err(error) => {
+                self.detail = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_textures(&mut self, cx: &mut Context<Self>) {
+        if self.loads.is_active() {
+            self.detail = Some("Wait for the current load before changing texture mode.".into());
+            cx.notify();
+            return;
+        }
+        self.textures = !self.textures;
+        self.start_load(cx);
+    }
+
+    fn viewport(&self, cx: &Context<Self>) -> impl IntoElement {
+        let message = match self.phase {
+            Phase::Loading => Some("Loading native world data…".to_string()),
+            Phase::Cancelling => Some("Cancelling world load…".to_string()),
+            Phase::Failed => Some(
+                self.detail
+                    .clone()
+                    .unwrap_or_else(|| "World Viewer is not available.".into()),
+            ),
+            Phase::Idle if self.image.is_none() => Some("No world area is loaded.".to_string()),
+            Phase::Idle | Phase::Ready => None,
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .relative()
+            .overflow_hidden()
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
+                    this.clear_motion();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    this.begin_look(window, cx);
+                    this.last_look = Some(event.position);
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.end_look(cx)),
+            )
+            .on_scroll(cx.listener(|this, event, window, cx| this.scroll(event, window, cx)))
+            .child(viewport_canvas(cx.entity(), self.image.clone()))
+            .children(message.map(|message| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .text_center()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(message)
+            }))
+    }
+
+    fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let position = format_vec(self.camera.position);
+        div()
+            .id("world-sidebar")
+            .flex_none()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .track_scroll(&self.sidebar_scroll)
+            .overflow_y_scroll()
+            .bg(rgb(theme::PANEL))
+            .border_l_1()
+            .border_color(rgb(theme::BORDER))
+            .child(section("Area"))
+            .child(labeled("Placement metadata scope", &self.placement_scope))
+            .child(labeled("Terrain metadata scope (optional)", &self.terrain_scope))
+            .child(labeled("Center X,Y,Z", &self.area_center))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(labeled("Placement radius", &self.placement_radius))
+                    .child(labeled("Terrain radius", &self.terrain_radius)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .pb_3()
+                    .child(
+                        ui::button("world-load", "Load Area")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_load(cx))),
+                    )
+                    .child(
+                        ui::button("world-cancel", "Cancel").on_click(
+                            cx.listener(|this, _, _, cx| this.cancel_load(cx)),
+                        ),
+                    )
+                    .child(
+                        ui::button("world-retry", "Retry").on_click(
+                            cx.listener(|this, _, _, cx| this.retry(cx)),
+                        ),
+                    ),
+            )
+            .child(section("Camera"))
+            .child(property("Position", position))
+            .child(property("Speed", format!("{:.1} u/s", self.camera.speed)))
+            .child(property(
+                "Mode",
+                if self.textures {
+                    "Textured (missing bindings use the checker)".to_string()
+                } else {
+                    "Neutral materials".to_string()
+                },
+            ))
+            .child(labeled("Go to X,Y,Z", &self.camera_coordinate))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .pb_2()
+                    .child(
+                        ui::button("world-go", "Go").on_click(
+                            cx.listener(|this, _, _, cx| this.go_to_coordinate(cx)),
+                        ),
+                    )
+                    .child(
+                        ui::button(
+                            "world-textures",
+                            if self.textures {
+                                "Use neutral materials"
+                            } else {
+                                "Use textures"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_textures(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .pb_3()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(
+                        "WASD move · Q/E down/up · right-drag look · Shift faster · wheel changes speed",
+                    ),
+            )
+    }
+
+    fn status_bar(&self) -> impl IntoElement {
+        let color = match self.phase {
+            Phase::Failed => theme::ERROR,
+            Phase::Loading | Phase::Cancelling => theme::TEXT_MUTED,
+            Phase::Idle => theme::TEXT_MUTED,
+            Phase::Ready => theme::TEXT,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_0p5()
+            .px_3()
+            .py_1p5()
+            .bg(rgb(theme::PANEL))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER))
+            .text_xs()
+            .child(div().text_color(rgb(color)).child(self.status.clone()))
+            .children(
+                self.detail
+                    .clone()
+                    .map(|detail| div().text_color(rgb(theme::TEXT_MUTED)).child(detail)),
+            )
+    }
+}
+
+impl Render for WorldViewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for image in self.stale_images.drain(..) {
+            if let Err(error) = window.drop_image(image) {
+                log::error!("failed to release world frame: {error}");
+            }
+        }
+        if self.typing(window, cx) || !window.is_window_active() {
+            self.clear_motion();
+        }
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme::BACKGROUND))
+            .text_color(rgb(theme::TEXT))
+            .font_family(theme::UI_FONT)
+            .text_sm()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event, window, cx| this.key_down(event, window, cx)))
+            .on_key_up(cx.listener(|this, event, window, cx| this.key_up(event, window, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.viewport(cx))
+                    .child(self.sidebar(cx)),
+            )
+            .child(self.status_bar())
+    }
+}
+
+impl Drop for WorldViewer {
+    fn drop(&mut self) {
+        if let Some(cancel) = &self.load_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.render_poll = None;
+        self.render_tx = None;
+    }
+}
+
+fn render_loop(
+    scene: Arc<lforge_scene::Scene>,
+    requests: mpsc::Receiver<RenderRequest>,
+    responses: mpsc::Sender<RenderResponse>,
+    generation: u64,
+) {
+    let mut renderer = match Renderer::new() {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            let _ = responses.send(RenderResponse::Failed(
+                generation,
+                format!("renderer unavailable: {error}"),
+            ));
+            return;
+        }
+    };
+    let gpu = match renderer.upload_scene(&scene) {
+        Ok(gpu) => gpu,
+        Err(error) => {
+            let _ = responses.send(RenderResponse::Failed(
+                generation,
+                format!("scene upload failed: {error}"),
+            ));
+            return;
+        }
+    };
+    if responses
+        .send(RenderResponse::Ready(
+            generation,
+            renderer.adapter_info().name.clone(),
+        ))
+        .is_err()
+    {
+        return;
+    }
+    while let Ok(request) = requests.recv() {
+        if request.generation != generation {
+            continue;
+        }
+        let width = request.size.width.0.max(1) as u32;
+        let height = request.size.height.0.max(1) as u32;
+        match renderer.render_view(&gpu, &request.view, width, height, Background::DARK) {
+            Ok(frame) => {
+                if responses
+                    .send(RenderResponse::Frame(generation, frame))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = responses.send(RenderResponse::Failed(generation, error.to_string()));
+                return;
+            }
+        }
+    }
+}
+
+fn viewport_canvas(
+    viewer: gpui::Entity<WorldViewer>,
+    image: Option<Arc<RenderImage>>,
+) -> impl IntoElement {
+    canvas(
+        {
+            let viewer = viewer.clone();
+            move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+                let scale = window.scale_factor();
+                let scaled = bounds.size.scale(scale);
+                let size = size(
+                    DevicePixels(scaled.width.0.round() as i32),
+                    DevicePixels(scaled.height.0.round() as i32),
+                );
+                viewer.update(cx, |viewer, _| viewer.resize(size));
+            }
+        },
+        move |bounds, (), window, _| {
+            if let Some(image) = image.as_ref()
+                && let Err(error) = window.paint_image(
+                    bounds,
+                    bounds,
+                    gpui::Corners::default(),
+                    image.clone(),
+                    0,
+                    false,
+                )
+            {
+                log::error!("failed to paint world frame: {error}");
+            }
+            let move_viewer = viewer.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble {
+                    move_viewer.update(cx, |viewer, cx| viewer.mouse_move(event.position, cx));
+                }
+            });
+            let up_viewer = viewer.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase == DispatchPhase::Bubble && event.button == MouseButton::Right {
+                    up_viewer.update(cx, |viewer, cx| viewer.end_look(cx));
+                }
+            });
+        },
+    )
+    .size_full()
+}
+
+fn text_field(cx: &mut Context<WorldViewer>, text: &str) -> gpui::Entity<TextField> {
+    let field = cx.new(|cx| TextField::new("", cx));
+    field.update(cx, |field, cx| field.set_text(text, cx));
+    field
+}
+
+fn section(title: &'static str) -> impl IntoElement {
+    div()
+        .mt_3()
+        .px_3()
+        .pb_2()
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_MUTED))
+        .child(title.to_uppercase())
+}
+
+fn labeled(label: &'static str, field: &gpui::Entity<TextField>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .gap_1()
+        .px_3()
+        .pb_2()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme::TEXT_MUTED))
+                .child(label),
+        )
+        .child(field.clone())
+}
+
+fn property(label: &'static str, value: String) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .px_3()
+        .pb_1()
+        .text_xs()
+        .child(div().text_color(rgb(theme::TEXT_MUTED)).child(label))
+        .child(div().text_color(rgb(theme::TEXT)).child(value))
+}
+
+fn format_center(center: [f32; 3]) -> String {
+    format!("{:.3},{:.3},{:.3}", center[0], center[1], center[2])
+}
+
+fn format_vec(position: Vec3) -> String {
+    format!("{:.2}, {:.2}, {:.2}", position.x, position.y, position.z)
+}
+
+fn to_render_image(frame: Frame) -> Arc<RenderImage> {
+    let buffer = RgbaImage::from_raw(frame.width, frame.height, frame.to_bgra8())
+        .expect("renderer returns width * height * 4 bytes");
+    Arc::new(RenderImage::new([ImageFrame::new(buffer)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_load_completion_cannot_replace_a_newer_load() {
+        let mut gate = LoadGate::default();
+        let first = gate.begin();
+        assert!(gate.accepts(first));
+        let second = gate.begin();
+        assert!(!gate.accepts(first));
+        assert!(gate.accepts(second));
+        gate.finish(first);
+        assert!(gate.accepts(second));
+        gate.finish(second);
+        assert!(!gate.is_active());
+        assert!(!gate.accepts(second));
+    }
+
+    #[test]
+    fn a_new_gate_is_idle_and_generation_wraps_without_panicking() {
+        let mut gate = LoadGate {
+            next: u64::MAX,
+            active: None,
+        };
+        let generation = gate.begin();
+        assert_eq!(generation, 0);
+        assert!(gate.is_active());
+    }
+}

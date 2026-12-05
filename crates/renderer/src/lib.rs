@@ -23,7 +23,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
-pub use camera::OrbitCamera;
+pub use camera::{CameraView, OrbitCamera};
 pub use gpu_scene::{GpuScene, SkinProbeVertex};
 pub use wgpu::AdapterInfo;
 
@@ -676,11 +676,10 @@ impl Renderer {
             .map_err(Error::Scene)
     }
 
-    fn update_camera(&self, camera: &OrbitCamera, width: u32, height: u32) {
-        let aspect = width as f32 / height as f32;
+    fn update_camera(&self, camera: &CameraView, _width: u32, _height: u32) {
         let uniforms = CameraUniform {
-            view_projection: camera.view_projection(aspect).to_cols_array_2d(),
-            camera_position: camera.eye().extend(1.0).to_array(),
+            view_projection: camera.view_projection.to_cols_array_2d(),
+            camera_position: camera.position.extend(1.0).to_array(),
             light_direction: Vec3::new(-0.4, -0.7, -0.6).normalize().extend(0.0).into(),
         };
         self.queue
@@ -692,7 +691,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         attachments: Attachments<'_>,
         scene: &GpuScene,
-        camera: &OrbitCamera,
+        camera_position: Vec3,
         background: Background,
         overlay: Overlay,
     ) {
@@ -733,7 +732,6 @@ impl Renderer {
                 .write_buffer(uniform, 0, bytemuck::bytes_of(&state));
             let _ = bind_group;
         }
-        let camera_position = camera.eye();
         let mut order: Vec<usize> = (0..scene.primitives.len()).collect();
         order.sort_by(|&a, &b| {
             let a_primitive = &scene.primitives[a];
@@ -902,7 +900,8 @@ impl Renderer {
         overlay: Overlay,
     ) -> Result<(), Error> {
         let color_view = target.color.create_view(&Default::default());
-        self.update_camera(camera, target.width, target.height);
+        let view = CameraView::from_orbit(camera, target.width as f32 / target.height as f32);
+        self.update_camera(&view, target.width, target.height);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.encode_scene(
             &mut encoder,
@@ -911,7 +910,7 @@ impl Renderer {
                 depth: &target.depth_view,
             },
             scene,
-            camera,
+            view.position,
             background,
             overlay,
         );
@@ -941,6 +940,32 @@ impl Renderer {
         background: Background,
         overlay: Overlay,
     ) -> Result<Frame, Error> {
+        let view = CameraView::from_orbit(camera, width.max(1) as f32 / height.max(1) as f32);
+        self.render_view_with_overlay(scene, &view, width, height, background, overlay)
+    }
+
+    /// Renders one frame from a caller-supplied camera view.
+    pub fn render_view(
+        &mut self,
+        scene: &GpuScene,
+        view: &CameraView,
+        width: u32,
+        height: u32,
+        background: Background,
+    ) -> Result<Frame, Error> {
+        self.render_view_with_overlay(scene, view, width, height, background, Overlay::NONE)
+    }
+
+    /// [`Renderer::render_view`] with an explicit skeleton overlay.
+    pub fn render_view_with_overlay(
+        &mut self,
+        scene: &GpuScene,
+        view: &CameraView,
+        width: u32,
+        height: u32,
+        background: Background,
+        overlay: Overlay,
+    ) -> Result<Frame, Error> {
         let max = self.device.limits().max_texture_dimension_2d;
         if width > max || height > max {
             return Err(Error::Target(format!(
@@ -959,7 +984,7 @@ impl Renderer {
             self.target = Some(create_target(&self.device, width, height)?);
         }
         let target = self.target.as_ref().expect("target was just created");
-        self.update_camera(camera, width, height);
+        self.update_camera(view, width, height);
 
         let color_view = target.color.create_view(&Default::default());
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -970,7 +995,7 @@ impl Renderer {
                 depth: &target.depth_view,
             },
             scene,
-            camera,
+            view.position,
             background,
             overlay,
         );

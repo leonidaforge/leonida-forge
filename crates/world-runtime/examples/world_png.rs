@@ -85,6 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     filter: SceneFilter {
                         archetype_names: probe.filter.archetype_names,
                         positions: probe.filter.positions,
+                        ..SceneFilter::default()
                     },
                 })
                 .collect()
@@ -105,6 +106,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             filter: SceneFilter {
                 archetype_names: options.archetypes.clone(),
                 positions: options.positions.clone(),
+                ..SceneFilter::default()
             },
         }],
     };

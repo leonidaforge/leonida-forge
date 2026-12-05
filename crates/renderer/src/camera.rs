@@ -9,6 +9,31 @@ use lforge_scene::Aabb;
 
 const MAX_PITCH: f32 = FRAC_PI_2 - 0.01;
 
+/// A rendered camera independent of how its position and orientation were
+/// produced. Free-flight callers build the view-projection themselves; the
+/// orbit camera converts into the same form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraView {
+    pub position: Vec3,
+    pub view_projection: Mat4,
+}
+
+impl CameraView {
+    pub fn new(position: Vec3, view_projection: Mat4) -> Self {
+        Self {
+            position,
+            view_projection,
+        }
+    }
+
+    pub fn from_orbit(camera: &OrbitCamera, aspect: f32) -> Self {
+        Self {
+            position: camera.eye(),
+            view_projection: camera.view_projection(aspect),
+        }
+    }
+}
+
 /// A camera that orbits a target point. Distances are in model units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitCamera {

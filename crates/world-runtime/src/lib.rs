@@ -20,7 +20,7 @@ use lforge_model::{self as model, TextureProvider};
 use lforge_scene::Scene;
 use lforge_texture::StoreSet;
 use lforge_world::{AssetKind, Placement, ProbeError, ProbeReport, run_probe_with_cancel};
-pub use lforge_world::{DiscoveryLimits, ProbeRequest};
+pub use lforge_world::{DiscoveryLimits, MapTier, ProbeRequest, ProbeStatus};
 
 /// How the runtime chooses placements from the resolver report.
 ///
@@ -28,27 +28,40 @@ pub use lforge_world::{DiscoveryLimits, ProbeRequest};
 /// non-empty, a placement is included when its archetype name is listed or its
 /// position matches one of the listed coordinates. This lets a caller assemble
 /// a small, explicit scene without changing the resolver's support scope.
+/// `tiers` restricts the selected map tier, and `terrain` selects or excludes
+/// terrain maps without naming individual tiles.
 #[derive(Clone, Debug, Default)]
 pub struct SceneFilter {
     pub archetype_names: Vec<String>,
     pub positions: Vec<[f32; 3]>,
+    pub tiers: Vec<lforge_world::MapTier>,
+    pub terrain: Option<bool>,
 }
 
 impl SceneFilter {
     fn includes(&self, placement: &Placement) -> bool {
-        if self.archetype_names.is_empty() && self.positions.is_empty() {
-            return true;
-        }
-        if let Some(name) = placement.archetype_name.as_resolved()
-            && self.archetype_names.iter().any(|wanted| wanted == name)
-        {
-            return true;
-        }
-        self.positions.iter().any(|wanted| {
+        let has_name_or_position_filter =
+            !self.archetype_names.is_empty() || !self.positions.is_empty();
+        let name_matches = placement
+            .archetype_name
+            .as_resolved()
+            .is_some_and(|name| self.archetype_names.iter().any(|wanted| wanted == name));
+        let position_matches = self.positions.iter().any(|wanted| {
             (placement.position[0] - wanted[0]).abs() < 1e-3
                 && (placement.position[1] - wanted[1]).abs() < 1e-3
                 && (placement.position[2] - wanted[2]).abs() < 1e-3
-        })
+        });
+        if has_name_or_position_filter && !name_matches && !position_matches {
+            return false;
+        }
+        if !self.tiers.is_empty() && !self.tiers.contains(&placement.tier) {
+            return false;
+        }
+        let terrain = placement.map.path.display().contains("terrain");
+        if self.terrain.is_some_and(|wanted| wanted != terrain) {
+            return false;
+        }
+        true
     }
 }
 
@@ -1080,10 +1093,36 @@ mod tests {
         let filter = SceneFilter {
             archetype_names: vec!["chair".into()],
             positions: vec![[10.0, 20.0, 3.0]],
+            ..SceneFilter::default()
         };
         assert!(filter.includes(&placement(Some("chair"), [0.0; 3])));
         assert!(filter.includes(&placement(None, [10.0, 20.0, 3.0])));
         assert!(!filter.includes(&placement(Some("table"), [0.0; 3])));
+    }
+
+    #[test]
+    fn filter_selects_hd_terrain_without_naming_tiles() {
+        let mut terrain = placement(None, [0.0; 3]);
+        terrain.map.path = ResourcePath::root("levels.rpf!levels/terrain.rpf");
+        terrain.tier = MapTier::Hd;
+        let filter = SceneFilter {
+            tiers: vec![MapTier::Hd],
+            terrain: Some(true),
+            ..SceneFilter::default()
+        };
+        assert!(filter.includes(&terrain));
+        let mut lod = terrain.clone();
+        lod.tier = MapTier::Lod;
+        assert!(!filter.includes(&lod));
+        let mut prop = placement(None, [0.0; 3]);
+        prop.tier = MapTier::Hd;
+        assert!(!filter.includes(&prop));
+        let no_terrain = SceneFilter {
+            terrain: Some(false),
+            ..SceneFilter::default()
+        };
+        assert!(no_terrain.includes(&prop));
+        assert!(!no_terrain.includes(&terrain));
     }
 
     #[test]
@@ -1361,6 +1400,7 @@ mod tests {
                             "prop_am_table_05b".into(),
                         ],
                         positions: Vec::new(),
+                        ..SceneFilter::default()
                     },
                 },
                 SceneProbe {
@@ -1387,6 +1427,7 @@ mod tests {
                             [1888.0, 1184.0, 3.8125],
                             [1952.0, 1184.0, 4.1875],
                         ],
+                        ..SceneFilter::default()
                     },
                 },
             ],

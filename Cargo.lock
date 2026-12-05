@@ -2831,6 +2831,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lforge-world-viewer"
+version = "0.1.0"
+dependencies = [
+ "env_logger",
+ "glam",
+ "gpui",
+ "gpui_platform",
+ "image",
+ "lforge-renderer",
+ "lforge-scene",
+ "lforge-world-runtime",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "apps/cli",
     "apps/desktop",
+    "apps/world-viewer",
     "crates/animation",
     "crates/binary",
     "crates/core",
