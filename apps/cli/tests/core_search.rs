@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use common::{Spec, assemble, assemble_processed, spec, write_archive};
-use lforge_core::search::{Event, Filters, Flow, SearchOptions, Summary, TypeGroup, search};
+use lforge_core::search::{
+    Activity, Event, Filters, Flow, SearchOptions, Summary, TypeGroup, search,
+};
 use lforge_rage9::rpf::names::{hash64, joaat};
 
 fn run(
@@ -349,4 +351,187 @@ fn the_type_group_filter_uses_types_and_declared_names() {
             matched[0].path.display()
         );
     }
+}
+
+#[test]
+fn a_sink_that_stops_the_run_lets_every_worker_finish() {
+    let temp = tempfile::tempdir().unwrap();
+    // More roots than the window holds, so workers queue up behind the row the
+    // sink has not reached yet.
+    let mut files = Vec::new();
+    for index in 0..12 {
+        let file = format!("stop-{index:02}.rpf");
+        let name = format!("stop{index:02}.txt");
+        write_archive(
+            temp.path(),
+            &file,
+            &assemble(&[named(name.as_bytes(), &name)], &[]),
+        );
+        fs::write(
+            temp.path().join(format!("{file}.names.txt")),
+            key32_line(&name),
+        )
+        .unwrap();
+        files.push(file);
+    }
+    let scope = temp.path().to_path_buf();
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let options = SearchOptions {
+            recursive: true,
+            workers: 2,
+            ..SearchOptions::default()
+        };
+        let mut first = true;
+        let summary = search(
+            &scope,
+            &Filters::default(),
+            &options,
+            &mut |event| {
+                if let Event::Match(_) = event
+                    && first
+                {
+                    first = false;
+                    // Give the other worker time to fill the window and wait,
+                    // which is what a slow root does in a real run.
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    return Flow::Stop;
+                }
+                Flow::Continue
+            },
+            &no_cancel(),
+        )
+        .unwrap();
+        let _ = done.send(summary.matched);
+    });
+    let matched = finished
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("a run the sink stops must return instead of waiting for workers");
+    assert!(matched >= 1);
+}
+
+#[test]
+fn activity_reports_nested_work_before_the_root_is_handed_over() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = assemble(&[named(b"leaf a", "a.txt")], &[]);
+    let second = assemble(&[named(b"leaf b", "b.txt")], &[]);
+    let outer = assemble(&[spec(&first), spec(&second)], &[]);
+    let path = write_archive(temp.path(), "outer.rpf", &outer);
+    fs::write(
+        temp.path().join("outer.rpf.names.txt"),
+        [key32_line("a.txt"), key32_line("b.txt")].join("\n"),
+    )
+    .unwrap();
+
+    let activity = Activity::new();
+    let options = SearchOptions {
+        recursive: true,
+        activity: Some(&activity),
+        ..SearchOptions::default()
+    };
+    let mut at_first_match = None;
+    let summary = search(
+        &path,
+        &Filters::default(),
+        &options,
+        &mut |event| {
+            if let Event::Match(_) = event
+                && at_first_match.is_none()
+            {
+                at_first_match = Some(activity.snapshot());
+            }
+            Flow::Continue
+        },
+        &no_cancel(),
+    )
+    .unwrap();
+
+    let live = at_first_match.expect("a match was reported");
+    assert!(live.archives_opened >= 1, "a nested archive was opened");
+    assert_eq!(live.roots_done, 0, "the root is still being read");
+    assert_eq!(live.roots_total, 1);
+    assert!(!live.current.is_empty(), "the current archive is named");
+    assert!(live.matched >= 1);
+
+    let end = activity.snapshot();
+    assert_eq!(end.roots_done, 1);
+    assert_eq!(end.archives_opened, summary.archives_opened);
+    assert_eq!(end.matched, summary.matched);
+    assert!(end.current.is_empty(), "nothing is being read at the end");
+}
+
+#[test]
+fn activity_and_summary_agree_after_a_parallel_run() {
+    let temp = tempfile::tempdir().unwrap();
+    for index in 0..6 {
+        let file = format!("count-{index}.rpf");
+        let name = format!("count{index}.txt");
+        write_archive(
+            temp.path(),
+            &file,
+            &assemble(&[named(name.as_bytes(), &name)], &[]),
+        );
+        fs::write(
+            temp.path().join(format!("{file}.names.txt")),
+            key32_line(&name),
+        )
+        .unwrap();
+    }
+    let activity = Activity::new();
+    let options = SearchOptions {
+        recursive: true,
+        workers: 3,
+        activity: Some(&activity),
+        ..SearchOptions::default()
+    };
+    let summary = search(
+        temp.path(),
+        &Filters::default(),
+        &options,
+        &mut |_| Flow::Continue,
+        &no_cancel(),
+    )
+    .unwrap();
+
+    let end = activity.snapshot();
+    assert_eq!(end.roots_total, 6);
+    assert_eq!(end.roots_done, 6);
+    assert_eq!(end.archives_opened, summary.archives_opened);
+    assert_eq!(end.matched, summary.matched);
+    assert_eq!(end.skipped, summary.skipped.len());
+}
+
+#[test]
+fn activity_counts_a_branch_that_could_not_be_read() {
+    let temp = tempfile::tempdir().unwrap();
+    write_archive(
+        temp.path(),
+        "fine.rpf",
+        &assemble(&[named(b"payload", "fine.txt")], &[]),
+    );
+    fs::write(
+        temp.path().join("fine.rpf.names.txt"),
+        key32_line("fine.txt"),
+    )
+    .unwrap();
+    fs::write(temp.path().join("broken.rpf"), b"not an archive").unwrap();
+
+    let activity = Activity::new();
+    let options = SearchOptions {
+        recursive: true,
+        activity: Some(&activity),
+        ..SearchOptions::default()
+    };
+    let summary = search(
+        temp.path(),
+        &Filters::default(),
+        &options,
+        &mut |_| Flow::Continue,
+        &no_cancel(),
+    )
+    .unwrap();
+    let end = activity.snapshot();
+    assert_eq!(end.skipped, summary.skipped.len());
+    assert!(end.skipped >= 1);
+    assert!(!summary.complete, "a branch was skipped");
 }

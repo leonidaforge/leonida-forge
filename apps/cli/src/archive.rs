@@ -566,6 +566,9 @@ fn search(
         } else {
             workers
         },
+        // The command prints one document when the run ends; live counters
+        // have no place in it.
+        activity: None,
     };
     let mut rows: Vec<Row> = Vec::new();
     let summary = core_search::search(

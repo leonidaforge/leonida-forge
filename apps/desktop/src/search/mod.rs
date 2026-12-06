@@ -18,7 +18,9 @@ use gpui::{
     Task, UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, rgb,
     uniform_list,
 };
-use lforge_core::search::{self, Event, Filters, Flow, Row, SearchOptions, Summary, TypeGroup};
+use lforge_core::search::{
+    self, Activity, ActivitySnapshot, Event, Filters, Flow, Row, SearchOptions, Summary, TypeGroup,
+};
 
 use crate::explorer::Explorer;
 use crate::ui;
@@ -67,6 +69,9 @@ pub struct SearchWindow {
     show_skipped: bool,
     state: State,
     error: Option<String>,
+    /// Counters the running search publishes, refreshed by the ticker.
+    activity: Option<Arc<Activity>>,
+    live: ActivitySnapshot,
     cancel: Option<Arc<AtomicBool>>,
     receiver: Option<Receiver<Message>>,
     _ticker: Option<Task<()>>,
@@ -108,6 +113,8 @@ impl SearchWindow {
             show_skipped: false,
             state: State::Idle,
             error: None,
+            activity: None,
+            live: ActivitySnapshot::default(),
             cancel: None,
             receiver: None,
             _ticker: None,
@@ -145,6 +152,8 @@ impl SearchWindow {
         let recursive = self.scope_installation || self.include_nested;
         let core = self.explorer.read(cx).core_access();
         let cancel = Arc::new(AtomicBool::new(false));
+        let activity = Arc::new(Activity::new());
+        let thread_activity = Arc::clone(&activity);
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Message>(32);
         let thread_cancel = cancel.clone();
         std::thread::Builder::new()
@@ -165,6 +174,7 @@ impl SearchWindow {
                     workers: std::thread::available_parallelism()
                         .map(|count| count.get().min(4))
                         .unwrap_or(1),
+                    activity: Some(&thread_activity),
                 };
                 let result = search::search(
                     &root,
@@ -219,6 +229,8 @@ impl SearchWindow {
         self.show_skipped = false;
         self.error = None;
         self.state = State::Running;
+        self.live = ActivitySnapshot::default();
+        self.activity = Some(activity);
         self.cancel = Some(cancel);
         self.receiver = Some(receiver);
         self._ticker = Some(cx.spawn(async move |this, cx| {
@@ -241,6 +253,15 @@ impl SearchWindow {
         let Some(receiver) = &self.receiver else {
             return true;
         };
+        // The engine keeps these current while a root archive is still being
+        // read, so the window can show work instead of waiting for a root to
+        // finish.
+        if let Some(activity) = &self.activity {
+            let live = activity.snapshot();
+            if live != self.live {
+                self.live = live;
+            }
+        }
         let mut finished = false;
         for _ in 0..2048 {
             match receiver.try_recv() {
@@ -282,6 +303,7 @@ impl SearchWindow {
         if finished {
             self.receiver = None;
             self.cancel = None;
+            self.activity = None;
         }
         cx.notify();
         finished
@@ -372,18 +394,8 @@ impl SearchWindow {
         let skipped = self.skipped.len();
         match self.state {
             State::Idle => "Press Search to scan.".to_string(),
-            State::Running => format!(
-                "Scanning {} of {} · {} matches{}",
-                self.archives_done,
-                self.archives_total.max(self.archives_done),
-                self.matched.max(self.rows.len()),
-                if skipped > 0 {
-                    format!(" · {skipped} skipped")
-                } else {
-                    String::new()
-                }
-            ),
-            State::Cancelling => "Cancelling…".to_string(),
+            State::Running => running_text(&self.live, skipped),
+            State::Cancelling => format!("Cancelling… {}", running_text(&self.live, skipped)),
             State::Complete => {
                 complete_text(self.matched, self.archives_opened.max(self.archives_done))
             }
@@ -676,6 +688,51 @@ fn complete_text(matched: usize, archives: usize) -> String {
     format!("Complete · {matched} matches in {archives} archives")
 }
 
+/// The line a running search shows.
+///
+/// The engine keeps these counters current while a root archive is still being
+/// read, so a long branch moves the line instead of freezing it. The count is
+/// a running one, not a percentage: how many nested archives a scope holds is
+/// only known once the walk reaches them.
+fn running_text(live: &ActivitySnapshot, skipped: usize) -> String {
+    let mut text = format!(
+        "Scanning {} of {} roots · {} archives opened · {} matches",
+        live.roots_done, live.roots_total, live.archives_opened, live.matched
+    );
+    let reading = live.roots_started.saturating_sub(live.roots_done);
+    if reading > 1 {
+        text.push_str(&format!(" · {reading} reading"));
+    }
+    if skipped > 0 {
+        text.push_str(&format!(" · {skipped} skipped"));
+    }
+    if !live.current.is_empty() {
+        text.push_str(" · ");
+        text.push_str(&shorten(&live.current, 32));
+    }
+    text
+}
+
+/// Keeps the end of `text`, which is the part that names an archive.
+fn shorten(text: &str, limit: usize) -> String {
+    let count = text.chars().count();
+    if count <= limit {
+        return text.to_string();
+    }
+    let tail: String = text.chars().skip(count - limit + 1).collect();
+    format!("…{tail}")
+}
+
+impl Drop for SearchWindow {
+    fn drop(&mut self) {
+        // The worker thread outlives the window unless it is told to stop; the
+        // channel alone only ends it when it next tries to send a batch.
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,5 +762,52 @@ mod tests {
             complete_text(17, 4373),
             "Complete · 17 matches in 4373 archives"
         );
+    }
+
+    #[test]
+    fn the_running_line_moves_while_a_root_is_still_being_read() {
+        // No root has been handed over yet, so a line built only from root
+        // completions would sit still for minutes.
+        let live = ActivitySnapshot {
+            roots_total: 22,
+            roots_started: 3,
+            roots_done: 0,
+            archives_opened: 431,
+            matched: 2,
+            skipped: 0,
+            current: "0xCCC9D2997C8D6F95.rpf".to_string(),
+        };
+        let text = running_text(&live, 0);
+        assert_eq!(
+            text,
+            "Scanning 0 of 22 roots · 431 archives opened · 2 matches · 3 reading · 0xCCC9D2997C8D6F95.rpf"
+        );
+    }
+
+    #[test]
+    fn the_running_line_mentions_skips_only_when_there_are_some() {
+        let live = ActivitySnapshot {
+            roots_total: 1,
+            roots_started: 1,
+            roots_done: 1,
+            archives_opened: 104,
+            matched: 3,
+            skipped: 0,
+            current: String::new(),
+        };
+        assert!(!running_text(&live, 0).contains("skipped"));
+        assert!(running_text(&live, 2).contains("2 skipped"));
+        assert!(!running_text(&live, 0).contains("reading"));
+    }
+
+    #[test]
+    fn a_long_current_archive_keeps_its_tail() {
+        let live = ActivitySnapshot {
+            current: "audio.rpf!0xCCC9D2997C8D6F95.rpf!0x0000000F13923C".to_string(),
+            ..ActivitySnapshot::default()
+        };
+        let text = running_text(&live, 0);
+        assert!(text.ends_with("0x0000000F13923C"), "{text}");
+        assert!(text.contains('…'));
     }
 }

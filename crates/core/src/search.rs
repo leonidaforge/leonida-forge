@@ -208,6 +208,9 @@ pub struct SearchOptions<'a> {
     /// order. Values above one keep the output order: results are handed to
     /// the sink root by root, exactly as a single reader would produce them.
     pub workers: usize,
+    /// Counters published while the run works, for a caller that shows them.
+    /// A run reports through the sink and here; the sink stays authoritative.
+    pub activity: Option<&'a Activity>,
 }
 
 impl Default for SearchOptions<'_> {
@@ -221,7 +224,108 @@ impl Default for SearchOptions<'_> {
             executable_error: None,
             name_files: &[],
             workers: 1,
+            activity: None,
         }
+    }
+}
+
+/// Counters a run keeps current while it works.
+///
+/// A root archive can take minutes, and the sink only hears about it when it
+/// finishes, so a caller that wants a live display reads these instead. They
+/// are a running view, not the result: the [`Summary`] and the rows decide what
+/// the run found.
+#[derive(Debug, Default)]
+pub struct Activity {
+    roots_total: AtomicUsize,
+    roots_started: AtomicUsize,
+    roots_done: AtomicUsize,
+    archives_opened: AtomicUsize,
+    matched: AtomicUsize,
+    skipped: AtomicUsize,
+    current: Mutex<Option<String>>,
+}
+
+/// What [`Activity`] held at one moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivitySnapshot {
+    /// Root archives the scope holds, known before the first one is opened.
+    pub roots_total: usize,
+    /// Roots a worker has taken on.
+    pub roots_started: usize,
+    /// Roots whose results have been handed to the sink.
+    pub roots_done: usize,
+    /// Root and nested archives opened so far.
+    pub archives_opened: usize,
+    /// Entries that matched so far.
+    pub matched: usize,
+    /// Branches that could not be read so far.
+    pub skipped: usize,
+    /// The archive a worker is inside now, empty when none is.
+    pub current: String,
+}
+
+impl Activity {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> ActivitySnapshot {
+        ActivitySnapshot {
+            roots_total: self.roots_total.load(Ordering::Relaxed),
+            roots_started: self.roots_started.load(Ordering::Relaxed),
+            roots_done: self.roots_done.load(Ordering::Relaxed),
+            archives_opened: self.archives_opened.load(Ordering::Relaxed),
+            matched: self.matched.load(Ordering::Relaxed),
+            skipped: self.skipped.load(Ordering::Relaxed),
+            current: self
+                .current
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .clone()
+                .unwrap_or_default(),
+        }
+    }
+
+    fn begin(&self, roots: usize) {
+        self.roots_total.store(roots, Ordering::Relaxed);
+        self.roots_started.store(0, Ordering::Relaxed);
+        self.roots_done.store(0, Ordering::Relaxed);
+        self.archives_opened.store(0, Ordering::Relaxed);
+        self.matched.store(0, Ordering::Relaxed);
+        self.skipped.store(0, Ordering::Relaxed);
+        *self.current.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+
+    fn root_handed_over(&self, done: usize) {
+        self.roots_done.store(done, Ordering::Relaxed);
+    }
+
+    fn root_taken(&self) {
+        self.roots_started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn opened(&self) {
+        self.archives_opened.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn match_found(&self) {
+        self.matched.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn branch_skipped(&self) {
+        self.skipped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Names what the caller would see in a status line right now.
+    fn entering(&self, path: &str) {
+        let short = path.rsplit(['!', '/', '\\']).next().unwrap_or(path);
+        let mut slot = self.current.lock().unwrap_or_else(|err| err.into_inner());
+        *slot = Some(short.to_string());
+    }
+
+    fn finished(&self) {
+        *self.current.lock().unwrap_or_else(|err| err.into_inner()) = None;
     }
 }
 
@@ -294,38 +398,51 @@ pub fn search(
         total: archives.len(),
     });
     let workers = options.workers.max(1).min(archives.len().max(1));
+    if let Some(activity) = options.activity {
+        activity.begin(archives.len());
+    }
+    // Set when the sink stops the run or a limit is reached, so workers stop
+    // waiting for a hand-over that will never come.
+    let quit = AtomicBool::new(false);
+    let sweep = Sweep {
+        archives: &archives,
+        filters,
+        options,
+        cancel,
+        quit: &quit,
+    };
     if workers == 1 {
-        sweep_in_order(&archives, filters, options, sink, cancel, &mut summary);
+        sweep_in_order(&sweep, sink, &mut summary);
     } else {
-        sweep_in_parallel(
-            &archives,
-            filters,
-            options,
-            sink,
-            cancel,
-            &mut summary,
-            workers,
-        );
+        sweep_in_parallel(&sweep, sink, &mut summary, workers);
     }
     summary.complete = !summary.cancelled
         && !summary.limit_reached
         && !summary.truncated
         && summary.skipped.is_empty();
+    if let Some(activity) = options.activity {
+        activity.finished();
+    }
     Ok(summary)
 }
 
 /// Reads every root archive on this thread, handing each result to the sink
 /// before the next one is read.
-fn sweep_in_order(
-    archives: &[PathBuf],
-    filters: &Filters,
-    options: &SearchOptions<'_>,
-    sink: &mut dyn FnMut(Event) -> Flow,
-    cancel: &AtomicBool,
-    summary: &mut Summary,
-) {
+/// What both sweeps read from.
+struct Sweep<'a, 'b> {
+    archives: &'a [PathBuf],
+    filters: &'a Filters,
+    options: &'b SearchOptions<'b>,
+    cancel: &'a AtomicBool,
+    quit: &'a AtomicBool,
+}
+
+/// Reads every root archive on this thread, handing each result to the sink
+/// before the next one is read.
+fn sweep_in_order(sweep: &Sweep<'_, '_>, sink: &mut dyn FnMut(Event) -> Flow, summary: &mut Summary) {
+    let archives = sweep.archives;
     for (index, file) in archives.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if sweep.cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
             break;
         }
@@ -337,9 +454,23 @@ fn sweep_in_order(
             summary.limit_reached = true;
             break;
         }
-        let part = read_root(file, &archive_name, filters, options, sink, cancel);
+        if let Some(activity) = sweep.options.activity {
+            activity.root_taken();
+        }
+        let part = read_root(
+            file,
+            &archive_name,
+            sweep.filters,
+            sweep.options,
+            sink,
+            sweep.cancel,
+            sweep.quit,
+        );
         let stopped = part.stopped;
         merge(summary, part.summary);
+        if let Some(activity) = sweep.options.activity {
+            activity.root_handed_over(index + 1);
+        }
         (sink)(Event::Progress {
             archives_done: index + 1,
             total: archives.len(),
@@ -355,14 +486,15 @@ fn sweep_in_order(
 /// scope order, so a run with workers produces the rows, the skipped list and
 /// the counts of a run without them.
 fn sweep_in_parallel(
-    archives: &[PathBuf],
-    filters: &Filters,
-    options: &SearchOptions<'_>,
+    sweep: &Sweep<'_, '_>,
     sink: &mut dyn FnMut(Event) -> Flow,
-    cancel: &AtomicBool,
     summary: &mut Summary,
     workers: usize,
 ) {
+    let archives = sweep.archives;
+    let cancel = sweep.cancel;
+    let quit = sweep.quit;
+    let options = sweep.options;
     let total = archives.len();
     // Each worker may run ahead of the row being handed over, but only within
     // this window, which bounds rows held for roots the sink has not reached.
@@ -377,7 +509,7 @@ fn sweep_in_parallel(
         for _ in 0..workers {
             scope.spawn(|| {
                 loop {
-                    if cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) || quit.load(Ordering::Relaxed) {
                         return;
                     }
                     let index = next.fetch_add(1, Ordering::Relaxed);
@@ -385,10 +517,10 @@ fn sweep_in_parallel(
                         return;
                     }
                     // Wait for the sink to get within the window. The wait has
-                    // a deadline so a cancelled run leaves promptly.
+                    // a deadline so a cancelled or stopped run leaves promptly.
                     let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
                     while index >= guard.handed + window {
-                        if cancel.load(Ordering::Relaxed) {
+                        if cancel.load(Ordering::Relaxed) || quit.load(Ordering::Relaxed) {
                             return;
                         }
                         let (held, _) = ready
@@ -397,6 +529,9 @@ fn sweep_in_parallel(
                         guard = held;
                     }
                     drop(guard);
+                    if let Some(activity) = options.activity {
+                        activity.root_taken();
+                    }
                     let file = &archives[index];
                     let archive_name = canonical_root(file);
                     let mut run = RootRun::default();
@@ -406,10 +541,20 @@ fn sweep_in_parallel(
                             events.push(event);
                             Flow::Continue
                         };
-                        let part =
-                            read_root(file, &archive_name, filters, options, &mut buffer, cancel);
+                        let part = read_root(
+                            file,
+                            &archive_name,
+                            sweep.filters,
+                            options,
+                            &mut buffer,
+                            cancel,
+                            quit,
+                        );
                         run.summary = part.summary;
                         run.stopped = part.stopped;
+                    }
+                    if quit.load(Ordering::Relaxed) {
+                        return;
                     }
                     let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
                     guard.runs[index] = Some(run);
@@ -452,6 +597,9 @@ fn sweep_in_parallel(
                 let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
                 guard.handed = index + 1;
             }
+            if let Some(activity) = options.activity {
+                activity.root_handed_over(index + 1);
+            }
             ready.notify_all();
             if stop {
                 summary.limit_reached = true;
@@ -466,6 +614,10 @@ fn sweep_in_parallel(
                 break;
             }
         }
+        // Whatever ended the loop, workers must not wait for a hand-over that
+        // will not happen.
+        quit.store(true, Ordering::Release);
+        ready.notify_all();
     });
 }
 
@@ -497,6 +649,7 @@ fn read_root(
     options: &SearchOptions<'_>,
     sink: &mut dyn FnMut(Event) -> Flow,
     cancel: &AtomicBool,
+    quit: &AtomicBool,
 ) -> RootReport {
     let mut summary = Summary::default();
     let access_options = AccessOptions {
@@ -505,10 +658,16 @@ fn read_root(
         cancel,
     };
     let root_path = ResourcePath::root(canonical_root(file));
+    if let Some(activity) = options.activity {
+        activity.entering(archive_name);
+    }
     let archive = match Archive::open_file(file, root_path, &access_options) {
         Ok(archive) => archive,
         Err(err) => {
             summary.skipped.push(format!("{}: {err}", file.display()));
+            if let Some(activity) = options.activity {
+                activity.branch_skipped();
+            }
             sink(Event::Skipped {
                 archive: archive_name.to_string(),
                 error: err.to_string(),
@@ -520,12 +679,18 @@ fn read_root(
         }
     };
     summary.archives_opened += 1;
+    if let Some(activity) = options.activity {
+        activity.opened();
+    }
     let names = match access::load_name_tables(file, options.name_files) {
         Ok(names) => names,
         Err(reason) => {
             summary
                 .skipped
                 .push(format!("{}: {reason}", file.display()));
+            if let Some(activity) = options.activity {
+                activity.branch_skipped();
+            }
             sink(Event::Skipped {
                 archive: archive_name.to_string(),
                 error: reason,
@@ -542,6 +707,7 @@ fn read_root(
             options,
             sink,
             cancel,
+            quit,
             summary: &mut summary,
             stopped: false,
         };
@@ -669,6 +835,8 @@ struct Walk<'a, 'b, 'c> {
     options: &'b SearchOptions<'b>,
     sink: &'c mut dyn FnMut(Event) -> Flow,
     cancel: &'c AtomicBool,
+    /// Set when the run ends early for a reason other than cancellation.
+    quit: &'c AtomicBool,
     summary: &'c mut Summary,
     stopped: bool,
 }
@@ -694,6 +862,10 @@ impl Walk<'_, '_, '_> {
                 self.stopped = true;
                 return;
             }
+            if self.quit.load(Ordering::Relaxed) {
+                self.stopped = true;
+                return;
+            }
             if self.stopped {
                 return;
             }
@@ -714,6 +886,9 @@ impl Walk<'_, '_, '_> {
             };
             if self.filters.matches(&row) {
                 self.summary.matched += 1;
+                if let Some(activity) = self.options.activity {
+                    activity.match_found();
+                }
                 if (self.sink)(Event::Match(Box::new(row))) == Flow::Stop {
                     self.stopped = true;
                     return;
@@ -740,6 +915,10 @@ impl Walk<'_, '_, '_> {
                 Ok((child, spent)) => {
                     limits.spooled = limits.spooled.saturating_add(spent);
                     self.summary.archives_opened += 1;
+                    if let Some(activity) = self.options.activity {
+                        activity.opened();
+                        activity.entering(&path.display().to_string());
+                    }
                     let child_entries = child.entries(names);
                     let depth_left = frame.depth_left - 1;
                     stack.push(Frame {
@@ -758,6 +937,9 @@ impl Walk<'_, '_, '_> {
                     }
                     let message = format!("{}: {err}", path.display());
                     self.summary.skipped.push(message.clone());
+                    if let Some(activity) = self.options.activity {
+                        activity.branch_skipped();
+                    }
                     (self.sink)(Event::Skipped {
                         archive: archive.path.archive_display(),
                         error: message,
