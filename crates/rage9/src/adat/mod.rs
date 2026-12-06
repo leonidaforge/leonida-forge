@@ -10,8 +10,10 @@
 //! Streams are handled by class: a `0x0B` stream must be a multiple of 2,048
 //! bytes and is walked as `[u16 length][packet]` blocks with a zero
 //! terminator; a `0x02` stream receives only the `size == 4 * declared`
-//! relation. Every other class is unclassified and refused. No codec is
-//! named and nothing is decoded.
+//! relation. Every other class is unclassified and refused. The container
+//! parser names no codec and decodes nothing: [`streams`] pairs each stream
+//! record with its descriptor and [`packets`] yields the framed packets as
+//! they are stored, for a decoder layer to interpret.
 
 #[cfg(test)]
 mod tests;
@@ -483,6 +485,193 @@ pub fn parse(bytes: &[u8], limits: &Limits) -> Result<Report, Error> {
         });
     }
     Ok(report)
+}
+
+/// One descriptor as [`streams`] reads it: codec byte, rate, declared value,
+/// and the page geometry of a `0x48` entry.
+type DescriptorRef = (u8, u16, u32, Option<(u32, u32)>);
+
+/// One stream record paired with the descriptor that describes it.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamRef<'a> {
+    /// Position in record order, which is the stream's identity in the file.
+    pub index: usize,
+    pub codec: u8,
+    pub rate: u16,
+    /// The descriptor's declared value. Its unit is not established here.
+    pub declared: u32,
+    /// Page geometry for a `0x48` descriptor.
+    pub pages: Option<(u32, u32)>,
+    /// The `0x55` record body.
+    pub data: &'a [u8],
+}
+
+/// Pairs every `0x55` stream record with its descriptor, in record order.
+///
+/// The pairing rule is the one [`parse`] uses: a descriptor may precede the
+/// stream it describes, so the two runs are zipped rather than matched by
+/// offset.
+pub fn streams(bytes: &[u8]) -> Result<Vec<StreamRef<'_>>, Error> {
+    if !is_adat(bytes) {
+        return Err(Error::NotAdat);
+    }
+    let flags = le_u32(bytes, 4).ok_or_else(|| invalid("the header is truncated"))?;
+    let version = (flags & 0xFFFF) as u16;
+    let variant = (flags >> 16) as u16;
+    let streams = le_u32(bytes, 8).ok_or_else(|| invalid("the header is truncated"))?;
+    let data_offset = le_u32(bytes, 0x0C).ok_or_else(|| invalid("the header is truncated"))?;
+    if version != 1 {
+        return Err(invalid(format!(
+            "version {version} is not the observed version 1"
+        )));
+    }
+    if streams == 0 {
+        return Err(invalid("the header declares no streams"));
+    }
+    if data_offset as usize > bytes.len() || data_offset < HEADER_LEN as u32 {
+        return Err(invalid(format!(
+            "the data offset {data_offset:#x} is outside the payload"
+        )));
+    }
+    let record_start = record_start(variant, streams, bytes)?;
+    if record_start > data_offset as u64 {
+        return Err(invalid(format!(
+            "the record run would start at {record_start:#x}, after the data offset {data_offset:#x}"
+        )));
+    }
+    let run = data_offset as u64 - record_start;
+    if !run.is_multiple_of(RECORD_LEN) {
+        return Err(invalid(format!(
+            "the record run is {run} bytes, not a whole number of records"
+        )));
+    }
+    let record_count = run / RECORD_LEN;
+
+    let mut descriptors: Vec<DescriptorRef> = Vec::new();
+    let mut bodies: Vec<&[u8]> = Vec::new();
+    for ix in 0..record_count as usize {
+        let at = record_start as usize + ix * RECORD_LEN as usize;
+        let word = le_u64(bytes, at).ok_or_else(|| invalid("a chunk record is truncated"))?;
+        let (kind, size, offset) = split_record(word);
+        if size == 0 {
+            return Err(invalid(format!("chunk record {ix} declares size 0")));
+        }
+        if offset < data_offset || (offset as u64) + u64::from(size) > bytes.len() as u64 {
+            return Err(invalid(format!(
+                "chunk record {ix} spans {offset:#x}..{:#x}, outside the data area",
+                u64::from(offset) + u64::from(size)
+            )));
+        }
+        let record = &bytes[offset as usize..(offset + size) as usize];
+        match kind {
+            TYPE_PHRASE => match phrase(offset, size, record) {
+                Some(phrase) => {
+                    descriptors.push((phrase.codec, phrase.rate, phrase.declared, None));
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "the 0x76 record at {offset:#x} is shorter than 32 bytes"
+                    )));
+                }
+            },
+            TYPE_PAGE => match page(offset, size, record) {
+                Some(page) => {
+                    for entry in &page.entries {
+                        descriptors.push((
+                            entry.codec,
+                            entry.rate,
+                            entry.decoded,
+                            Some((page.pages, page.stride)),
+                        ));
+                    }
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "the 0x48 record at {offset:#x} does not match its sub-stream count"
+                    )));
+                }
+            },
+            TYPE_STREAM => bodies.push(record),
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(bodies.len().min(descriptors.len()));
+    for (index, (data, (codec, rate, declared, pages))) in
+        bodies.iter().zip(descriptors.iter()).enumerate()
+    {
+        out.push(StreamRef {
+            index,
+            codec: *codec,
+            rate: *rate,
+            declared: *declared,
+            pages: *pages,
+            data,
+        });
+    }
+    Ok(out)
+}
+
+/// Yields the packets of one `0x0B` stream record in stored order.
+///
+/// Blocks the framing walk does not classify as data contribute no packets:
+/// an all-zero block, a `0xFF` sentinel block, and a block whose packet run
+/// crosses its own end are skipped. A `0x02` or unclassified stream yields
+/// nothing; the caller decides what that means.
+pub fn packets<'a>(stream: &StreamRef<'a>) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    if stream.codec != CODEC_FRAMED {
+        return out;
+    }
+    match stream.pages {
+        Some((pages, stride)) => {
+            if stride == 0 || !(stride as usize).is_multiple_of(BLOCK_LEN) {
+                return out;
+            }
+            for page in 0..pages as usize {
+                let start = page * stride as usize;
+                if start >= stream.data.len() {
+                    break;
+                }
+                let end = (start + stride as usize).min(stream.data.len());
+                block_packets(&stream.data[start..end], &mut out);
+            }
+        }
+        None => block_packets(stream.data, &mut out),
+    }
+    out
+}
+
+fn block_packets<'a>(bytes: &'a [u8], out: &mut Vec<&'a [u8]>) {
+    for block in bytes.chunks(BLOCK_LEN) {
+        if block.len() >= 4 && block[..4] == [0xFF; 4] {
+            continue;
+        }
+        if block.iter().all(|&byte| byte == 0) {
+            continue;
+        }
+        let start = out.len();
+        let mut pos = 0usize;
+        let mut complete = false;
+        while pos < block.len() {
+            if pos + 2 > block.len() {
+                break;
+            }
+            let len = usize::from(u16::from_le_bytes([block[pos], block[pos + 1]]));
+            if len == 0 {
+                complete = true;
+                break;
+            }
+            let end = pos + 2 + len;
+            if end > block.len() {
+                break;
+            }
+            out.push(&block[pos + 2..end]);
+            pos = end;
+        }
+        if !complete && pos != block.len() {
+            out.truncate(start);
+        }
+    }
 }
 
 /// One stream descriptor, read from a `0x76` record or a `0x48` entry.

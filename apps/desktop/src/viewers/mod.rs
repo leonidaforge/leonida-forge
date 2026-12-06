@@ -9,6 +9,7 @@ mod dictionary;
 pub(crate) mod fixtures;
 mod image;
 pub mod media;
+pub mod media_audio;
 pub mod metadata;
 mod model;
 mod playback_panel;

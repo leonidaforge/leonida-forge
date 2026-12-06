@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 chrono.workspace = true
+cpal.workspace = true
 env_logger.workspace = true
 flate2.workspace = true
 futures.workspace = true
@@ -24,6 +25,7 @@ jpeg-decoder.workspace = true
 lforge-animation.workspace = true
 lforge-binary.workspace = true
 lforge-core.workspace = true
+lforge-media.workspace = true
 lforge-model.workspace = true
 lforge-renderer.workspace = true
 lforge-rage9.workspace = true

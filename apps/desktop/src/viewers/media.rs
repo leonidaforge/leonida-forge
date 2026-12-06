@@ -1,10 +1,12 @@
-//! Media information for BK2 video and ADAT/AWC audio entries.
+//! Media windows: an audio player for ADAT banks and structure information for
+//! every recognised media container.
 //!
-//! The view reports only what `lforge_core::inspect` establishes from the
-//! structure. No frame or sample is decoded: video and audio playback are
-//! stated as unsupported, and opaque fields stay hexadecimal and are labelled
-//! unknown. The payload is read on a background thread, bounded and
-//! cancellable; closing the window cancels it.
+//! The container is read by `lforge_core::inspect`; an ADAT bank also goes to
+//! `lforge-media`, which names the codec and decodes it on the player's worker.
+//! Opaque fields stay hexadecimal and are labelled unknown, and a container
+//! whose codec this build does not decode says so instead of pretending to play.
+//! The payload is read on a background thread, bounded and cancellable; closing
+//! the window cancels it and stops the device.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -14,7 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gpui::{Context, Entity, Render, Task, Window, div, prelude::*, px, rgb};
 use lforge_core::inspect::{self, Options, Report, Summary};
 use lforge_core::resource::ResourcePath;
+use lforge_media::Bank;
 
+use super::media_audio::AudioPlayer;
 use crate::explorer::Explorer;
 use crate::files::core_access::CoreAccess;
 use crate::files::{self, Access};
@@ -27,7 +31,11 @@ const MAX_MEDIA_BYTES: u64 = 1024 * 1024 * 1024;
 
 enum State {
     Loading,
-    Ready(Box<Report>),
+    Ready {
+        report: Box<Report>,
+        audio: Option<Entity<AudioPlayer>>,
+        note: Option<String>,
+    },
     Failed(String),
 }
 
@@ -69,27 +77,65 @@ impl MediaViewer {
                         let cancel = cancel.clone();
                         let (root_file, resource) = (root_file.clone(), resource.clone());
                         async move {
-                            let bytes =
-                                core.read(&root_file, &resource, MAX_MEDIA_BYTES, &cancel)?;
+                            let bytes = core
+                                .read(&root_file, &resource, MAX_MEDIA_BYTES, &cancel)
+                                .map_err(|err| err.to_string())?;
                             let len = bytes.len() as u64;
-                            inspect::inspect(
-                                &mut Cursor::new(bytes),
+                            let report = inspect::inspect(
+                                &mut Cursor::new(bytes.as_slice()),
                                 len,
                                 &Options::default(),
                                 &cancel,
                             )
-                            .map_err(crate::files::core_access::SaveError::Archive)
+                            .map_err(|err| err.to_string())?;
+                            let bank = if report.format.map(|format| format.id) == Some("adat") {
+                                Some(Bank::open(&bytes).map_err(|err| err.to_string()))
+                            } else {
+                                None
+                            };
+                            Ok::<_, String>((Arc::new(bytes), report, bank))
                         }
                     })
                     .await;
                 this.update(cx, |this, cx| {
                     this.state = match result {
-                        Ok(report) => State::Ready(Box::new(report)),
+                        Ok((bytes, report, bank)) => {
+                            let (audio, note) = match bank {
+                                None => (None, None),
+                                Some(Ok(bank)) => {
+                                    match bank
+                                        .streams()
+                                        .iter()
+                                        .position(|stream| stream.playable())
+                                    {
+                                        Some(first) => {
+                                            let player = cx.new(|cx| {
+                                                AudioPlayer::new(bytes, bank, first, cx)
+                                            });
+                                            (Some(player), None)
+                                        }
+                                        None => (
+                                            None,
+                                            Some(
+                                                "No stream in this container uses a codec this build decodes."
+                                                    .to_string(),
+                                            ),
+                                        ),
+                                    }
+                                }
+                                Some(Err(reason)) => (None, Some(reason)),
+                            };
+                            State::Ready {
+                                report: Box::new(report),
+                                audio,
+                                note,
+                            }
+                        }
                         Err(err) => {
                             if cancel.load(Ordering::Relaxed) {
                                 State::Failed("Reading the entry was cancelled.".to_string())
                             } else {
-                                State::Failed(err.to_string())
+                                State::Failed(err)
                             }
                         }
                     };
@@ -328,7 +374,11 @@ impl Render for MediaViewer {
                 .text_color(rgb(theme::ERROR))
                 .child(message.clone())
                 .into_any_element(),
-            State::Ready(report) => {
+            State::Ready {
+                report,
+                audio,
+                note,
+            } => {
                 let (rows, playback) = match &report.summary {
                     Some(Summary::Kb2 {
                         variant,
@@ -341,8 +391,9 @@ impl Render for MediaViewer {
                         let _ = (variant, frames, width, height, tracks, issues);
                         (
                             kb2_rows(report),
-                            "Video playback is not supported for this file. Audio playback is not \
-                             supported for this stream.",
+                            "Video playback is not supported for this file. The Bink 2 video \
+                             decoder is not available in this build."
+                                .to_string(),
                         )
                     }
                     Some(Summary::Adat {
@@ -363,10 +414,14 @@ impl Render for MediaViewer {
                             violations,
                             framing_checked,
                         );
-                        (
-                            adat_rows(report),
-                            "Audio playback is not supported for this stream.",
-                        )
+                        let playback = match (audio.is_some(), note) {
+                            (true, _) => "Audio plays through the default output device. Opaque \
+                                           descriptor values are reported, not interpreted."
+                                .to_string(),
+                            (false, Some(note)) => note.clone(),
+                            (false, None) => "No stream in this container is playable.".to_string(),
+                        };
+                        (adat_rows(report), playback)
                     }
                     _ => (
                         vec![(
@@ -376,26 +431,65 @@ impl Render for MediaViewer {
                                 .map(|format| format.name.to_string())
                                 .unwrap_or_else(|| "unrecognised".to_string()),
                         )],
-                        "Playback is not supported for this file.",
+                        "Playback is not supported for this file.".to_string(),
                     ),
                 };
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(
-                        rows.into_iter()
-                            .map(|(label, value)| self.property(label, value)),
-                    )
-                    .child(
+                match audio {
+                    Some(player) => {
+                        // The player already names the stream's codec, rate,
+                        // channel count and packet count, so only the container
+                        // facts the player does not show stay visible.
+                        let compact = ["Variant", "Data blocks", "Packet framing"]
+                            .iter()
+                            .filter_map(|label| {
+                                rows.iter()
+                                    .find(|(key, _)| key == label)
+                                    .map(|(key, value)| format!("{key} {value}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" · ");
                         div()
-                            .mt_4()
-                            .p_2()
-                            .rounded_md()
-                            .bg(rgb(theme::SURFACE))
-                            .text_color(rgb(theme::TEXT_MUTED))
-                            .child(playback),
-                    )
-                    .into_any_element()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .gap_2()
+                            .child(div().flex().flex_1().min_h(px(0.)).child(player.clone()))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_MUTED))
+                                    .child(compact),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_DISABLED))
+                                    .child(playback),
+                            )
+                            .into_any_element()
+                    }
+                    None => div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(
+                            rows.into_iter()
+                                .map(|(label, value)| self.property(label, value)),
+                        )
+                        .child(
+                            div()
+                                .mt_2()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(theme::SURFACE))
+                                .text_color(rgb(theme::TEXT_MUTED))
+                                .child(playback),
+                        )
+                        .into_any_element(),
+                }
             }
         };
         div()
