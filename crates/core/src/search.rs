@@ -439,7 +439,11 @@ struct Sweep<'a, 'b> {
 
 /// Reads every root archive on this thread, handing each result to the sink
 /// before the next one is read.
-fn sweep_in_order(sweep: &Sweep<'_, '_>, sink: &mut dyn FnMut(Event) -> Flow, summary: &mut Summary) {
+fn sweep_in_order(
+    sweep: &Sweep<'_, '_>,
+    sink: &mut dyn FnMut(Event) -> Flow,
+    summary: &mut Summary,
+) {
     let archives = sweep.archives;
     for (index, file) in archives.iter().enumerate() {
         if sweep.cancel.load(Ordering::Relaxed) {

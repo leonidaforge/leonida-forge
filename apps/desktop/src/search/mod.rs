@@ -199,6 +199,17 @@ impl SearchWindow {
                                 archives_done: done,
                                 total,
                             } => {
+                                // Rows come in batches, and a query with few
+                                // matches would show none until the run ends. A
+                                // root boundary is a natural place to hand over
+                                // what has accumulated.
+                                if !batch.is_empty() {
+                                    let rows =
+                                        std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
+                                    if sender.send(Message::Rows(rows)).is_err() {
+                                        return Flow::Stop;
+                                    }
+                                }
                                 let _ = sender.send(Message::Progress { done, total });
                             }
                             Event::ArchiveStarted { .. } => {}
@@ -701,7 +712,7 @@ fn running_text(live: &ActivitySnapshot, skipped: usize) -> String {
     );
     let reading = live.roots_started.saturating_sub(live.roots_done);
     if reading > 1 {
-        text.push_str(&format!(" · {reading} reading"));
+        text.push_str(&format!(" · {reading} in flight"));
     }
     if skipped > 0 {
         text.push_str(&format!(" · {skipped} skipped"));
@@ -780,7 +791,7 @@ mod tests {
         let text = running_text(&live, 0);
         assert_eq!(
             text,
-            "Scanning 0 of 22 roots · 431 archives opened · 2 matches · 3 reading · 0xCCC9D2997C8D6F95.rpf"
+            "Scanning 0 of 22 roots · 431 archives opened · 2 matches · 3 in flight · 0xCCC9D2997C8D6F95.rpf"
         );
     }
 
