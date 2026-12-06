@@ -11,6 +11,8 @@ pub enum Codec {
     Rgba8,
     /// Two bytes per texel, IEEE 754 binary16.
     R16Float,
+    /// One linear byte per texel, an 8-bit single channel.
+    A8,
     /// 8 bytes per 4 x 4 block, BC1.
     Bc1,
     /// 16 bytes per 4 x 4 block, BC3.
@@ -30,6 +32,7 @@ impl Codec {
         let height = u64::from(height.max(1));
         match self {
             Codec::Rgba8 => width * height * 4,
+            Codec::A8 => width * height,
             Codec::R16Float => width * height * 2,
             Codec::Bc1 | Codec::Bc4 => width.div_ceil(4) * height.div_ceil(4) * 8,
             Codec::Bc3 | Codec::Bc5 | Codec::Bc7 => width.div_ceil(4) * height.div_ceil(4) * 16,
@@ -77,6 +80,13 @@ pub fn pixel_format(id: u8) -> PixelFormat {
             codec: Some(Codec::R16Float),
             srgb: false,
             detail: "candidate reading: one binary16 value per texel, clamped to [0, 1]; no simple-2D sample confirms it",
+        },
+        65 => PixelFormat {
+            id,
+            name: "A8_UNORM",
+            codec: Some(Codec::A8),
+            srgb: false,
+            detail: "one linear byte per texel, the DXGI A8_UNORM format; sampled levels stay linear when the tile-mode field is non-zero",
         },
         71 => PixelFormat {
             id,
@@ -153,6 +163,7 @@ mod tests {
         assert_eq!(Codec::Rgba8.level_len(2, 2), 16);
         assert_eq!(Codec::Rgba8.level_len(17, 5), 340);
         assert_eq!(Codec::R16Float.level_len(2, 2), 8);
+        assert_eq!(Codec::A8.level_len(2, 2), 4);
         assert_eq!(Codec::Bc1.level_len(4, 4), 8);
         assert_eq!(Codec::Bc1.level_len(5, 1), 16);
         assert_eq!(Codec::Bc3.level_len(8, 8), 64);
@@ -163,7 +174,7 @@ mod tests {
 
     #[test]
     fn only_observed_formats_are_decodable() {
-        for id in [28, 29, 54, 71, 72, 77, 78, 80, 83, 98, 99] {
+        for id in [28, 29, 54, 65, 71, 72, 77, 78, 80, 83, 98, 99] {
             assert!(pixel_format(id).is_supported(), "{id}");
         }
         for id in [10, 87, 95, 255] {

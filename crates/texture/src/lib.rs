@@ -415,17 +415,22 @@ impl Store {
                 bytes.len()
             )));
         }
-        let swizzle = rds5_swizzle(info.tile_mode).ok_or_else(|| {
-            Error::Unsupported(format!("tile mode {} is not decoded", info.tile_mode))
-        })?;
-        let swizzled = true;
-        let data = swizzle::deswizzle(
-            swizzle,
-            &bytes[..len as usize],
-            level_info.width,
-            level_info.height,
-            codec,
-        )?;
+        let linear = codec == Codec::A8;
+        let swizzled = !linear;
+        let data = if linear {
+            bytes[..len as usize].to_vec()
+        } else {
+            let swizzle = rds5_swizzle(info.tile_mode).ok_or_else(|| {
+                Error::Unsupported(format!("tile mode {} is not decoded", info.tile_mode))
+            })?;
+            swizzle::deswizzle(
+                swizzle,
+                &bytes[..len as usize],
+                level_info.width,
+                level_info.height,
+                codec,
+            )?
+        };
         Ok(SourceLevel {
             width: level_info.width,
             height: level_info.height,
@@ -468,6 +473,9 @@ fn info(entry: &rds5::Entry, key: u64, range: Result<DescriptorRange, rds5::Erro
         Err(err) => (0, Some(err.to_string())),
     };
     let level0_len = format.codec.filter(|_| encoded_len > 0).map(|codec| {
+        if codec == Codec::A8 {
+            return codec.level_len(entry.width(), entry.height());
+        }
         let swizzle = rds5_swizzle(entry.tile_mode());
         match swizzle {
             // A tiled allocation stores whole tiles; level 0 is the padded
@@ -530,10 +538,19 @@ fn classify(
             Vec::new(),
         );
     }
-    if rds5_swizzle(entry.tile_mode()).is_none() {
+    if format.codec != Some(Codec::A8) && rds5_swizzle(entry.tile_mode()).is_none() {
         return (
             Status::Unsupported(format!(
                 "tile mode {} has no established layout",
+                entry.tile_mode()
+            )),
+            Vec::new(),
+        );
+    }
+    if format.codec == Some(Codec::A8) && entry.tile_mode() > 3 {
+        return (
+            Status::Unsupported(format!(
+                "tile mode {} is not observed for the single-channel format",
                 entry.tile_mode()
             )),
             Vec::new(),

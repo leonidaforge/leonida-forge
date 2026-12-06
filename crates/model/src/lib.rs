@@ -110,6 +110,7 @@ fn texture_from_source(level: SourceLevel, source: String) -> Result<Texture, St
     let format = match (level.codec(), level.format.srgb) {
         (Some(Codec::Rgba8), false) => TextureFormat::Rgba8Unorm,
         (Some(Codec::Rgba8), true) => TextureFormat::Rgba8UnormSrgb,
+        (Some(Codec::A8), _) => TextureFormat::R8Unorm,
         (Some(Codec::R16Float), _) => TextureFormat::R16Float,
         (Some(Codec::Bc1), false) => TextureFormat::Bc1Unorm,
         (Some(Codec::Bc1), true) => TextureFormat::Bc1UnormSrgb,

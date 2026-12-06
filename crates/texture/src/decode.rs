@@ -10,6 +10,7 @@ pub(crate) fn decode(codec: Codec, data: &[u8], width: u32, height: u32) -> Resu
     }
     match codec {
         Codec::Rgba8 => linear_rgba8(data, width, height),
+        Codec::A8 => a8(data, width, height),
         Codec::R16Float => r16_float(data, width, height),
         Codec::Bc1 => compressed(data, width, height, 8, bc1_block),
         Codec::Bc3 => compressed(data, width, height, 16, bc3_block),
@@ -52,6 +53,21 @@ fn linear_rgba8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> 
     check(data, need)?;
     let len = usize::try_from(need).map_err(|_| Error::Invalid("the size overflows".into()))?;
     Ok(data[..len].to_vec())
+}
+
+fn a8(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
+    let need = Codec::A8.level_len(width, height);
+    check(data, need)?;
+    let pixels = width as usize * height as usize;
+    let mut out = rgba_buffer(width, height)?;
+    for i in 0..pixels {
+        let value = data[i];
+        out[i * 4] = value;
+        out[i * 4 + 1] = value;
+        out[i * 4 + 2] = value;
+        out[i * 4 + 3] = 255;
+    }
+    Ok(out)
 }
 
 fn r16_float(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {

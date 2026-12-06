@@ -51,6 +51,22 @@ const ORDER_4: &[(Axis, u8)] = &[
     (Axis::X, 4),
 ];
 
+/// One-byte elements in a 4 KiB tile: 64 x 64 texels, twelve local bits.
+const ORDER_1: &[(Axis, u8)] = &[
+    (Axis::Y, 0),
+    (Axis::Y, 1),
+    (Axis::Y, 2),
+    (Axis::X, 1),
+    (Axis::X, 0),
+    (Axis::X, 2),
+    (Axis::Y, 3),
+    (Axis::X, 3),
+    (Axis::X, 4),
+    (Axis::Y, 4),
+    (Axis::X, 5),
+    (Axis::Y, 5),
+];
+
 const ORDER_2: &[(Axis, u8)] = &[
     (Axis::X, 0),
     (Axis::X, 1),
@@ -113,6 +129,28 @@ const D64K_4: &[(Axis, u8)] = &[
     (Axis::X, 6),
 ];
 
+/// The 64 KiB single-byte order extends the four-KiB pattern to 256 x 256
+/// texels. No simple-2D sample with this layout was checked, so the order is
+/// Probable.
+const D64K_1: &[(Axis, u8)] = &[
+    (Axis::Y, 0),
+    (Axis::Y, 1),
+    (Axis::Y, 2),
+    (Axis::X, 1),
+    (Axis::X, 0),
+    (Axis::X, 2),
+    (Axis::Y, 3),
+    (Axis::X, 3),
+    (Axis::X, 4),
+    (Axis::Y, 4),
+    (Axis::X, 5),
+    (Axis::Y, 5),
+    (Axis::X, 6),
+    (Axis::Y, 6),
+    (Axis::X, 7),
+    (Axis::Y, 7),
+];
+
 const D64K_2: &[(Axis, u8)] = &[
     (Axis::X, 0),
     (Axis::X, 1),
@@ -144,10 +182,12 @@ pub(crate) enum Swizzle {
 fn geometry(swizzle: Swizzle, codec: Codec) -> (usize, usize, usize, &'static [(Axis, u8)]) {
     match (swizzle, codec) {
         (Swizzle::S4k, Codec::Rgba8) => (32, 32, 4, ORDER_4),
+        (Swizzle::S4k, Codec::A8) => (64, 64, 1, ORDER_1),
         (Swizzle::S4k, Codec::R16Float) => (64, 32, 2, ORDER_2),
         (Swizzle::S4k, Codec::Bc1 | Codec::Bc4) => (32, 16, 8, ORDER_8),
         (Swizzle::S4k, Codec::Bc3 | Codec::Bc5 | Codec::Bc7) => (16, 16, 16, ORDER_16),
         (Swizzle::D64k, Codec::Rgba8) => (128, 128, 4, D64K_4),
+        (Swizzle::D64k, Codec::A8) => (256, 256, 1, D64K_1),
         (Swizzle::D64k, Codec::R16Float) => (256, 128, 2, D64K_2),
         (Swizzle::D64k, Codec::Bc1 | Codec::Bc4) => (128, 64, 8, D64K_8),
         (Swizzle::D64k, Codec::Bc3 | Codec::Bc5 | Codec::Bc7) => (64, 64, 16, D64K_16),
@@ -160,7 +200,7 @@ fn element_grid(codec: Codec, width: u32, height: u32) -> (usize, usize) {
         usize::try_from(height).unwrap_or(0),
     );
     match codec {
-        Codec::Rgba8 | Codec::R16Float => (w, h),
+        Codec::Rgba8 | Codec::A8 | Codec::R16Float => (w, h),
         Codec::Bc1 | Codec::Bc3 | Codec::Bc4 | Codec::Bc5 | Codec::Bc7 => {
             (w.div_ceil(4), h.div_ceil(4))
         }
@@ -293,6 +333,7 @@ mod tests {
         for swizzle in [Swizzle::S4k, Swizzle::D64k] {
             for codec in [
                 Codec::Rgba8,
+                Codec::A8,
                 Codec::R16Float,
                 Codec::Bc1,
                 Codec::Bc3,
@@ -367,6 +408,7 @@ mod tests {
                 (Codec::Bc3, 5, 9),
                 (Codec::Bc5, 65, 33),
                 (Codec::Rgba8, 40, 36),
+                (Codec::A8, 70, 40),
                 (Codec::R16Float, 70, 40),
             ] {
                 let len = codec.level_len(width, height) as usize;

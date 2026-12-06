@@ -190,6 +190,73 @@ fn r16_float_clamps_to_the_preview_range() {
 }
 
 #[test]
+fn a8_levels_are_read_as_one_linear_channel() {
+    // One 64 x 64 page holds exactly one linear one-byte level.
+    let data: Vec<u8> = (0..64u32 * 64).map(|i| (i % 251) as u8).collect();
+    let bytes = build(std::slice::from_ref(&data), &[entry(64, 64, 65, 2, 1)]);
+    let store = open(&bytes);
+    let texture = &store.textures()[0];
+    assert_eq!(texture.format.name, "A8_UNORM");
+    assert_eq!(texture.level0_len, Some(64 * 64));
+    let image = store.decode(0, 0, &AtomicBool::new(false)).unwrap();
+    let pixel = |x: usize, y: usize| {
+        let at = (y * 64 + x) * 4;
+        image.rgba[at..at + 4].to_vec()
+    };
+    assert_eq!(pixel(0, 0), vec![0, 0, 0, 255]);
+    assert_eq!(pixel(3, 0), vec![3, 3, 3, 255]);
+    assert_eq!(pixel(0, 1), vec![64, 64, 64, 255]);
+    assert_eq!(pixel(63, 63), vec![79, 79, 79, 255]);
+}
+
+#[test]
+#[ignore = "requires GTA6_ROOT and the installed texture stores"]
+fn a_native_format_65_level_reads_as_a_linear_image() {
+    let Some(root) = std::env::var_os("GTA6_ROOT").map(std::path::PathBuf::from) else {
+        eprintln!("GTA6_ROOT is not set; native format 65 check skipped");
+        return;
+    };
+    let path = root
+        .join("data")
+        .join("ttdb")
+        .join("terrain")
+        .join("ttdb_terrain_2_7.ttpf");
+    let file = std::fs::File::open(&path).expect("terrain store");
+    let store = Store::open(Source::from_file(file).expect("source")).expect("store");
+    let (index, texture) = store
+        .textures()
+        .iter()
+        .enumerate()
+        .filter(|(_, texture)| texture.format.id == 65)
+        .max_by_key(|(_, texture)| u64::from(texture.width) * u64::from(texture.height))
+        .map(|(index, texture)| (index as u32, texture.clone()))
+        .expect("a format 65 descriptor");
+    assert_eq!((texture.width, texture.height), (1024, 512));
+    assert_eq!(texture.level0_len, Some(1024 * 512));
+    let cancel = AtomicBool::new(false);
+    let level = store.level(index, 0, &cancel).expect("level");
+    assert!(!level.swizzled, "a one-byte level must not be reordered");
+    assert_eq!(level.data.len(), 1024 * 512);
+    let image = level.decode().expect("decode");
+    let distinct = image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| pixel[0])
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    assert!(distinct > 32, "only {distinct} distinct values");
+    let hash = image
+        .rgba
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    assert_eq!(hash, 0x6fd1_abb3_67ad_2ddf, "decoded image changed");
+}
+
+#[test]
 fn r16_float_maps_non_finite_and_negative_values_to_zero() {
     let mut data = Vec::new();
     for value in [-1.0f32, f32::NAN, f32::INFINITY, 0.25] {
@@ -554,6 +621,7 @@ fn tile_zero_64k_corpus_census() {
 fn d64k_total(width: u32, height: u32, codec: super::Codec, mip_field: u8) -> Option<u64> {
     let (tw, th, bpe): (u32, u32, u32) = match codec {
         super::Codec::Rgba8 => (128, 128, 4),
+        super::Codec::A8 => (256, 256, 1),
         super::Codec::R16Float => (256, 128, 2),
         super::Codec::Bc1 | super::Codec::Bc4 => (128, 64, 8),
         super::Codec::Bc3 | super::Codec::Bc5 | super::Codec::Bc7 => (64, 64, 16),
@@ -568,7 +636,7 @@ fn d64k_total(width: u32, height: u32, codec: super::Codec, mip_field: u8) -> Op
             let w = (width >> mip).max(1);
             let h = (height >> mip).max(1);
             match codec {
-                super::Codec::Rgba8 | super::Codec::R16Float => (w, h),
+                super::Codec::Rgba8 | super::Codec::A8 | super::Codec::R16Float => (w, h),
                 _ => (w.div_ceil(4), h.div_ceil(4)),
             }
         })
