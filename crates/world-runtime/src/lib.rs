@@ -422,6 +422,11 @@ impl DictionaryCatalog {
         executable: &Path,
         cancel: &AtomicBool,
     ) -> Result<Option<Self>, String> {
+        // World texture dictionaries live in `textures.rpf`. The type-5 rows
+        // in `data.rpf` are scaleform UI dictionaries; indexing them would put
+        // unrelated names in the same 32-bit hash namespace and cost a full
+        // nested-archive traversal, so they are deliberately outside this
+        // declared search.
         let root = game_root.join("textures.rpf");
         if !root.is_file() {
             return Ok(None);
@@ -435,6 +440,8 @@ impl DictionaryCatalog {
             slots: Vec::new(),
             by_hash: HashMap::new(),
         };
+        let mut visited = HashSet::new();
+        visited.insert(archive.path.display());
         walk_dictionaries(
             Arc::new(archive),
             &tables,
@@ -442,6 +449,7 @@ impl DictionaryCatalog {
             0,
             cancel,
             &mut catalog,
+            &mut visited,
         )?;
         Ok(Some(catalog))
     }
@@ -475,33 +483,22 @@ fn walk_dictionaries(
     depth: u32,
     cancel: &AtomicBool,
     catalog: &mut DictionaryCatalog,
+    visited: &mut HashSet<String>,
 ) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }
     for entry in archive.entries(tables) {
         if entry.type_id == Some(5) {
-            let split = match archive.resource_split(&entry, cancel) {
+            let (split, bytes) = match archive.resource_split_bytes(&entry, cancel) {
                 Ok(split) => split,
                 Err(error) => {
                     log::warn!("skipping texture dictionary {}: {error}", entry.display());
                     continue;
                 }
             };
-            let mut bytes = Vec::new();
-            if let Err(error) = archive.write_entry(&entry, &mut bytes, u64::MAX, cancel) {
-                log::warn!("skipping texture dictionary {}: {error}", entry.display());
-                continue;
-            }
             let system_len = usize::try_from(split.system_len)
                 .map_err(|_| "the dictionary system segment is not addressable".to_string())?;
-            if system_len > bytes.len() {
-                log::warn!(
-                    "skipping texture dictionary {}: decoded payload is shorter than its system segment",
-                    entry.display()
-                );
-                continue;
-            }
             let hashes =
                 match lforge_core::dictionary::hashes(&bytes[..system_len], split.graphics_len) {
                     Ok(hashes) => hashes,
@@ -527,6 +524,10 @@ fn walk_dictionaries(
                     .push((slot, texture));
             }
         } else if entry.is_archive_type() && depth < 8 {
+            let child_path = archive.entry_path(&entry).display();
+            if !visited.insert(child_path.clone()) {
+                continue;
+            }
             let options = AccessOptions {
                 executable: Some(executable),
                 executable_error: None,
@@ -541,6 +542,7 @@ fn walk_dictionaries(
                         depth + 1,
                         cancel,
                         catalog,
+                        visited,
                     )?;
                 }
                 Err(error) => {
@@ -556,6 +558,10 @@ fn walk_dictionaries(
 }
 
 impl Stores<'_> {
+    /// Resolves a reference whose 64-bit store key is absent. The 32-bit hash
+    /// is only unique inside one dictionary, so more than one hit is reported
+    /// as ambiguous rather than resolved by preference. A `None` hash is a
+    /// missing reference, not a licence to guess one.
     fn resolve_dictionary(&self, reference: &model::TextureReference) -> model::TextureResolution {
         let Some(hash) = reference.hash32 else {
             self.usage.missing.fetch_add(1, Ordering::Relaxed);
@@ -566,6 +572,16 @@ impl Stores<'_> {
             return model::TextureResolution::Missing;
         };
         let hits = catalog.find(hash);
+        if std::env::var_os("LFORGE_TEXTURE_TRACE").is_some() {
+            let candidates = hits
+                .iter()
+                .map(|(slot, texture)| format!("{}#{texture}", catalog.slots[*slot as usize].path))
+                .collect::<Vec<_>>();
+            eprintln!(
+                "dictionary key=0x{:016X} hash=0x{hash:08X} hits={:?}",
+                reference.key64, candidates
+            );
+        }
         match hits {
             [] => {
                 self.usage.missing.fetch_add(1, Ordering::Relaxed);
@@ -676,14 +692,9 @@ impl TextureProvider for Stores<'_> {
                         })
                     }
                     Err(error) => {
-                        let dictionary_hits = reference.hash32.map_or(0, |hash| {
-                            self.dictionaries
-                                .as_ref()
-                                .map_or(0, |catalog| catalog.find(hash).len())
-                        });
-                        if dictionary_hits > 0 {
-                            return self.resolve_dictionary(reference);
-                        }
+                        // The global key stays authoritative. A 32-bit
+                        // dictionary hash is a different namespace, so a failed
+                        // global decode is not retried through the dictionaries.
                         self.usage.failed.fetch_add(1, Ordering::Relaxed);
                         model::TextureResolution::Failed(error.to_string())
                     }
@@ -1750,13 +1761,16 @@ mod tests {
         assert_eq!(loaded.counts.scene_vertices, 291_197);
         assert_eq!(loaded.counts.scene_triangles, 328_096);
         assert_eq!(loaded.counts.scene_materials, 330);
-        assert_eq!(loaded.counts.scene_textures, 909);
+        eprintln!("scene textures: {}", loaded.counts.scene_textures);
+        assert_eq!(loaded.counts.scene_textures, 899);
         let textures = loaded.textures.expect("texture accounting");
+        eprintln!("texture report: {textures:?}");
         assert_eq!(textures.lookups, 916);
-        assert!(textures.resolved >= 575, "resolved {}", textures.resolved);
-        assert!(textures.missing <= 8, "missing {}", textures.missing);
-        assert!(textures.failed <= 332, "failed {}", textures.failed);
-        assert!(textures.ambiguous <= 1, "ambiguous {}", textures.ambiguous);
+        assert_eq!(textures.resolved, 565);
+        assert_eq!(textures.unique, 277);
+        assert_eq!(textures.missing, 8);
+        assert_eq!(textures.failed, 343);
+        assert_eq!(textures.ambiguous, 0);
         assert!(!textures.limit_hit);
     }
 

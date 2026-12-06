@@ -1214,6 +1214,18 @@ impl Archive {
         entry: &ArchiveEntry,
         cancel: &AtomicBool,
     ) -> Result<rpf::resource::PageSplit, String> {
+        self.resource_split_bytes(entry, cancel)
+            .map(|(split, _)| split)
+    }
+
+    /// Splits the decoded payload and returns the bytes used for the split, so
+    /// a caller that also needs the system segment does not decode the entry a
+    /// second time.
+    pub fn resource_split_bytes(
+        &self,
+        entry: &ArchiveEntry,
+        cancel: &AtomicBool,
+    ) -> Result<(rpf::resource::PageSplit, Vec<u8>), String> {
         let row = entry
             .row
             .ok_or_else(|| format!("{} has no native row", entry.display()))?;
@@ -1226,13 +1238,14 @@ impl Archive {
         let mut bytes = Vec::new();
         self.write_entry(entry, &mut bytes, u64::MAX, cancel)?;
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        rpf::resource::page_split(
+        let split = rpf::resource::page_split(
             &mut cursor,
             bytes.len() as u64,
             &table,
             rpf::RESOURCE_SYSTEM_LIMIT,
         )
-        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))
+        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))?;
+        Ok((split, bytes))
     }
 
     /// Writes the decoded bytes of `entry` to `writer`, within an optional
