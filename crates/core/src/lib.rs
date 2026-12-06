@@ -9,6 +9,7 @@ pub mod export;
 pub mod inspect;
 pub mod metadata;
 pub mod odrp;
+pub mod output;
 pub mod pmap;
 pub mod pso;
 pub mod rbf0;
