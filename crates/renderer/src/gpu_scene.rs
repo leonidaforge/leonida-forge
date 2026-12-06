@@ -295,7 +295,10 @@ impl GpuScene {
 
         let mut materials = Vec::with_capacity(scene.materials.len().max(1));
         for material in &scene.materials {
-            let fallback_diffuse = if material.missing_texture {
+            // A missing auxiliary binding does not invalidate a resolved
+            // diffuse texture. The checker is the fallback only when no
+            // diffuse slot resolved at all.
+            let fallback_diffuse = if material.diffuse.is_none() {
                 &fallback.checker
             } else {
                 &fallback.white

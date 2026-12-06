@@ -444,6 +444,28 @@ fn a_missing_texture_uses_the_checker_fallback() {
 }
 
 #[test]
+fn a_missing_auxiliary_texture_keeps_the_resolved_diffuse() {
+    let _gpu = lforge_renderer::gpu_test_lock();
+    let Some(mut renderer) = renderer() else {
+        return;
+    };
+    let options = OffscreenOptions::new(64, 64);
+    let resolved = textured_scene();
+    let mut auxiliary_miss = textured_scene();
+    auxiliary_miss.materials[0].missing_texture = true;
+    let expected = renderer
+        .render_offscreen(&resolved, &options)
+        .expect("render");
+    let actual = renderer
+        .render_offscreen(&auxiliary_miss, &options)
+        .expect("render");
+    assert_eq!(
+        actual.pixels, expected.pixels,
+        "an auxiliary miss must not change a resolved material"
+    );
+}
+
+#[test]
 fn an_empty_scene_is_reported() {
     let _gpu = lforge_renderer::gpu_test_lock();
     let Some(renderer) = renderer() else {
