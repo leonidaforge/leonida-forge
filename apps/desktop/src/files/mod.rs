@@ -30,6 +30,7 @@ pub use executable::{Access, Executable};
 use std::sync::Arc;
 
 use lforge_binary::Source;
+use lforge_core::output::Protected;
 use lforge_core::resource::ResourcePath;
 use serde::{Deserialize, Serialize};
 
@@ -403,18 +404,19 @@ pub fn open_binary_with(path: &Path, access: &Access) -> io::Result<BinaryFile> 
 /// overwrite through the save dialog. Reuses the archive readers, so native,
 /// RPF9 and ZIP contents are decoded through their existing paths
 /// (see [`archive::export_to`]).
-/// [`export_with`] without an executable.
+/// [`export_with_guard`] without an executable.
 #[cfg(test)]
 pub fn export(source: &Path, dest: &Path, cancel: &AtomicBool) -> io::Result<u64> {
-    export_with(source, dest, &Access::none(), cancel)
+    export_with_guard(source, dest, &Access::none(), None, cancel)
 }
 
-/// [`export`] with the executable that may authenticate the stored table of
-/// contents the entry is listed from.
-pub fn export_with(
+/// [`export_with_guard`] with a protection check that runs again before the
+/// move, so a destination that became protected during the export is refused.
+pub fn export_with_guard(
     source: &Path,
     dest: &Path,
     access: &Access,
+    protect: Option<&Protected>,
     cancel: &AtomicBool,
 ) -> io::Result<u64> {
     let dir = match dest.parent() {
@@ -428,6 +430,9 @@ pub fn export_with(
         out.flush()?;
         written
     };
+    if let Some(protect) = protect {
+        protect.check(dest).map_err(io::Error::other)?;
+    }
     temp.persist(dest).map_err(|err| err.error)?;
     Ok(written)
 }

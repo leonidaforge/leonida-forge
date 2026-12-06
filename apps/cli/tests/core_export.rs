@@ -46,6 +46,7 @@ fn save(archive: &Archive, entry: &ArchiveEntry, dest: &Path) -> Vec<u8> {
         entry,
         dest,
         &ExportOptions::default(),
+        None,
         &|_| {},
         &cancel,
     )
@@ -149,6 +150,7 @@ fn cancelling_after_the_first_step_leaves_no_file() {
         &entries[0],
         &dest,
         &ExportOptions::default(),
+        None,
         &|bytes| {
             if bytes > 0 {
                 cancel.store(true, Ordering::Relaxed);
@@ -179,6 +181,7 @@ fn refusing_an_existing_destination_keeps_its_bytes() {
         &entries[0],
         &dest,
         &ExportOptions::default(),
+        None,
         &|_| {},
         &cancel,
     );
@@ -198,7 +201,16 @@ fn a_confirmed_replacement_rewrites_the_destination() {
         overwrite: Overwrite::Replace,
         raw: false,
     };
-    let bytes = save_entry(&archive, &entries[0], &dest, &options, &|_| {}, &cancel).unwrap();
+    let bytes = save_entry(
+        &archive,
+        &entries[0],
+        &dest,
+        &options,
+        None,
+        &|_| {},
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(bytes, 3);
     assert_eq!(std::fs::read(&dest).unwrap(), b"new");
 }
@@ -215,6 +227,15 @@ fn the_raw_representation_is_the_stored_bytes() {
         overwrite: Overwrite::Refuse,
         raw: true,
     };
-    save_entry(&archive, &entries[0], &dest, &options, &|_| {}, &cancel).unwrap();
+    save_entry(
+        &archive,
+        &entries[0],
+        &dest,
+        &options,
+        None,
+        &|_| {},
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), payload);
 }

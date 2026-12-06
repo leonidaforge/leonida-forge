@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::access::{Archive, ArchiveEntry};
+use crate::output::Protected;
 
 /// Decoded bytes copied per step.
 pub const BUFFER: usize = 64 * 1024;
@@ -77,34 +78,48 @@ impl std::error::Error for ExportError {}
 /// Saves `entry` from `archive` to `dest`.
 ///
 /// The payload is streamed into a temporary file in `dest`'s directory, which
-/// is removed on any early return. `progress` receives the bytes written so
-/// far and must not block. The returned value is the number of bytes written.
+/// is removed on any early return. `protect`, when given, is checked before the
+/// payload is read and again before the temporary file is moved into place, so
+/// a destination that became protected during a long export is still refused.
+/// `progress` receives the bytes written so far and must not block. The returned
+/// value is the number of bytes written.
 pub fn save_entry(
     archive: &Archive,
     entry: &ArchiveEntry,
     dest: &Path,
     options: &ExportOptions,
+    protect: Option<&Protected>,
     progress: &dyn Fn(u64),
     cancel: &AtomicBool,
 ) -> Result<u64, ExportError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(ExportError::Cancelled);
     }
+    if let Some(protect) = protect {
+        protect.check(dest).map_err(ExportError::Refused)?;
+    }
     let expected = if options.raw {
         None
     } else {
         entry.logical_size
     };
-    save_stream(dest, options.overwrite, expected, progress, |out| {
-        let result = if options.raw {
-            archive.write_raw_progress(entry, out, u64::MAX, progress, cancel)
-        } else {
-            archive
-                .write_entry_progress(entry, out, u64::MAX, progress, cancel)
-                .map(|content| content.bytes)
-        };
-        result.map_err(|reason| classify(dest, reason, cancel))
-    })
+    save_stream_guarded(
+        dest,
+        options.overwrite,
+        expected,
+        protect,
+        progress,
+        |out| {
+            let result = if options.raw {
+                archive.write_raw_progress(entry, out, u64::MAX, progress, cancel)
+            } else {
+                archive
+                    .write_entry_progress(entry, out, u64::MAX, progress, cancel)
+                    .map(|content| content.bytes)
+            };
+            result.map_err(|reason| classify(dest, reason, cancel))
+        },
+    )
 }
 
 /// Runs one producer into a temporary file beside `dest` and moves it into
@@ -117,6 +132,18 @@ pub fn save_stream(
     dest: &Path,
     overwrite: Overwrite,
     expected: Option<u64>,
+    progress: &dyn Fn(u64),
+    produce: impl FnOnce(&mut dyn Write) -> Result<u64, ExportError>,
+) -> Result<u64, ExportError> {
+    save_stream_guarded(dest, overwrite, expected, None, progress, produce)
+}
+
+/// [`save_stream`] with a protection check that runs again before the move.
+fn save_stream_guarded(
+    dest: &Path,
+    overwrite: Overwrite,
+    expected: Option<u64>,
+    protect: Option<&Protected>,
     progress: &dyn Fn(u64),
     produce: impl FnOnce(&mut dyn Write) -> Result<u64, ExportError>,
 ) -> Result<u64, ExportError> {
@@ -144,6 +171,9 @@ pub fn save_stream(
         && written != expected
     {
         return Err(ExportError::Incomplete { written, expected });
+    }
+    if let Some(protect) = protect {
+        protect.check(dest).map_err(ExportError::Refused)?;
     }
     progress(written);
     let persisted = match overwrite {
@@ -257,5 +287,32 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&dest).unwrap(), b"old");
         assert_eq!(contents(dir.path()), ["out.bin"]);
+    }
+
+    #[test]
+    fn a_protected_destination_is_refused_before_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = dir.path().join("installation");
+        std::fs::create_dir(&installation).unwrap();
+        let dest = installation.join("out.bin");
+        let protect = Protected::from_roots(vec![installation.clone()]);
+        let result = save_stream_guarded(
+            &dest,
+            Overwrite::Refuse,
+            None,
+            Some(&protect),
+            &no_progress,
+            |out| {
+                out.write_all(b"payload").unwrap();
+                Ok(7)
+            },
+        );
+        assert!(matches!(result, Err(ExportError::Refused(_))), "{result:?}");
+        assert!(!dest.exists());
+        assert!(
+            contents(&installation).is_empty(),
+            "{:?}",
+            contents(&installation)
+        );
     }
 }

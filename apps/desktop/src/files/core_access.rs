@@ -15,6 +15,7 @@ use lforge_core::access::{
     matches_component,
 };
 use lforge_core::export::{self, ExportError, ExportOptions};
+use lforge_core::output::Protected;
 use lforge_core::resource::{ResourcePath, split_canonical};
 
 /// Spooled nested-archive bytes kept open, matching the explorer's own cache.
@@ -168,13 +169,16 @@ impl CoreAccess {
     }
 
     /// Resolves `resource` from the archive file `root_file` and saves the
-    /// entry it names.
+    /// entry it names. `protect` is checked before the payload is read and
+    /// again before the destination is moved into place.
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         root_file: &Path,
         resource: &ResourcePath,
         dest: &Path,
         options: &ExportOptions,
+        protect: Option<&Protected>,
         progress: &dyn Fn(u64),
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<u64, SaveError> {
@@ -196,7 +200,7 @@ impl CoreAccess {
             archive = self.child(&archive, &entry, cancel)?;
         }
         let entry = one_entry(&archive, &tables, &entry_component)?;
-        export::save_entry(&archive, &entry, dest, options, progress, cancel)
+        export::save_entry(&archive, &entry, dest, options, protect, progress, cancel)
             .map_err(SaveError::Export)
     }
 

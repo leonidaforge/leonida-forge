@@ -1726,22 +1726,37 @@ impl Explorer {
             async move |this, cx| {
                 let result = cx
                     .background_spawn({
-                        let (source, dest, cancel, progress, core, root) = (
+                        let (source, dest, cancel, progress, core, root, protect) = (
                             source,
                             dest.clone(),
                             cancel.clone(),
                             progress.clone(),
                             core,
                             core_root,
+                            protected,
                         );
                         async move {
                             let counted = |bytes: u64| progress.store(bytes, Ordering::Relaxed);
                             match resource {
                                 Some(resource) => core
-                                    .save(&root, &resource, &dest, &options, &counted, &cancel)
+                                    .save(
+                                        &root,
+                                        &resource,
+                                        &dest,
+                                        &options,
+                                        Some(&protect),
+                                        &counted,
+                                        &cancel,
+                                    )
                                     .map_err(|err| err.to_string()),
-                                None => files::export_with(&source, &dest, &access, &cancel)
-                                    .map_err(|err| err.to_string()),
+                                None => files::export_with_guard(
+                                    &source,
+                                    &dest,
+                                    &access,
+                                    Some(&protect),
+                                    &cancel,
+                                )
+                                .map_err(|err| err.to_string()),
                             }
                         }
                     })

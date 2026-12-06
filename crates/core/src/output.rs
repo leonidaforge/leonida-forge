@@ -6,8 +6,7 @@
 //! existing file is replaced only with `overwrite`.
 //!
 //! [`Protected`] keeps a caller from writing into an installation that must
-//! stay read only: the configured game root, the executable's directory and
-//! the directories that hold the archive inputs.
+//! stay read only, and from replacing an input file.
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -134,13 +133,16 @@ pub fn inside(candidate: &Path, root: &Path) -> bool {
 
 /// The locations an output must never be written into.
 ///
-/// A game installation is read only: the configured root, the executable's
-/// directory and every archive input's directory are refused. The comparison
-/// resolves symlinks and junctions, so a path that points into the
-/// installation is refused as well.
+/// A game installation is read only: the configured root and the executable's
+/// directory are refused. The inputs themselves are refused by identity, so
+/// exporting into the directory of a loose archive stays possible; an input
+/// that is a directory is refused as a tree. The comparison resolves symlinks
+/// and junctions, so a path that points into the installation is refused as
+/// well.
 #[derive(Debug, Clone, Default)]
 pub struct Protected {
     roots: Vec<PathBuf>,
+    inputs: Vec<PathBuf>,
 }
 
 impl Protected {
@@ -151,13 +153,15 @@ impl Protected {
     }
 
     /// The installation locations of one operation: the configured game root,
-    /// the executable's directory, and the directory of each archive input.
+    /// the executable's directory, and each input. An input file is protected
+    /// by identity; an input directory is protected as a tree.
     pub fn installation(
         game_root: Option<&Path>,
         executable: Option<&Path>,
         inputs: &[&Path],
     ) -> Self {
         let mut roots = Vec::new();
+        let mut files = Vec::new();
         if let Some(root) = game_root {
             roots.push(root.to_path_buf());
         }
@@ -165,28 +169,31 @@ impl Protected {
             roots.push(directory.to_path_buf());
         }
         for input in inputs {
-            let directory = if input.is_dir() {
-                input
+            if input.is_dir() {
+                roots.push((*input).to_path_buf());
             } else {
-                match input.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => parent,
-                    _ => continue,
-                }
-            };
-            roots.push(directory.to_path_buf());
+                files.push((*input).to_path_buf());
+            }
         }
-        Self::from_roots(roots)
+        Self {
+            roots,
+            inputs: files,
+        }
     }
 
     pub fn from_roots(roots: Vec<PathBuf>) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            inputs: Vec::new(),
+        }
     }
 
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
 
-    /// Refuses `output` when it resolves into a protected location.
+    /// Refuses `output` when it resolves into a protected tree or onto an
+    /// input file.
     pub fn check(&self, output: &Path) -> Result<(), String> {
         for root in &self.roots {
             if inside(output, root) {
@@ -194,6 +201,20 @@ impl Protected {
                     "{} is inside the read-only installation at {}; choose a destination outside it",
                     output.display(),
                     root.display()
+                ));
+            }
+        }
+        if self.inputs.is_empty() {
+            return Ok(());
+        }
+        let Some(target) = resolved(output) else {
+            return Ok(());
+        };
+        for input in &self.inputs {
+            if resolved(input).is_some_and(|input| input == target) {
+                return Err(format!(
+                    "{} is one of the inputs; the output must be a different file",
+                    output.display()
                 ));
             }
         }
@@ -451,6 +472,45 @@ mod tests {
         }
         let protected = Protected::installation(Some(&game), None, &[]);
         assert!(protected.check(&link.join("out.bin")).is_err());
+    }
+
+    #[test]
+    fn exporting_beside_a_loose_archive_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let archive = mods.join("pack.rpf");
+        std::fs::write(&archive, b"").unwrap();
+        let protected = Protected::installation(None, None, &[archive.as_path()]);
+        assert!(protected.check(&mods.join("out.bin")).is_ok());
+    }
+
+    #[test]
+    fn exporting_onto_an_input_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let archive = mods.join("pack.rpf");
+        std::fs::write(&archive, b"").unwrap();
+        let protected = Protected::installation(None, None, &[archive.as_path()]);
+        let result = protected.check(&archive);
+        assert!(result.is_err(), "{result:?}");
+        assert!(result.unwrap_err().contains("one of the inputs"));
+    }
+
+    #[test]
+    fn an_input_reached_through_a_link_is_still_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        std::fs::create_dir(&mods).unwrap();
+        let archive = mods.join("pack.rpf");
+        std::fs::write(&archive, b"").unwrap();
+        let alias = dir.path().join("alias");
+        if link_dir(&mods, &alias).is_err() {
+            return;
+        }
+        let protected = Protected::installation(None, None, &[archive.as_path()]);
+        assert!(protected.check(&alias.join("pack.rpf")).is_err());
     }
 
     fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
