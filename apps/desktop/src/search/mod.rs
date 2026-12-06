@@ -59,6 +59,8 @@ pub struct SearchWindow {
     group: Option<TypeGroup>,
     rows: Vec<Row>,
     matched: usize,
+    /// Root and nested archives the finished run opened.
+    archives_opened: usize,
     archives_done: usize,
     archives_total: usize,
     skipped: Vec<String>,
@@ -99,6 +101,7 @@ impl SearchWindow {
             group: None,
             rows: Vec::new(),
             matched: 0,
+            archives_opened: 0,
             archives_done: 0,
             archives_total: 0,
             skipped: Vec::new(),
@@ -204,6 +207,7 @@ impl SearchWindow {
             .ok();
         self.rows.clear();
         self.matched = 0;
+        self.archives_opened = 0;
         self.archives_done = 0;
         self.archives_total = 0;
         self.skipped.clear();
@@ -244,6 +248,7 @@ impl SearchWindow {
                 }
                 Ok(Message::Done(summary)) => {
                     self.matched = summary.matched;
+                    self.archives_opened = summary.archives_opened;
                     self.skipped = summary.skipped;
                     self.state = if summary.cancelled {
                         State::Cancelled
@@ -374,10 +379,9 @@ impl SearchWindow {
                 }
             ),
             State::Cancelling => "Cancelling…".to_string(),
-            State::Complete => format!(
-                "Complete · {} matches in {} archives",
-                self.matched, self.archives_done
-            ),
+            State::Complete => {
+                complete_text(self.matched, self.archives_opened.max(self.archives_done))
+            }
             State::Cancelled => format!(
                 "Cancelled (partial) · {} matches",
                 self.matched.max(self.rows.len())
@@ -661,6 +665,12 @@ fn append_with_cap<T>(rows: &mut Vec<T>, batch: Vec<T>, cap: usize) -> usize {
     dropped
 }
 
+/// The line a finished run shows. `archives` counts every archive the engine
+/// opened, root and nested, which is the figure the CLI reports.
+fn complete_text(matched: usize, archives: usize) -> String {
+    format!("Complete · {matched} matches in {archives} archives")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +690,15 @@ mod tests {
         let mut rows = Vec::new();
         assert_eq!(append_with_cap(&mut rows, vec![1, 2, 3], 10), 0);
         assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn the_completion_line_counts_the_archives_the_engine_opened() {
+        // A nested run opens far more archives than the scope holds files, so
+        // the window reports the opened count the CLI prints, not the sweep.
+        assert_eq!(
+            complete_text(17, 4373),
+            "Complete · 17 matches in 4373 archives"
+        );
     }
 }
