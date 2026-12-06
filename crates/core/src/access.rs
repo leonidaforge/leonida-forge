@@ -1221,6 +1221,20 @@ impl Archive {
         max_bytes: u64,
         cancel: &AtomicBool,
     ) -> Result<WrittenContent, String> {
+        self.write_entry_progress(entry, writer, max_bytes, &|_| {}, cancel)
+    }
+
+    /// [`Archive::write_entry`] that reports the bytes written so far after
+    /// every step. The sink is called on the reading thread, never the caller's
+    /// UI thread.
+    pub fn write_entry_progress(
+        &self,
+        entry: &ArchiveEntry,
+        writer: &mut dyn Write,
+        max_bytes: u64,
+        progress: &dyn Fn(u64),
+        cancel: &AtomicBool,
+    ) -> Result<WrittenContent, String> {
         let native = &entry.native;
         let transformed = matches!(native.payload_transform, Ok(true));
         let mut payload = match native.payload(&self.source, self.alternates.sources()) {
@@ -1243,7 +1257,7 @@ impl Archive {
                 payload.len()
             ));
         }
-        copy_payload(&mut payload, writer, cancel).map(|bytes| WrittenContent { bytes })
+        copy_payload(&mut payload, writer, progress, cancel).map(|bytes| WrittenContent { bytes })
     }
 
     /// Writes the complete decoded entry, with no caller byte budget.
@@ -1265,6 +1279,19 @@ impl Archive {
         entry: &ArchiveEntry,
         writer: &mut dyn Write,
         max_bytes: u64,
+        cancel: &AtomicBool,
+    ) -> Result<u64, String> {
+        self.write_raw_progress(entry, writer, max_bytes, &|_| {}, cancel)
+    }
+
+    /// [`Archive::write_raw`] that reports the bytes written so far after every
+    /// step.
+    pub fn write_raw_progress(
+        &self,
+        entry: &ArchiveEntry,
+        writer: &mut dyn Write,
+        max_bytes: u64,
+        progress: &dyn Fn(u64),
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
         let native = &entry.native;
@@ -1294,6 +1321,7 @@ impl Archive {
                 .write_all(&buffer[..read])
                 .map_err(|err| format!("cannot write output: {err}"))?;
             written += read as u64;
+            progress(written);
         }
         Ok(written)
     }
@@ -1335,6 +1363,7 @@ impl Archive {
 fn copy_payload(
     payload: &mut Payload,
     writer: &mut dyn Write,
+    progress: &dyn Fn(u64),
     cancel: &AtomicBool,
 ) -> Result<u64, String> {
     let mut buffer = vec![0u8; 64 * 1024];
@@ -1347,6 +1376,7 @@ fn copy_payload(
                     .write_all(&buffer[..read])
                     .map_err(|err| format!("cannot write output: {err}"))?;
                 written += read as u64;
+                progress(written);
             }
             Err(err) => return Err(format!("the entry could not be decoded: {err}")),
         }

@@ -1,0 +1,261 @@
+//! Saving one archive entry to a file, atomically.
+//!
+//! The decoded payload is streamed into a temporary file beside the
+//! destination and moved into place only once the whole payload was written
+//! and its length checked. A failed or cancelled export removes the temporary
+//! file and leaves an existing destination untouched. The destination is
+//! replaced only when the caller confirmed it.
+
+use std::fmt;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::access::{Archive, ArchiveEntry};
+
+/// Decoded bytes copied per step.
+pub const BUFFER: usize = 64 * 1024;
+
+/// Whether an existing destination may be replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Overwrite {
+    /// Refuse a destination that already exists, without touching it.
+    #[default]
+    Refuse,
+    /// Replace the destination after the caller confirmed it.
+    Replace,
+}
+
+/// How one entry is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportOptions {
+    pub overwrite: Overwrite,
+    /// Write the stored bytes instead of the decoded payload. This is an
+    /// explicit representation, never a fallback.
+    pub raw: bool,
+}
+
+/// Why one entry could not be saved.
+#[derive(Debug)]
+pub enum ExportError {
+    /// The destination exists and the caller did not confirm a replacement.
+    Exists(PathBuf),
+    /// The entry or the destination cannot be written for a stated reason.
+    Refused(String),
+    /// The decoded entry could not be read or decoded.
+    Read(String),
+    /// The destination could not be written.
+    Write { path: PathBuf, message: String },
+    /// The export stopped because it was cancelled.
+    Cancelled,
+    /// The bytes written do not match the size the entry declares.
+    Incomplete { written: u64, expected: u64 },
+}
+
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExportError::Exists(path) => {
+                write!(f, "{} already exists and was not replaced", path.display())
+            }
+            ExportError::Refused(reason) => f.write_str(reason),
+            ExportError::Read(reason) => f.write_str(reason),
+            ExportError::Write { path, message } => {
+                write!(f, "cannot write {}: {message}", path.display())
+            }
+            ExportError::Cancelled => f.write_str("the export was cancelled"),
+            ExportError::Incomplete { written, expected } => write!(
+                f,
+                "the export wrote {written} bytes, but the entry declares {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+/// Saves `entry` from `archive` to `dest`.
+///
+/// The payload is streamed into a temporary file in `dest`'s directory, which
+/// is removed on any early return. `progress` receives the bytes written so
+/// far and must not block. The returned value is the number of bytes written.
+pub fn save_entry(
+    archive: &Archive,
+    entry: &ArchiveEntry,
+    dest: &Path,
+    options: &ExportOptions,
+    progress: &dyn Fn(u64),
+    cancel: &AtomicBool,
+) -> Result<u64, ExportError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ExportError::Cancelled);
+    }
+    let expected = if options.raw {
+        None
+    } else {
+        entry.logical_size
+    };
+    save_stream(dest, options.overwrite, expected, progress, |out| {
+        let result = if options.raw {
+            archive.write_raw_progress(entry, out, u64::MAX, progress, cancel)
+        } else {
+            archive
+                .write_entry_progress(entry, out, u64::MAX, progress, cancel)
+                .map(|content| content.bytes)
+        };
+        result.map_err(|reason| classify(dest, reason, cancel))
+    })
+}
+
+/// Runs one producer into a temporary file beside `dest` and moves it into
+/// place. `expected` is checked against the bytes written before the move.
+///
+/// This is the shared finalization rule. Callers that decode an entry go
+/// through [`save_entry`]; the separate producer lets a caller be tested
+/// against a failing writer without a real full disk.
+pub fn save_stream(
+    dest: &Path,
+    overwrite: Overwrite,
+    expected: Option<u64>,
+    progress: &dyn Fn(u64),
+    produce: impl FnOnce(&mut dyn Write) -> Result<u64, ExportError>,
+) -> Result<u64, ExportError> {
+    if overwrite == Overwrite::Refuse && dest.exists() {
+        return Err(ExportError::Exists(dest.to_path_buf()));
+    }
+    let dir = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(&dir).map_err(|err| ExportError::Write {
+        path: dir.clone(),
+        message: err.to_string(),
+    })?;
+    let written = {
+        let mut out = BufWriter::new(temp.as_file_mut());
+        let written = produce(&mut out)?;
+        out.flush().map_err(|err| ExportError::Write {
+            path: dest.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        written
+    };
+    if let Some(expected) = expected
+        && written != expected
+    {
+        return Err(ExportError::Incomplete { written, expected });
+    }
+    progress(written);
+    let persisted = match overwrite {
+        Overwrite::Replace => temp.persist(dest).map(|_| ()),
+        Overwrite::Refuse => temp.persist_noclobber(dest).map(|_| ()),
+    };
+    persisted.map_err(|err| {
+        if overwrite == Overwrite::Refuse && err.error.kind() == std::io::ErrorKind::AlreadyExists {
+            ExportError::Exists(dest.to_path_buf())
+        } else {
+            ExportError::Write {
+                path: dest.to_path_buf(),
+                message: err.error.to_string(),
+            }
+        }
+    })?;
+    Ok(written)
+}
+
+/// Turns a reader's message into the error a caller acts on. A message is not
+/// enough to tell a read failure from a write failure, so the writer's own
+/// errors are the ones `copy_payload` marks.
+fn classify(dest: &Path, reason: String, cancel: &AtomicBool) -> ExportError {
+    if cancel.load(Ordering::Relaxed) {
+        return ExportError::Cancelled;
+    }
+    if let Some(message) = reason.strip_prefix("cannot write output: ") {
+        return ExportError::Write {
+            path: dest.to_path_buf(),
+            message: message.to_string(),
+        };
+    }
+    ExportError::Read(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_progress(_: u64) {}
+
+    fn contents(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn refusing_an_existing_destination_leaves_it_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let result = save_stream(&dest, Overwrite::Refuse, None, &no_progress, |out| {
+            out.write_all(b"new").unwrap();
+            Ok(3)
+        });
+        assert!(matches!(result, Err(ExportError::Exists(_))));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(contents(dir.path()), ["out.bin"]);
+    }
+
+    #[test]
+    fn replacing_rewrites_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let written = save_stream(&dest, Overwrite::Replace, Some(3), &no_progress, |out| {
+            out.write_all(b"new").unwrap();
+            Ok(3)
+        })
+        .unwrap();
+        assert_eq!(written, 3);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_failed_writer_keeps_the_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let result = save_stream(&dest, Overwrite::Replace, None, &no_progress, |out| {
+            out.write_all(b"partial").unwrap();
+            Err(ExportError::Write {
+                path: dest.clone(),
+                message: "There is not enough space on the disk. (os error 112)".to_string(),
+            })
+        });
+        assert!(matches!(result, Err(ExportError::Write { .. })));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(contents(dir.path()), ["out.bin"]);
+    }
+
+    #[test]
+    fn a_short_write_keeps_the_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.bin");
+        std::fs::write(&dest, b"old").unwrap();
+        let result = save_stream(&dest, Overwrite::Replace, Some(9), &no_progress, |out| {
+            out.write_all(b"short").unwrap();
+            Ok(5)
+        });
+        assert!(matches!(
+            result,
+            Err(ExportError::Incomplete {
+                written: 5,
+                expected: 9
+            })
+        ));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        assert_eq!(contents(dir.path()), ["out.bin"]);
+    }
+}
