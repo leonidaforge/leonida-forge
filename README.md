@@ -216,6 +216,36 @@ For those archives Leonida Forge authenticates the table against a compatible lo
 Without such an executable, or when authentication fails, the operation fails with an actionable error and suggests selecting the executable.
 No entry is inferred from payload data, and no scan fallback is used.
 
+## Saving a file
+
+Right-click a file and choose **Save As…**, or use the same action in a viewer or in the search window.
+The dialog suggests the entry's label and opens in the directory used last.
+The payload streams from the archive to a temporary file beside the destination and is renamed into place only when every byte is written and the length matches.
+A failed or cancelled export leaves the destination untouched and removes the temporary file.
+The status bar shows the written bytes against the entry size, and **Cancel** stops the run.
+A destination inside the game installation is refused, with links resolved first.
+The dialog confirms an existing destination, and a file that appears between the dialog and the start is never overwritten.
+A result card is shown only when the export took at least a second or wrote at least 64 MiB.
+
+## Media view
+
+Double-click a Bink2 video (`.bk2`) or an ADAT audio entry to open its media view.
+For KB2 the view reports the variant, frame count, dimensions, frame rate, duration, audio track count and track sample rates.
+For ADAT it reports the variant, the stream, packet and data-block counts, the sample rates, the codec bytes and the packet-framing check.
+Fields whose meaning is not established stay hexadecimal and carry `(meaning unknown)`.
+Playback is not implemented: the view states that video and audio playback are unsupported, and no frame or sample is decoded.
+**Open in Binary Inspector** shows the same payload as bytes, and **Save As…** writes it out.
+The payload is read on a background thread, bounded to 1 GiB; a larger entry keeps the Binary Inspector path and the view says so. Closing the window cancels the read.
+
+## Search
+
+**Tools > Search…** opens the search window, which runs the same engine as `lforge archive search`, so a query returns the same rows for the same scope in both.
+The scope is the current archive or the whole installation, and queries match a name, a hash prefix or a type label.
+Nested archives are searched with the same spool limits as the browser.
+The status line counts scanned archives and matches, and says when a match limit, a scan limit or a cancellation ended the run.
+**Cancel** stops the run and keeps the rows already found.
+Right-click a result to open it, reveal it in the explorer, open it in the Binary Inspector or save it.
+
 ## Local executable
 
 Authenticated native listing needs a game executable that matches the archive, for example the game's main `.exe` from your own installation.
