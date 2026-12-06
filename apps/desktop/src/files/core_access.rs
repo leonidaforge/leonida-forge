@@ -236,10 +236,7 @@ impl CoreAccess {
         Ok(child)
     }
 
-    /// Decodes the entry `resource` names, as the media and binary views read
-    /// it.
-    #[allow(dead_code)] // The media view uses this; the binary inspector still
-    // reads through the explorer's own reader.
+    /// Decodes the entry `resource` names, as the media view reads it.
     pub fn read(
         &self,
         root_file: &Path,

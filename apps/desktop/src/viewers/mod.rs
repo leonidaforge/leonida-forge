@@ -8,6 +8,7 @@ mod dictionary;
 #[cfg(test)]
 pub(crate) mod fixtures;
 mod image;
+pub mod media;
 pub mod metadata;
 mod model;
 mod playback_panel;
