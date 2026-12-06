@@ -13,10 +13,6 @@ use lforge_media::{Decoder, Resampler, Stream};
 use super::device::Sink;
 use super::mapping::map;
 
-/// How far ahead of the device the worker fills the queue, as a fraction of a
-/// second.
-const TARGET_SECONDS: u32 = 1;
-
 /// What the transport is doing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Transport {
@@ -108,6 +104,9 @@ pub struct Engine {
     scratch_source: Vec<f32>,
     scratch_rate: Vec<f32>,
     scratch_device: Vec<f32>,
+    /// Converted frames the queue refused. They are handed over on the next
+    /// step, so a full queue delays audio instead of discarding it.
+    pending: Vec<f32>,
 }
 
 impl Engine {
@@ -145,6 +144,7 @@ impl Engine {
             scratch_source: Vec::new(),
             scratch_rate: Vec::new(),
             scratch_device: Vec::new(),
+            pending: Vec::new(),
         })
     }
 
@@ -282,6 +282,7 @@ impl Engine {
         }
         self.decoder.seek(0);
         self.resampler.reset();
+        self.pending.clear();
         self.drained = false;
         self.base = 0;
         self.transport = if self.sink.is_some() {
@@ -295,6 +296,7 @@ impl Engine {
         let frame = frame.min(self.total_frames());
         self.decoder.seek(frame);
         self.resampler.reset();
+        self.pending.clear();
         self.drained = false;
         self.base = frame;
         if let Some(sink) = &self.sink {
@@ -325,8 +327,8 @@ impl Engine {
             .sink
             .as_ref()
             .map_or(stream.sample_rate, |sink| sink.rate());
-        self.resampler =
-            Resampler::new(stream.sample_rate, device_rate, stream.channels.max(1));
+        self.resampler = Resampler::new(stream.sample_rate, device_rate, stream.channels.max(1));
+        self.pending.clear();
         self.base = 0;
         self.drained = false;
         self.message = None;
@@ -361,6 +363,7 @@ impl Engine {
             self.base = position;
             self.resume_after_open = self.transport == Transport::Playing;
             self.sink = None;
+            self.pending.clear();
             self.drained = false;
             self.retry_at = Some(Instant::now());
             self.retry_delay = Duration::from_millis(250);
@@ -378,7 +381,7 @@ impl Engine {
                     }
                     return true;
                 }
-                if self.drained && sink.queued() == 0 {
+                if self.drained && self.pending.is_empty() && sink.queued() == 0 {
                     sink.set_playing(false);
                     self.transport = Transport::Ended;
                     self.base = self.total_frames();
@@ -405,12 +408,10 @@ impl Engine {
                 sink.set_volume(self.volume);
                 sink.set_muted(self.muted);
                 let resuming = std::mem::take(&mut self.resume_after_open);
-                self.resampler = Resampler::new(
-                    stream_rate,
-                    sink.rate(),
-                    self.stream().channels.max(1),
-                );
+                self.resampler =
+                    Resampler::new(stream_rate, sink.rate(), self.stream().channels.max(1));
                 self.resampler.reset();
+                self.pending.clear();
                 self.drained = false;
                 sink.reset_played();
                 sink.set_playing(resuming);
@@ -457,6 +458,7 @@ impl Engine {
         self.base = position;
         self.resume_after_open = self.transport == Transport::Playing;
         self.sink = None;
+        self.pending.clear();
         self.drained = false;
         self.retry_at = Some(now);
         self.transport = Transport::Connecting;
@@ -466,51 +468,66 @@ impl Engine {
 
     /// Fills the queue. Returns a reason the stream cannot be read.
     fn pump(&mut self, sink: &mut dyn Sink) -> Result<(), String> {
-        let target = (sink.rate() / TARGET_SECONDS).max(1) as usize;
-        let device_channels = sink.channels().max(1);
-        let stream_channels = self.stream().channels.max(1);
+        let device_channels = usize::from(sink.channels().max(1));
+        // Half the queue: enough to ride out a slow step, short enough that a
+        // seek never plays stale audio. A target above the capacity would keep
+        // the queue permanently full and stall the feed.
+        let target = (sink.capacity() / 2).max(device_channels);
         loop {
-            if sink.queued() >= target {
+            if !self.pending.is_empty() {
+                let accepted = sink.push(&self.pending);
+                self.pending
+                    .drain(..(accepted * device_channels).min(self.pending.len()));
+                if !self.pending.is_empty() {
+                    // The queue is full; the rest goes out on the next step.
+                    return Ok(());
+                }
+                continue;
+            }
+            if self.drained || sink.queued() >= target {
                 return Ok(());
             }
-            if self.drained {
-                return Ok(());
-            }
+            let stream_channels = self.stream().channels.max(1);
             let frames = self
                 .decoder
                 .decode_next(&mut self.scratch_samples)
                 .map_err(|err| err.to_string())?;
+            self.scratch_device.clear();
             if frames == 0 {
                 self.scratch_rate.clear();
                 self.resampler.flush(&mut self.scratch_rate);
-                self.scratch_device.clear();
                 map(
                     &self.scratch_rate,
                     stream_channels,
-                    device_channels,
+                    sink.channels(),
                     &mut self.scratch_device,
                 )?;
-                if !self.scratch_device.is_empty() {
-                    sink.push(&self.scratch_device);
-                }
                 self.drained = true;
-                return Ok(());
+            } else {
+                self.scratch_source.clear();
+                self.scratch_source.extend(
+                    self.scratch_samples
+                        .iter()
+                        .map(|s| f32::from(*s) / 32_768.0),
+                );
+                self.scratch_rate.clear();
+                self.resampler
+                    .process(&self.scratch_source, &mut self.scratch_rate);
+                map(
+                    &self.scratch_rate,
+                    stream_channels,
+                    sink.channels(),
+                    &mut self.scratch_device,
+                )?;
             }
-            self.scratch_source.clear();
-            self.scratch_source
-                .extend(self.scratch_samples.iter().map(|s| f32::from(*s) / 32_768.0));
-            self.scratch_rate.clear();
-            self.resampler
-                .process(&self.scratch_source, &mut self.scratch_rate);
-            self.scratch_device.clear();
-            map(
-                &self.scratch_rate,
-                stream_channels,
-                device_channels,
-                &mut self.scratch_device,
-            )?;
-            if sink.push(&self.scratch_device) == 0 && !self.scratch_device.is_empty() {
-                // The queue is full; the next poll continues from here.
+            let accepted = sink.push(&self.scratch_device);
+            let taken = (accepted * device_channels).min(self.scratch_device.len());
+            if taken < self.scratch_device.len() {
+                self.pending
+                    .extend_from_slice(&self.scratch_device[taken..]);
+            }
+            if accepted == 0 && self.pending.is_empty() {
+                // Nothing fits and nothing is held; the queue is full.
                 return Ok(());
             }
         }
@@ -540,6 +557,8 @@ mod tests {
     struct FakeSink {
         rate: u32,
         channels: u16,
+        /// Frame capacity, like the real queue's.
+        capacity: usize,
         frames: Mutex<Vec<f32>>,
         played: Mutex<u64>,
         playing: Mutex<bool>,
@@ -553,6 +572,7 @@ mod tests {
             Arc::new(Self {
                 rate,
                 channels,
+                capacity: super::super::device::QUEUE_FRAMES,
                 ..Self::default()
             })
         }
@@ -597,11 +617,18 @@ mod tests {
             "stand-in"
         }
         fn push(&self, frames: &[f32]) -> usize {
-            self.frames.lock().unwrap().extend_from_slice(frames);
-            frames.len() / usize::from(self.channels.max(1))
+            let channels = usize::from(self.channels.max(1));
+            let mut queue = self.frames.lock().unwrap();
+            let room = self.capacity.saturating_sub(queue.len() / channels);
+            let accept = (frames.len() / channels).min(room) * channels;
+            queue.extend_from_slice(&frames[..accept]);
+            accept / channels
         }
         fn queued(&self) -> usize {
             self.frames.lock().unwrap().len() / usize::from(self.channels.max(1))
+        }
+        fn capacity(&self) -> usize {
+            self.capacity
         }
         fn played(&self) -> u64 {
             *self.played.lock().unwrap()
@@ -744,9 +771,42 @@ mod tests {
         f.engine.apply(Command::Play);
         f.engine.poll();
         // Half a second of device frames at 96 kHz is half a second of source
-        // frames at 48 kHz.
-        f.sink.drain(48_000);
+        // frames at 48 kHz, however many steps it takes to get them out.
+        let mut drained = 0;
+        while drained < 48_000 {
+            let take = f.sink.queued().min(4_096).min(48_000 - drained);
+            if take == 0 {
+                f.engine.poll();
+                continue;
+            }
+            f.sink.drain(take);
+            drained += take;
+            f.engine.poll();
+        }
         assert_eq!(f.engine.position(), 24_000);
+    }
+
+    #[test]
+    fn a_full_queue_delays_audio_instead_of_dropping_it() {
+        // The stream holds 192,000 source frames, eight times the queue.
+        let mut f = long_fixture(48_000, 2);
+        f.engine.poll();
+        f.engine.apply(Command::Play);
+        let mut delivered = 0u64;
+        for _ in 0..400 {
+            let take = f.sink.queued().min(4_096);
+            if take > 0 {
+                f.sink.drain(take);
+                delivered += take as u64;
+            }
+            f.engine.poll();
+            if f.engine.status().transport == Transport::Ended {
+                break;
+            }
+        }
+        assert_eq!(f.engine.status().transport, Transport::Ended);
+        assert_eq!(delivered, 192_000, "every source frame reached the device");
+        assert_eq!(f.engine.position(), 192_000);
     }
 
     #[test]

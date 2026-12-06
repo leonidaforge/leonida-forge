@@ -32,10 +32,13 @@ pub trait Sink {
     fn name(&self) -> &str;
     /// Identity of the device, so a change of default device is noticed.
     fn id(&self) -> &str;
-    /// Queue frames, returning how many were accepted.
+    /// Queue frames, returning how many were accepted. A short return means
+    /// the queue is full; the caller keeps the rest for the next call.
     fn push(&self, frames: &[f32]) -> usize;
     /// Frames waiting in the queue.
     fn queued(&self) -> usize;
+    /// Frame capacity of the queue.
+    fn capacity(&self) -> usize;
     /// Frames the device consumed since the last reset.
     fn played(&self) -> u64;
     fn reset_played(&self);
@@ -345,6 +348,10 @@ impl Sink for Output {
 
     fn queued(&self) -> usize {
         self.shared.queued_frames()
+    }
+
+    fn capacity(&self) -> usize {
+        QUEUE_FRAMES
     }
 
     fn played(&self) -> u64 {
