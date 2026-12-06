@@ -262,6 +262,23 @@ enum ExportState {
     Failed(String),
 }
 
+/// What one export writes.
+#[derive(Clone)]
+pub(crate) enum ExportJob {
+    /// The entry's own bytes, decoded through the archive.
+    Entry {
+        source: PathBuf,
+        resource: Option<Arc<ResourcePath>>,
+        root_file: PathBuf,
+    },
+    /// One decoded audio stream of a bank, as a WAV file.
+    Wav {
+        bytes: Arc<Vec<u8>>,
+        stream: lforge_media::Stream,
+        root_file: PathBuf,
+    },
+}
+
 /// The single export slot. A save dialog holds it while it is open, so a
 /// second request can neither open another dialog nor start an export. The
 /// generation identifies the request whose dialog is open.
@@ -1572,9 +1589,11 @@ impl Explorer {
         }
         let root = files::split_location(&entry.path).map(|(file, _)| file.to_path_buf());
         self.begin_export(
-            entry.path.clone(),
-            entry.resource.clone(),
-            root,
+            ExportJob::Entry {
+                source: entry.path.clone(),
+                resource: entry.resource.clone(),
+                root_file: root.unwrap_or_else(|| entry.path.clone()),
+            },
             entry.name.clone(),
             entry.size,
             cx,
@@ -1591,22 +1610,47 @@ impl Explorer {
         cx: &mut Context<Self>,
     ) {
         self.begin_export(
-            root_file.clone(),
-            Some(resource),
-            Some(root_file),
+            ExportJob::Entry {
+                source: root_file.clone(),
+                resource: Some(resource),
+                root_file,
+            },
             label,
             total,
             cx,
         );
     }
 
+    /// Writes one decoded audio stream of a bank as a WAV file. The bytes are
+    /// already in memory, so the export decodes them again from the start and
+    /// never touches playback or the device.
+    pub(crate) fn start_export_wav(
+        &mut self,
+        root_file: PathBuf,
+        name: String,
+        bytes: Arc<Vec<u8>>,
+        stream: lforge_media::Stream,
+        cx: &mut Context<Self>,
+    ) {
+        let total = stream
+            .frames
+            .saturating_mul(u64::from(stream.channels.max(1)) * 2);
+        self.begin_export(
+            ExportJob::Wav {
+                bytes,
+                stream,
+                root_file,
+            },
+            name,
+            Some(total),
+            cx,
+        );
+    }
+
     /// Asks where to save one entry, then exports it in the background.
-    #[allow(clippy::too_many_arguments)]
     fn begin_export(
         &mut self,
-        source: PathBuf,
-        resource: Option<Arc<ResourcePath>>,
-        root_file: Option<PathBuf>,
+        job: ExportJob,
         label: String,
         total: Option<u64>,
         cx: &mut Context<Self>,
@@ -1643,9 +1687,7 @@ impl Explorer {
                 }
             };
             this.update(cx, |this, cx| {
-                this.run_export(
-                    generation, source, resource, root_file, label, total, dest, cx,
-                )
+                this.run_export(generation, job, label, total, dest, cx)
             })
             .ok();
         })
@@ -1656,13 +1698,10 @@ impl Explorer {
     /// invariant at the actual start, so a request that lost the slot while
     /// its dialog was delayed cannot replace the running export or write its
     /// destination.
-    #[allow(clippy::too_many_arguments)]
     fn run_export(
         &mut self,
         generation: u64,
-        source: PathBuf,
-        resource: Option<Arc<ResourcePath>>,
-        root_file: Option<PathBuf>,
+        job: ExportJob,
         label: String,
         total: Option<u64>,
         dest: PathBuf,
@@ -1677,11 +1716,10 @@ impl Explorer {
         }
         // The game installation is read only. The check resolves links, so a
         // destination that points into it is refused as well.
-        let on_disk = root_file.unwrap_or_else(|| {
-            files::split_location(&source)
-                .map(|(file, _)| file.to_path_buf())
-                .unwrap_or_else(|| source.clone())
-        });
+        let on_disk = match &job {
+            ExportJob::Entry { root_file, .. } => root_file.clone(),
+            ExportJob::Wav { root_file, .. } => root_file.clone(),
+        };
         let protected = Protected::installation(
             self.workspace.gta.as_deref(),
             self.configured_executable.as_deref(),
@@ -1726,8 +1764,8 @@ impl Explorer {
             async move |this, cx| {
                 let result = cx
                     .background_spawn({
-                        let (source, dest, cancel, progress, core, root, protect) = (
-                            source,
+                        let (job, dest, cancel, progress, core, root, protect) = (
+                            job,
                             dest.clone(),
                             cancel.clone(),
                             progress.clone(),
@@ -1737,26 +1775,39 @@ impl Explorer {
                         );
                         async move {
                             let counted = |bytes: u64| progress.store(bytes, Ordering::Relaxed);
-                            match resource {
-                                Some(resource) => core
-                                    .save(
-                                        &root,
-                                        &resource,
+                            match job {
+                                ExportJob::Entry {
+                                    source, resource, ..
+                                } => match resource {
+                                    Some(resource) => core
+                                        .save(
+                                            &root,
+                                            &resource,
+                                            &dest,
+                                            &options,
+                                            Some(&protect),
+                                            &counted,
+                                            &cancel,
+                                        )
+                                        .map_err(|err| err.to_string()),
+                                    None => files::export_with_guard(
+                                        &source,
                                         &dest,
-                                        &options,
+                                        &access,
                                         Some(&protect),
-                                        &counted,
                                         &cancel,
                                     )
                                     .map_err(|err| err.to_string()),
-                                None => files::export_with_guard(
-                                    &source,
+                                },
+                                ExportJob::Wav { bytes, stream, .. } => files::export_wav(
+                                    &bytes,
+                                    &stream,
                                     &dest,
-                                    &access,
+                                    overwrite,
                                     Some(&protect),
+                                    &counted,
                                     &cancel,
-                                )
-                                .map_err(|err| err.to_string()),
+                                ),
                             }
                         }
                     })

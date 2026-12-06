@@ -147,6 +147,45 @@ fn save_stream_guarded(
     progress: &dyn Fn(u64),
     produce: impl FnOnce(&mut dyn Write) -> Result<u64, ExportError>,
 ) -> Result<u64, ExportError> {
+    finalize(dest, overwrite, expected, protect, progress, |temp| {
+        let written = {
+            let mut out = BufWriter::new(temp.as_file_mut());
+            let written = produce(&mut out)?;
+            out.flush().map_err(|err| ExportError::Write {
+                path: dest.to_path_buf(),
+                message: err.to_string(),
+            })?;
+            written
+        };
+        Ok(written)
+    })
+}
+
+/// Like [`save_stream`], but the producer writes to a seekable file so it can
+/// patch a header once the length is known.
+pub fn save_stream_seekable(
+    dest: &Path,
+    overwrite: Overwrite,
+    expected: Option<u64>,
+    protect: Option<&Protected>,
+    progress: &dyn Fn(u64),
+    produce: impl FnOnce(&mut std::fs::File) -> Result<u64, ExportError>,
+) -> Result<u64, ExportError> {
+    finalize(dest, overwrite, expected, protect, progress, move |temp| {
+        produce(temp.as_file_mut())
+    })
+}
+
+/// Runs one producer into a temporary file beside `dest` and moves it into
+/// place once the producer succeeded and the length matched.
+fn finalize(
+    dest: &Path,
+    overwrite: Overwrite,
+    expected: Option<u64>,
+    protect: Option<&Protected>,
+    progress: &dyn Fn(u64),
+    produce: impl FnOnce(&mut tempfile::NamedTempFile) -> Result<u64, ExportError>,
+) -> Result<u64, ExportError> {
     if overwrite == Overwrite::Refuse && dest.exists() {
         return Err(ExportError::Exists(dest.to_path_buf()));
     }
@@ -158,15 +197,7 @@ fn save_stream_guarded(
         path: dir.clone(),
         message: err.to_string(),
     })?;
-    let written = {
-        let mut out = BufWriter::new(temp.as_file_mut());
-        let written = produce(&mut out)?;
-        out.flush().map_err(|err| ExportError::Write {
-            path: dest.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        written
-    };
+    let written = produce(&mut temp)?;
     if let Some(expected) = expected
         && written != expected
     {
@@ -313,6 +344,57 @@ mod tests {
             contents(&installation).is_empty(),
             "{:?}",
             contents(&installation)
+        );
+    }
+
+    #[test]
+    fn a_seekable_producer_can_patch_its_own_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.wav");
+        let written = save_stream_seekable(
+            &dest,
+            Overwrite::Refuse,
+            Some(12),
+            None,
+            &no_progress,
+            |file| {
+                use std::io::{Seek, SeekFrom};
+                file.write_all(&[0u8; 12]).unwrap();
+                file.seek(SeekFrom::Start(0)).unwrap();
+                file.write_all(b"RIFF").unwrap();
+                Ok(12)
+            },
+        )
+        .unwrap();
+        assert_eq!(written, 12);
+        let contents = std::fs::read(&dest).unwrap();
+        assert_eq!(&contents[..4], b"RIFF");
+        assert_eq!(contents.len(), 12);
+    }
+
+    #[test]
+    fn a_failing_seekable_producer_leaves_no_final_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("out.wav");
+        let result = save_stream_seekable(
+            &dest,
+            Overwrite::Replace,
+            None,
+            None,
+            &no_progress,
+            |file| {
+                file.write_all(b"partial").unwrap();
+                Err(ExportError::Read(
+                    "the stream cannot be decoded".to_string(),
+                ))
+            },
+        );
+        assert!(matches!(result, Err(ExportError::Read(_))), "{result:?}");
+        assert!(!dest.exists());
+        assert!(
+            contents(dir.path()).is_empty(),
+            "{:?}",
+            contents(dir.path())
         );
     }
 }

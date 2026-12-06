@@ -1,69 +1,44 @@
 //! The audio player of one ADAT bank: stream list, transport and timeline.
 //!
-//! Decoding and the output device live on one worker thread that owns the
-//! payload, the decoder and the device stream. The UI thread never touches the
-//! device: it reads the device's frame counter through a shared handle, so a
-//! stalled or closed window cannot leave the timeline running.
+//! The engine owns the decoder, the converter and the device, and runs on one
+//! worker thread. The window only sends commands and shows the newest status it
+//! was handed, so a stalled or closed device cannot leave the timeline running
+//! and the UI thread never touches the audio callback.
+//!
+//! The status line separates the codec byte, the declared value (whose unit is
+//! not established), the device and the conversion, so nothing is presented as
+//! a duration that the evidence does not support.
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TryRecvError};
+use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render, Task,
-    UniformListScrollHandle, Window, canvas, div, fill, prelude::*, px, rgb, size, uniform_list,
+    Bounds, Context, Entity, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Render,
+    Task, UniformListScrollHandle, Window, canvas, div, fill, prelude::*, px, rgb, size,
+    uniform_list,
 };
-use lforge_media::{Bank, Decoder, Stream};
+use lforge_media::{Bank, Stream};
 
-use crate::audio::{Output, QUEUE_FRAMES, Shared};
+use crate::audio::{Command, Engine, HostBackend, Status, Transport};
+use crate::explorer::Explorer;
 use crate::ui;
 use crate::ui::theme;
 
-/// What the transport is doing.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    Connecting,
-    Stopped,
-    Playing,
-    Paused,
-    Ended,
-}
+/// How often the worker publishes a status while nothing changes.
+const PUBLISH_INTERVAL: Duration = Duration::from_millis(50);
 
-impl Transport {
-    fn label(&self) -> &'static str {
-        match self {
-            Transport::Connecting => "Opening the output device",
-            Transport::Stopped => "Stopped",
-            Transport::Playing => "Playing",
-            Transport::Paused => "Paused",
-            Transport::Ended => "Ended",
-        }
-    }
-}
-
-enum Command {
-    Play,
-    Pause,
-    Stop,
-    Seek(u64),
-    Select(usize),
-}
-
-enum Event {
-    Opened {
-        shared: Arc<Shared>,
-        device: String,
-        channels: u16,
-    },
-    Ended,
+enum Message {
+    Status(Box<Status>),
     Failed(String),
 }
 
 struct Worker {
     commands: Sender<Command>,
-    events: Receiver<Event>,
+    statuses: Receiver<Message>,
     cancel: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -71,15 +46,15 @@ struct Worker {
 impl Worker {
     fn spawn(bytes: Arc<Vec<u8>>, streams: Vec<Stream>, selected: usize) -> Option<Self> {
         let (commands, incoming) = std::sync::mpsc::channel();
-        let (outgoing, events) = std::sync::mpsc::channel();
+        let (outgoing, statuses) = std::sync::mpsc::sync_channel(4);
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
         let thread = std::thread::Builder::new()
             .name("media-audio".into())
             .spawn(move || {
                 run(
-                    &bytes,
-                    &streams,
+                    bytes,
+                    streams,
                     selected,
                     &incoming,
                     &outgoing,
@@ -89,7 +64,7 @@ impl Worker {
             .ok()?;
         Some(Self {
             commands,
-            events,
+            statuses,
             cancel,
             thread: Some(thread),
         })
@@ -110,121 +85,68 @@ impl Drop for Worker {
 }
 
 fn run(
-    bytes: &Arc<Vec<u8>>,
-    streams: &[Stream],
+    bytes: Arc<Vec<u8>>,
+    streams: Vec<Stream>,
     selected: usize,
     commands: &Receiver<Command>,
-    events: &Sender<Event>,
+    statuses: &SyncSender<Message>,
     cancel: &AtomicBool,
 ) {
-    let output = match Output::open() {
-        Ok(output) => output,
+    let mut engine = match Engine::new(bytes, streams, selected, Box::new(HostBackend)) {
+        Ok(engine) => engine,
         Err(reason) => {
-            let _ = events.send(Event::Failed(reason));
+            let _ = statuses.send(Message::Failed(reason));
             return;
         }
     };
-    let shared = output.shared();
-    let device_channels = output.channels();
-    let _ = events.send(Event::Opened {
-        shared: Arc::clone(&shared),
-        device: output.device().to_string(),
-        channels: device_channels,
-    });
-    let mut decoder = match Decoder::new(bytes, &streams[selected]) {
-        Ok(decoder) => decoder,
-        Err(err) => {
-            let _ = events.send(Event::Failed(err.to_string()));
-            return;
-        }
-    };
-    let mut buffer = Vec::new();
-    let mut playing = false;
+    let mut published = Instant::now() - PUBLISH_INTERVAL;
+    let mut last: Option<Status> = None;
     loop {
-        match commands.try_recv() {
-            Ok(command) => match command {
-                Command::Play => {
-                    shared.playing.store(true, Ordering::Relaxed);
-                    playing = true;
+        loop {
+            match commands.try_recv() {
+                Ok(command) => {
+                    engine.apply(command);
                 }
-                Command::Pause => {
-                    shared.playing.store(false, Ordering::Relaxed);
-                    playing = false;
-                }
-                Command::Stop => {
-                    shared.playing.store(false, Ordering::Relaxed);
-                    playing = false;
-                    shared.clear();
-                    shared.reset_played();
-                    decoder.seek(0);
-                }
-                Command::Seek(frame) => {
-                    decoder.seek(frame);
-                    shared.clear();
-                    shared.reset_played();
-                }
-                Command::Select(index) => {
-                    shared.playing.store(false, Ordering::Relaxed);
-                    playing = false;
-                    shared.clear();
-                    shared.reset_played();
-                    match Decoder::new(bytes, &streams[index]) {
-                        Ok(fresh) => decoder = fresh,
-                        Err(err) => {
-                            let _ = events.send(Event::Failed(err.to_string()));
-                            return;
-                        }
-                    }
-                }
-            },
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => return,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
         }
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        if !playing {
-            std::thread::sleep(Duration::from_millis(10));
-            continue;
+        let changed = engine.poll();
+        let status = engine.status();
+        let due =
+            changed || last.as_ref() != Some(&status) || published.elapsed() >= PUBLISH_INTERVAL;
+        if due {
+            // A full channel means the window is behind. The newest status is
+            // the one that matters, so a dropped publish is harmless.
+            let _ = statuses.try_send(Message::Status(Box::new(status.clone())));
+            published = Instant::now();
+            last = Some(status);
         }
-        if shared.queued(device_channels) >= QUEUE_FRAMES / 2 {
-            std::thread::sleep(Duration::from_millis(5));
-            continue;
-        }
-        match decoder.decode_next(&mut buffer) {
-            Ok(0) => {
-                shared.playing.store(false, Ordering::Relaxed);
-                playing = false;
-                let _ = events.send(Event::Ended);
-            }
-            Ok(_) => {
-                let stream = &streams[selected];
-                shared.push(&buffer, stream.channels.max(1), device_channels);
-            }
-            Err(err) => {
-                shared.playing.store(false, Ordering::Relaxed);
-                playing = false;
-                let _ = events.send(Event::Failed(err.to_string()));
-            }
-        }
+        let sleep = if engine.is_running() {
+            Duration::from_millis(3)
+        } else {
+            Duration::from_millis(12)
+        };
+        std::thread::sleep(sleep);
     }
 }
 
 /// The audio part of the media window for an ADAT bank.
 pub struct AudioPlayer {
     bank: Bank,
-    shared: Option<Arc<Shared>>,
-    device: String,
-    device_channels: u16,
-    failure: Option<String>,
+    bytes: Arc<Vec<u8>>,
+    explorer: Entity<Explorer>,
+    root_file: PathBuf,
+    label: String,
+    shared: Option<Status>,
     worker: Option<Worker>,
     selected: usize,
-    transport: Transport,
-    base: u64,
-    position: u64,
     volume: f32,
     muted: bool,
-    message: Option<String>,
+    failure: Option<String>,
     timeline: Option<Bounds<Pixels>>,
     scrubbing: bool,
     scroll: UniformListScrollHandle,
@@ -232,22 +154,29 @@ pub struct AudioPlayer {
 }
 
 impl AudioPlayer {
-    pub fn new(bytes: Arc<Vec<u8>>, bank: Bank, selected: usize, cx: &mut Context<Self>) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bytes: Arc<Vec<u8>>,
+        bank: Bank,
+        selected: usize,
+        explorer: Entity<Explorer>,
+        root_file: PathBuf,
+        label: String,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let worker = Worker::spawn(Arc::clone(&bytes), bank.streams().to_vec(), selected);
         let mut player = Self {
             bank,
+            bytes,
+            explorer,
+            root_file,
+            label,
             shared: None,
-            device: String::new(),
-            device_channels: 2,
-            failure: None,
             worker,
             selected,
-            transport: Transport::Connecting,
-            base: 0,
-            position: 0,
             volume: 1.0,
             muted: false,
-            message: None,
+            failure: None,
             timeline: None,
             scrubbing: false,
             scroll: UniformListScrollHandle::new(),
@@ -256,7 +185,7 @@ impl AudioPlayer {
         player._ticker = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(60))
                     .await;
                 let keep = this.update(cx, |this, cx| this.poll(cx)).unwrap_or(false);
                 if !keep {
@@ -267,66 +196,47 @@ impl AudioPlayer {
         player
     }
 
-    /// Reads the worker's events and the device's frame counter.
+    /// Takes the newest status the worker published.
     fn poll(&mut self, cx: &mut Context<Self>) -> bool {
-        let mut events = Vec::new();
+        let mut messages = Vec::new();
         if let Some(worker) = &self.worker {
             loop {
-                match worker.events.try_recv() {
-                    Ok(event) => events.push(event),
+                match worker.statuses.try_recv() {
+                    Ok(message) => messages.push(message),
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => break,
                 }
             }
         }
-        for event in events {
-            match event {
-                Event::Opened {
-                    shared,
-                    device,
-                    channels,
-                } => {
-                    self.device = device;
-                    self.device_channels = channels;
-                    self.shared = Some(shared);
-                    if self.transport == Transport::Connecting {
-                        self.transport = Transport::Stopped;
+        let mut changed = false;
+        for message in messages {
+            match message {
+                Message::Status(status) => {
+                    if self.shared.as_ref() != Some(status.as_ref()) {
+                        self.shared = Some(*status);
+                        changed = true;
                     }
-                    self.apply_volume();
-                    cx.notify();
                 }
-                Event::Ended => {
-                    self.transport = Transport::Ended;
-                    self.position = self.total_frames();
-                    cx.notify();
-                }
-                Event::Failed(reason) => {
+                Message::Failed(reason) => {
                     self.failure = Some(reason);
-                    self.transport = Transport::Stopped;
-                    cx.notify();
+                    changed = true;
                 }
             }
         }
-        if let Some(shared) = &self.shared {
-            let position = self.base + shared.played();
-            let total = self.total_frames();
-            if self.transport == Transport::Ended {
-                // The decoder reached the last packet; the remaining device
-                // frames drain on their own and the timeline reads the end.
-                self.position = total;
-            } else if position != self.position {
-                self.position = position.min(total.max(position));
-            }
-            if self.transport == Transport::Playing && position >= total && total > 0 {
-                self.transport = Transport::Ended;
-                self.position = total;
-                cx.notify();
-            }
-            if self.transport == Transport::Playing {
-                cx.notify();
-            }
+        if changed {
+            cx.notify();
         }
         true
+    }
+
+    fn status(&self) -> Option<&Status> {
+        self.shared.as_ref()
+    }
+
+    fn transport(&self) -> Transport {
+        self.shared
+            .as_ref()
+            .map_or(Transport::Connecting, |status| status.transport)
     }
 
     fn stream(&self) -> &Stream {
@@ -341,17 +251,13 @@ impl AudioPlayer {
         self.stream().sample_rate.max(1)
     }
 
-    fn playable(&self) -> bool {
-        self.shared.is_some() && self.worker.is_some() && self.stream().playable()
+    fn position(&self) -> u64 {
+        self.shared.as_ref().map_or(0, |status| status.position)
     }
 
-    fn apply_volume(&self) {
-        if let Some(shared) = &self.shared {
-            shared
-                .volume
-                .store(self.volume.to_bits(), Ordering::Relaxed);
-            shared.muted.store(self.muted, Ordering::Relaxed);
-        }
+    /// Whether transport commands can act right now.
+    fn ready(&self) -> bool {
+        self.stream().playable() && self.failure.is_none()
     }
 
     fn send(&self, command: Command) {
@@ -361,51 +267,29 @@ impl AudioPlayer {
     }
 
     fn play(&mut self, cx: &mut Context<Self>) {
-        if !self.playable() || self.transport == Transport::Playing {
+        if !self.ready() || self.transport() == Transport::Playing {
             return;
         }
-        if self.position >= self.total_frames() && self.total_frames() > 0 {
-            self.seek_to(0, cx);
-        }
         self.send(Command::Play);
-        self.transport = Transport::Playing;
-        self.message = None;
         cx.notify();
     }
 
     fn pause(&mut self, cx: &mut Context<Self>) {
-        if self.transport != Transport::Playing {
+        if self.transport() != Transport::Playing {
             return;
         }
         self.send(Command::Pause);
-        self.transport = Transport::Paused;
-        self.position = self.base + self.shared.as_ref().map_or(0, |shared| shared.played());
         cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.send(Command::Stop);
-        if let Some(shared) = &self.shared {
-            shared.playing.store(false, Ordering::Relaxed);
-        }
-        self.transport = Transport::Stopped;
-        self.base = 0;
-        self.position = 0;
         cx.notify();
     }
 
     fn seek_to(&mut self, frame: u64, cx: &mut Context<Self>) {
         let frame = frame.min(self.total_frames());
         self.send(Command::Seek(frame));
-        if let Some(shared) = &self.shared {
-            shared.clear();
-            shared.reset_played();
-        }
-        self.base = frame;
-        self.position = frame;
-        if self.transport == Transport::Ended {
-            self.transport = Transport::Paused;
-        }
         cx.notify();
     }
 
@@ -413,18 +297,9 @@ impl AudioPlayer {
         if index >= self.bank.streams().len() || index == self.selected {
             return;
         }
-        let resume = self.transport == Transport::Playing;
         self.send(Command::Select(index));
         self.selected = index;
-        self.base = 0;
-        self.position = 0;
-        self.message = None;
-        if resume {
-            self.send(Command::Play);
-            self.transport = Transport::Playing;
-        } else if self.shared.is_some() {
-            self.transport = Transport::Stopped;
-        }
+        self.failure = None;
         cx.notify();
     }
 
@@ -441,6 +316,18 @@ impl AudioPlayer {
         self.select(index, cx);
         self.scroll
             .scroll_to_item(index, gpui::ScrollStrategy::Center);
+    }
+
+    fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume.clamp(0.0, 1.0);
+        self.send(Command::Volume(self.volume));
+        cx.notify();
+    }
+
+    fn toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.muted = !self.muted;
+        self.send(Command::Mute(self.muted));
+        cx.notify();
     }
 
     fn fraction_at(&self, position: Point<Pixels>) -> Option<f32> {
@@ -461,6 +348,19 @@ impl AudioPlayer {
         let rate = u64::from(rate.max(1));
         let seconds = frames / rate;
         format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+
+    /// Asks for a destination and writes the selected stream to it as WAV.
+    fn export_wav(&mut self, cx: &mut Context<Self>) {
+        let stream = self.stream().clone();
+        if !stream.playable() {
+            return;
+        }
+        let name = wav_name(&self.label, stream.index);
+        let bytes = Arc::clone(&self.bytes);
+        self.explorer.update(cx, |explorer, cx| {
+            explorer.start_export_wav(self.root_file.clone(), name, bytes, stream, cx);
+        });
     }
 
     fn render_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -510,23 +410,25 @@ impl AudioPlayer {
     }
 
     fn transport_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let playable = self.playable();
-        let playing = self.transport == Transport::Playing;
+        let ready = self.ready();
+        let playing = self.transport() == Transport::Playing;
         let total = self.total_frames();
+        let position = self.position();
         let fraction = if total == 0 {
             0.0
         } else {
-            (self.position as f32 / total as f32).clamp(0.0, 1.0)
+            (position as f32 / total as f32).clamp(0.0, 1.0)
         };
         let rate = self.sample_rate();
-        let elapsed = Self::clock(self.position, rate);
+        let elapsed = Self::clock(position, rate);
         let duration = Self::clock(total, rate);
         let volume = (self.volume * 100.0).round() as i32;
+        let can_export = self.stream().playable();
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .when(!playable, |el| el.opacity(0.6))
+            .when(!ready, |el| el.opacity(0.6))
             .child(
                 div()
                     .flex()
@@ -534,14 +436,14 @@ impl AudioPlayer {
                     .gap_1p5()
                     .child(
                         ui::small_button("media-previous", "Previous")
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| this.step_stream(false, cx))),
                     )
                     .child(
                         ui::small_button("media-play", if playing { "Pause" } else { "Play" })
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.transport == Transport::Playing {
+                                if this.transport() == Transport::Playing {
                                     this.pause(cx);
                                 } else {
                                     this.play(cx);
@@ -550,55 +452,54 @@ impl AudioPlayer {
                     )
                     .child(
                         ui::small_button("media-stop", "Stop")
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                     )
                     .child(
                         ui::small_button("media-next", "Next")
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| this.step_stream(true, cx))),
                     )
                     .child(
                         ui::small_button("media-back", "-10 s")
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let step = u64::from(this.sample_rate()) * 10;
-                                this.seek_to(this.position.saturating_sub(step), cx);
+                                this.seek_to(this.position().saturating_sub(step), cx);
                             })),
                     )
                     .child(
                         ui::small_button("media-forward", "+10 s")
-                            .when(!playable, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .when(!ready, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let step = u64::from(this.sample_rate()) * 10;
-                                this.seek_to(this.position.saturating_add(step), cx);
+                                this.seek_to(this.position().saturating_add(step), cx);
                             })),
                     )
                     .child(
                         ui::small_button("media-mute", if self.muted { "Unmute" } else { "Mute" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.muted = !this.muted;
-                                this.apply_volume();
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_mute(cx))),
                     )
                     .child(
                         ui::small_button("media-volume-down", "Volume -").on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.volume = (this.volume - 0.1).clamp(0.0, 1.0);
-                                this.apply_volume();
-                                cx.notify();
+                                let volume = this.volume - 0.1;
+                                this.set_volume(volume, cx);
                             },
                         )),
                     )
                     .child(
                         ui::small_button("media-volume-up", "Volume +").on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.volume = (this.volume + 0.1).clamp(0.0, 1.0);
-                                this.apply_volume();
-                                cx.notify();
+                                let volume = this.volume + 0.1;
+                                this.set_volume(volume, cx);
                             },
                         )),
+                    )
+                    .child(
+                        ui::small_button("media-export-wav", "Export WAV…")
+                            .when(!can_export, |el| el.text_color(rgb(theme::TEXT_DISABLED)))
+                            .on_click(cx.listener(|this, _, _, cx| this.export_wav(cx))),
                     )
                     .child(
                         div()
@@ -675,7 +576,7 @@ impl AudioPlayer {
                     .child(format!("{elapsed} / {duration}"))
                     .child(format!(
                         "{} · stream {} of {}",
-                        self.transport.label(),
+                        self.transport().label(),
                         self.selected + 1,
                         self.bank.streams().len()
                     )),
@@ -691,18 +592,24 @@ impl Render for AudioPlayer {
         // leave of the window.
         let list_height = (f32::from(window.bounds().size.height) - 330.0).max(120.0);
         let stream = self.stream().clone();
-        let rate = stream.sample_rate;
         let detail = format!(
             "#{selected} · {} · {} Hz · {} channel{} · {} packets · declared {} (unit not established)",
             stream.codec.name(),
-            rate,
+            stream.sample_rate,
             stream.channels,
             if stream.channels == 1 { "" } else { "s" },
             stream.packets,
             stream.declared
         );
         let failure = self.failure.clone();
-        let playable = self.playable();
+        let status = self.status().cloned();
+        let device = status
+            .as_ref()
+            .map(|status| status.device.clone())
+            .unwrap_or_default();
+        let message = status.as_ref().and_then(|status| status.message.clone());
+        let converted = status.as_ref().is_some_and(|status| status.converted);
+        let ready = self.ready();
         div()
             .flex()
             .flex_col()
@@ -715,10 +622,15 @@ impl Render for AudioPlayer {
                     .gap_2()
                     .text_color(rgb(theme::TEXT_MUTED))
                     .child(format!("{streams} streams"))
-                    .child(if self.device.is_empty() {
+                    .child(if device.is_empty() {
                         String::new()
                     } else {
-                        format!("· output {}", self.device)
+                        format!("· output {device}")
+                    })
+                    .child(if converted {
+                        format!("· converted from {} Hz", stream.sample_rate)
+                    } else {
+                        String::new()
                     }),
             )
             .child(
@@ -744,17 +656,19 @@ impl Render for AudioPlayer {
             )
             .child(div().flex_none().text_sm().child(detail))
             .child(self.transport_bar(cx))
-            .child(match failure {
-                Some(reason) => div()
+            .child(match (failure, message) {
+                (Some(reason), _) => div()
                     .text_color(rgb(theme::ERROR))
                     .child(reason)
                     .into_any_element(),
-                None => div()
+                (None, Some(message)) => div()
+                    .text_color(rgb(theme::ERROR))
+                    .child(message)
+                    .into_any_element(),
+                (None, None) => div()
                     .text_color(rgb(theme::TEXT_DISABLED))
-                    .child(if playable {
+                    .child(if ready {
                         "No stream starts on its own; choose Play. Video playback is not supported by this build."
-                    } else if self.shared.is_none() && self.worker.is_some() {
-                        "Opening the output device…"
                     } else {
                         "This stream is not decodable by this build."
                     })
@@ -766,6 +680,36 @@ impl Render for AudioPlayer {
 /// Maps a 0..=1 position on the timeline to a frame.
 pub fn fraction_to_frame(fraction: f32, total: u64) -> u64 {
     (fraction.clamp(0.0, 1.0) as f64 * total as f64).round() as u64
+}
+
+/// The suggested file name for a stream export: the bank and the stream index.
+fn wav_name(label: &str, stream: usize) -> String {
+    let stem = label
+        .rsplit(['!', '/', '\\'])
+        .next()
+        .unwrap_or(label)
+        .trim();
+    let stem = stem
+        .strip_suffix(".awc")
+        .or_else(|| stem.strip_suffix(".AWC"))
+        .unwrap_or(stem);
+    let sanitized: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let sanitized = sanitized.trim_matches('_').to_string();
+    let sanitized = if sanitized.is_empty() {
+        "stream".to_string()
+    } else {
+        sanitized
+    };
+    format!("{sanitized}-stream-{stream}.wav")
 }
 
 #[cfg(test)]
@@ -784,5 +728,16 @@ mod tests {
         assert_eq!(fraction_to_frame(-0.5, 1_000), 0);
         assert_eq!(fraction_to_frame(0.5, 1_000), 500);
         assert_eq!(fraction_to_frame(2.0, 1_000), 1_000);
+    }
+
+    #[test]
+    fn the_export_name_identifies_the_bank_and_the_stream() {
+        assert_eq!(
+            wav_name("D:/GTA VI/audio.rpf!0x0C8D.rpf!rad_ad_chaceys_01.awc", 3),
+            "rad_ad_chaceys_01-stream-3.wav"
+        );
+        assert_eq!(wav_name("0x1D85D5BD", 0), "0x1D85D5BD-stream-0.wav");
+        // A label with nothing usable still yields a name.
+        assert_eq!(wav_name("!!!", 2), "stream-stream-2.wav");
     }
 }

@@ -71,6 +71,8 @@ impl MediaViewer {
         let task = cx.spawn({
             let cancel = cancel.clone();
             let (root_file, resource) = (root_file.clone(), resource.clone());
+            let label = label.clone();
+            let explorer = explorer.clone();
             async move |this, cx| {
                 let result = cx
                     .background_spawn({
@@ -110,7 +112,15 @@ impl MediaViewer {
                                     {
                                         Some(first) => {
                                             let player = cx.new(|cx| {
-                                                AudioPlayer::new(bytes, bank, first, cx)
+                                                AudioPlayer::new(
+                                                    bytes,
+                                                    bank,
+                                                    first,
+                                                    explorer.clone(),
+                                                    root_file.clone(),
+                                                    label.clone(),
+                                                    cx,
+                                                )
                                             });
                                             (Some(player), None)
                                         }

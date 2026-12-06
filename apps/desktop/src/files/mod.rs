@@ -30,6 +30,7 @@ pub use executable::{Access, Executable};
 use std::sync::Arc;
 
 use lforge_binary::Source;
+use lforge_core::export::Overwrite;
 use lforge_core::output::Protected;
 use lforge_core::resource::ResourcePath;
 use serde::{Deserialize, Serialize};
@@ -435,6 +436,33 @@ pub fn export_with_guard(
     }
     temp.persist(dest).map_err(|err| err.error)?;
     Ok(written)
+}
+
+/// Writes one decoded audio stream to `dest` as a WAV file.
+///
+/// The export decodes the stream from its first packet and never reads the
+/// device or the player's position, so it produces the same file whatever the
+/// volume, the mute state or the playback state are. The destination is
+/// written through a temporary file beside it and finalised only when the
+/// stream decoded completely.
+pub fn export_wav(
+    bytes: &Arc<Vec<u8>>,
+    stream: &lforge_media::Stream,
+    dest: &Path,
+    overwrite: Overwrite,
+    protect: Option<&Protected>,
+    progress: &dyn Fn(u64),
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    lforge_core::export::save_stream_seekable(dest, overwrite, None, protect, progress, |file| {
+        lforge_media::wav::write_stream(file, bytes, stream, progress, cancel)
+            .map(|written| written.bytes)
+            .map_err(|err| match err {
+                lforge_media::Error::Cancelled => lforge_core::export::ExportError::Cancelled,
+                other => lforge_core::export::ExportError::Read(other.to_string()),
+            })
+    })
+    .map_err(|err| err.to_string())
 }
 
 /// Lists the direct children of a directory on disk. Never recurses.
