@@ -11,8 +11,11 @@ use std::time::Duration;
 use lforge_rage9::adat;
 
 mod opus;
+mod resample;
+pub mod wav;
 
 pub use opus::Decoder;
+pub use resample::Resampler;
 
 /// The codec a stream's packets are encoded with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +154,10 @@ pub enum Error {
     NoSuchStream(usize),
     Unsupported(Codec),
     Decode(String),
+    /// The stream cannot be written as a WAV file.
+    Wav(String),
+    /// The caller cancelled the work.
+    Cancelled,
 }
 
 impl fmt::Display for Error {
@@ -163,6 +170,8 @@ impl fmt::Display for Error {
                 write!(f, "codec {} is not supported", codec.name())
             }
             Error::Decode(reason) => write!(f, "the stream cannot be decoded: {reason}"),
+            Error::Wav(reason) => write!(f, "the stream cannot be written as WAV: {reason}"),
+            Error::Cancelled => f.write_str("the export was cancelled"),
         }
     }
 }
@@ -170,14 +179,19 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod fixtures {
+    //! Synthetic containers for the crate's own tests. No game data is used.
+
+    use lforge_rage9::adat;
 
     /// A CELT fullband stereo packet of 20 ms silence (RFC 6716 figure 2).
-    const SILENT: [u8; 3] = [0xFC, 0xFF, 0xFE];
+    pub const SILENT_STEREO: [u8; 3] = [0xFC, 0xFF, 0xFE];
+
+    /// The same packet in mono.
+    pub const SILENT_MONO: [u8; 3] = [0xF8, 0xFF, 0xFE];
 
     /// Builds a one-stream ADAT container of variant `0xFF21`.
-    fn container(codec: u8, packets: &[&[u8]]) -> Vec<u8> {
+    pub fn container(codec: u8, packets: &[&[u8]]) -> Vec<u8> {
         let streams = 1usize;
         let record_start = 0x14 + 10 * streams;
         let phrase_at = record_start + 2 * adat::RECORD_LEN as usize;
@@ -209,9 +223,23 @@ mod tests {
         bytes
     }
 
+    /// Builds a container of `count` copies of `silence`.
+    pub fn silence_bank(silence: &[u8], count: usize) -> Vec<u8> {
+        let packets: Vec<&[u8]> = std::iter::repeat_n(silence, count).collect();
+        container(adat::CODEC_FRAMED, &packets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use super::fixtures::{SILENT_STEREO, container};
+
     #[test]
     fn a_stream_reports_what_the_packets_establish() {
-        let bytes = container(adat::CODEC_FRAMED, &[&SILENT, &SILENT]);
+        let bytes = container(adat::CODEC_FRAMED, &[&SILENT_STEREO, &SILENT_STEREO]);
         let bank = Bank::open(&bytes).unwrap();
         let stream = &bank.streams()[0];
         assert_eq!(stream.codec, Codec::Opus);
@@ -231,17 +259,17 @@ mod tests {
         assert_eq!(stream.codec, Codec::Unsupported(adat::CODEC_SIZE_ONLY));
         assert!(!stream.playable());
         assert!(matches!(
-            Decoder::new(&bytes, stream),
+            Decoder::new(&Arc::new(bytes), stream),
             Err(Error::Unsupported(_))
         ));
     }
 
     #[test]
     fn decoding_yields_the_frames_the_packets_declare() {
-        let bytes = container(adat::CODEC_FRAMED, &[&SILENT, &SILENT]);
+        let bytes = container(adat::CODEC_FRAMED, &[&SILENT_STEREO, &SILENT_STEREO]);
         let bank = Bank::open(&bytes).unwrap();
         let stream = &bank.streams()[0];
-        let mut decoder = Decoder::new(&bytes, stream).unwrap();
+        let mut decoder = Decoder::new(&Arc::new(bytes), stream).unwrap();
         let mut out = Vec::new();
         assert_eq!(decoder.decode_next(&mut out).unwrap(), 960);
         assert_eq!(out.len(), 960 * 2);
@@ -252,10 +280,10 @@ mod tests {
 
     #[test]
     fn seeking_drops_the_frames_before_the_target() {
-        let bytes = container(adat::CODEC_FRAMED, &[&SILENT, &SILENT]);
+        let bytes = container(adat::CODEC_FRAMED, &[&SILENT_STEREO, &SILENT_STEREO]);
         let bank = Bank::open(&bytes).unwrap();
         let stream = &bank.streams()[0];
-        let mut decoder = Decoder::new(&bytes, stream).unwrap();
+        let mut decoder = Decoder::new(&Arc::new(bytes), stream).unwrap();
         let mut out = Vec::new();
         decoder.seek(1_000);
         assert_eq!(decoder.decode_next(&mut out).unwrap(), 920);
@@ -273,8 +301,8 @@ mod tests {
 
     #[test]
     fn a_stream_that_changes_its_channel_count_is_refused() {
-        let mono: [u8; 3] = [0xF8, 0xFF, 0xFE];
-        let bytes = container(adat::CODEC_FRAMED, &[&SILENT, &mono]);
+        let mono = super::fixtures::SILENT_MONO;
+        let bytes = container(adat::CODEC_FRAMED, &[&SILENT_STEREO, &mono]);
         let result = Bank::open(&bytes);
         assert!(matches!(result, Err(Error::Packets(_))), "{result:?}");
     }

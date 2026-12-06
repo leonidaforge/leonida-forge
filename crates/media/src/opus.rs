@@ -5,6 +5,9 @@
 //! maintained library used through its public API; no decoder code lives in
 //! this repository.
 
+use std::ops::Range;
+use std::sync::Arc;
+
 use symphonia_core::codecs::audio::well_known::CODEC_ID_OPUS;
 use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia_core::packet::PacketRef;
@@ -60,8 +63,12 @@ pub fn toc(packet: &[u8]) -> Option<Toc> {
 }
 
 /// Decodes one stream's packets into interleaved 16-bit samples.
-pub struct Decoder<'a> {
-    packets: Vec<&'a [u8]>,
+///
+/// The payload is held through an [`Arc`], so a player can keep the decoder
+/// across calls without borrowing the container.
+pub struct Decoder {
+    bytes: Arc<Vec<u8>>,
+    packets: Vec<Range<usize>>,
     next: usize,
     channels: u16,
     inner: OpusDecoder,
@@ -70,9 +77,9 @@ pub struct Decoder<'a> {
     skip: u64,
 }
 
-impl<'a> Decoder<'a> {
+impl Decoder {
     /// Builds a decoder for `stream` of the container in `bytes`.
-    pub fn new(bytes: &'a [u8], stream: &Stream) -> Result<Self, Error> {
+    pub fn new(bytes: &Arc<Vec<u8>>, stream: &Stream) -> Result<Self, Error> {
         if stream.codec != Codec::Opus {
             return Err(Error::Unsupported(stream.codec));
         }
@@ -89,6 +96,16 @@ impl<'a> Decoder<'a> {
                 stream.index
             )));
         }
+        // The packet slices borrow the payload; keep their positions instead so
+        // the decoder can own the payload.
+        let base = bytes.as_ptr() as usize;
+        let ranges: Vec<Range<usize>> = packets
+            .iter()
+            .map(|packet| {
+                let start = packet.as_ptr() as usize - base;
+                start..start + packet.len()
+            })
+            .collect();
         let mut head = Vec::with_capacity(19);
         head.extend_from_slice(b"OpusHead");
         head.push(1);
@@ -105,7 +122,8 @@ impl<'a> Decoder<'a> {
         let inner = OpusDecoder::try_new(&params, &AudioDecoderOptions::default())
             .map_err(|err| Error::Decode(err.to_string()))?;
         Ok(Self {
-            packets,
+            bytes: Arc::clone(bytes),
+            packets: ranges,
             next: 0,
             channels: stream.channels.max(1),
             inner,
@@ -130,9 +148,10 @@ impl<'a> Decoder<'a> {
     pub fn decode_next(&mut self, out: &mut Vec<i16>) -> Result<usize, Error> {
         out.clear();
         loop {
-            let Some(packet) = self.packets.get(self.next) else {
+            let Some(range) = self.packets.get(self.next) else {
                 return Ok(0);
             };
+            let packet = &self.bytes[range.clone()];
             self.next += 1;
             let toc = toc(packet)
                 .ok_or_else(|| Error::Packets("the packet has no readable frame header".into()))?;
