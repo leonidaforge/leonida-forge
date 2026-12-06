@@ -440,7 +440,7 @@ fn rds5_structure<R: Read + Seek>(
         for index in indices {
             let decodable = matches!(
                 container.blocks[index as usize].storage,
-                Storage::Zlib | Storage::Stored
+                Storage::Zlib | Storage::Stored | Storage::Bcpack(_)
             );
             if !decodable {
                 continue;
@@ -505,11 +505,11 @@ fn rds5_structure<R: Read + Seek>(
             "reason": "length is probable, content unknown",
         }));
     }
-    for block in container
-        .blocks
-        .iter()
-        .filter(|block| !block.storage.is_zlib() && block.storage != Storage::Unread)
-    {
+    for block in container.blocks.iter().filter(|block| {
+        !block.storage.is_zlib()
+            && block.storage != Storage::Unread
+            && !matches!(block.storage, Storage::Bcpack(_))
+    }) {
         unknown.push(json!({
             "offset": hex(block.offset),
             "length": block.stored_len,
@@ -519,6 +519,7 @@ fn rds5_structure<R: Read + Seek>(
                 Storage::ZlibHeaderMissing =>
                     "carries zlib class 0x20 but does not start with a zlib header",
                 Storage::Undecoded(_) => "storage class whose payload is not decoded",
+                Storage::Bcpack(_) => "BCPack block",
                 _ => "",
             },
         }));
@@ -610,7 +611,9 @@ fn rds5_structure<R: Read + Seek>(
             container
                 .blocks
                 .iter()
-                .filter(|block| block.storage == Storage::Undecoded(id))
+                .filter(|block| {
+                    block.storage == Storage::Undecoded(id) || block.storage == Storage::Bcpack(id)
+                })
                 .count(),
         ));
     }

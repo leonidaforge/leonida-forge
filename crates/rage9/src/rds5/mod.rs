@@ -15,10 +15,10 @@
 //! ```
 //!
 //! Block records carry a storage class in bits 24..29 of their first word.
-//! Two classes are decoded: `0x20` is one complete zlib stream and `0x00` is
-//! stored content of the block's virtual length. The other six observed
-//! classes are reported with their id and refused; no codec name is assigned
-//! to them.
+//! Three classes are decoded: `0x20` is one complete zlib stream, `0x00` is
+//! stored content of the block's virtual length, and `0x04` / `0x1C` are
+//! BCPack BC1 / BC7 chunks whose reconstruction is the block's virtual length.
+//! The other four observed classes keep their id and are refused.
 //!
 //! Two readings of the first word fit the observed population: a six-bit
 //! class in bits 24..29 with a 24-bit offset, or a four-bit class in bits
@@ -39,6 +39,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use flate2::{Decompress, FlushDecompress, Status as ZlibStatus};
+use lforge_bcpack::{self, Codec as BcpackCodec};
 
 /// The four bytes every container starts with.
 pub const MAGIC: [u8; 4] = *b"RDS5";
@@ -227,6 +228,9 @@ pub enum Storage {
     Zlib,
     /// Class `0x00`: stored content of the block's virtual length.
     Stored,
+    /// Class `0x04` (BC1) or `0x1C` (BC7): a BCPack chunk whose
+    /// reconstruction is the block's virtual length.
+    Bcpack(u8),
     /// Class `0x20` without a zlib header. This contradicts the class, so
     /// the block is reported and never decoded.
     ZlibHeaderMissing,
@@ -241,6 +245,7 @@ impl Storage {
         match self {
             Storage::Zlib => "zlib",
             Storage::Stored => "stored",
+            Storage::Bcpack(_) => "bcpack",
             Storage::ZlibHeaderMissing => "zlib_header_missing",
             Storage::Undecoded(_) => "undecoded",
             Storage::Unread => "unread",
@@ -257,6 +262,7 @@ impl Storage {
         match self {
             Storage::Zlib => Some(0x20),
             Storage::Stored => Some(0x00),
+            Storage::Bcpack(class) => Some(class),
             Storage::ZlibHeaderMissing => Some(0x20),
             Storage::Undecoded(id) => Some(id),
             Storage::Unread => None,
@@ -266,6 +272,7 @@ impl Storage {
     fn of(class: u8, head: &[u8]) -> Self {
         match class & 0x3C {
             0x00 => Storage::Stored,
+            0x04 | 0x1C => Storage::Bcpack(class & 0x3C),
             0x20 => {
                 if is_zlib_header(head) {
                     Storage::Zlib
@@ -793,7 +800,7 @@ pub fn decode_block<R: Read + Seek>(
         ))
     })?;
     match block.storage {
-        Storage::Zlib | Storage::Stored => {}
+        Storage::Zlib | Storage::Stored | Storage::Bcpack(_) => {}
         Storage::Unread => {
             return Err(invalid(format!(
                 "block {index} was not classified; classify the blocks first"
@@ -832,8 +839,9 @@ pub fn decode_block<R: Read + Seek>(
             }
             block.content_len
         }
-        // The virtual length is the inflated length of a zlib block. The
-        // stream must consume `content_len` stored bytes and produce it.
+        // The virtual length is the inflated length of a zlib block or the
+        // reconstructed block allocation of a BCPack block. The stored bytes
+        // must produce it.
         _ => block.virtual_len,
     };
     if len > limits.max_block_len {
@@ -859,6 +867,47 @@ pub fn decode_block<R: Read + Seek>(
             cancel,
             &mut sink,
         )?;
+        container.decoded_total += len;
+        return Ok(Decoded {
+            len,
+            stored_len: block.stored_len,
+            trailing: u64::from(block.padding),
+        });
+    }
+    if let Storage::Bcpack(class) = block.storage {
+        let codec = match class {
+            0x04 => BcpackCodec::Bc1,
+            0x1C => BcpackCodec::Bc7,
+            _ => {
+                return Err(invalid(format!(
+                    "block {index} uses BCPack class {class:#04x}, whose reconstruction is not implemented"
+                )));
+            }
+        };
+        let body_len = usize::try_from(block.content_len).map_err(|_| {
+            invalid(format!(
+                "block {index} stores more bytes than this process can index"
+            ))
+        })?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(body_len).map_err(|err| {
+            invalid(format!(
+                "cannot hold block {index}'s {body_len} BCPack bytes: {err}"
+            ))
+        })?;
+        body.resize(body_len, 0);
+        source.seek(SeekFrom::Start(block.offset))?;
+        source
+            .read_exact(&mut body)
+            .map_err(|err| invalid(format!("cannot read block {index}'s BCPack bytes: {err}")))?;
+        let output_len = usize::try_from(len).map_err(|_| {
+            invalid(format!(
+                "block {index} reconstructs to more bytes than this process can index"
+            ))
+        })?;
+        let decoded = lforge_bcpack::decode(codec, &body, output_len, cancel)
+            .map_err(|err| invalid(format!("block {index} BCPack: {err}")))?;
+        sink(&decoded).map_err(Error::Io)?;
         container.decoded_total += len;
         return Ok(Decoded {
             len,

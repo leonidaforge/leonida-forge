@@ -1762,14 +1762,16 @@ mod tests {
         assert_eq!(loaded.counts.scene_triangles, 328_096);
         assert_eq!(loaded.counts.scene_materials, 330);
         eprintln!("scene textures: {}", loaded.counts.scene_textures);
-        assert_eq!(loaded.counts.scene_textures, 899);
+        // The count is the resolved textures plus the 334 embedded ones. The
+        // 343 references that used to fail now resolve, so it rises by 343.
+        assert_eq!(loaded.counts.scene_textures, 1242);
         let textures = loaded.textures.expect("texture accounting");
         eprintln!("texture report: {textures:?}");
         assert_eq!(textures.lookups, 916);
-        assert_eq!(textures.resolved, 565);
-        assert_eq!(textures.unique, 277);
+        assert_eq!(textures.resolved, 908);
+        assert_eq!(textures.unique, 428);
         assert_eq!(textures.missing, 8);
-        assert_eq!(textures.failed, 343);
+        assert_eq!(textures.failed, 0);
         assert_eq!(textures.ambiguous, 0);
         assert!(!textures.limit_hit);
     }
