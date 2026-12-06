@@ -15,6 +15,7 @@ pub mod pso;
 pub mod rbf0;
 pub mod registry;
 pub mod resource;
+pub mod search;
 pub mod zip;
 
 use std::path::PathBuf;

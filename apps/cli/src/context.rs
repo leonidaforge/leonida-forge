@@ -65,7 +65,7 @@ impl Context {
         self.executable.as_ref().map(|context| context.path())
     }
 
-    fn options(&self) -> AccessOptions<'_> {
+    pub(crate) fn options(&self) -> AccessOptions<'_> {
         AccessOptions {
             executable: self.executable.as_ref(),
             executable_error: self.executable_error.as_deref(),

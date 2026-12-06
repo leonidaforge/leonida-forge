@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use clap::{Args, Subcommand};
 use lforge_core::access::{self, Archive, ArchiveEntry, Authentication, NestedLimits};
 use lforge_core::resource::{self, ResourcePath};
+use lforge_core::search::{self as core_search, Row, SearchOptions};
 use serde_json::{Value, json};
 
 use crate::CliError;
@@ -215,7 +216,7 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
             &context,
             names,
             &target,
-            &Filters {
+            &core_search::Filters {
                 name,
                 path,
                 hash,
@@ -223,6 +224,7 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
                 extension,
                 readable,
                 archive,
+                group: None,
             },
             recursive,
             depth,
@@ -376,25 +378,6 @@ fn size_text(size: Option<u64>) -> String {
         .unwrap_or_else(|| "-".to_string())
 }
 
-/// One row of a listing or search: the entry, its canonical path, and how deep
-/// in the archive chain it was found.
-struct Row {
-    path: ResourcePath,
-    entry: ArchiveEntry,
-    depth: usize,
-    archive: String,
-}
-
-/// A traversal's side effects: entries that could not be entered, and whether
-/// a budget stopped it.
-#[derive(Default)]
-struct Traversal {
-    rows: Vec<Row>,
-    skipped: Vec<String>,
-    opened: usize,
-    truncated: bool,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn ls(
     context: &Context,
@@ -408,7 +391,6 @@ fn ls(
 ) -> Result<(), CliError> {
     let selection = context.select(text, names).map_err(unresolved_error)?;
     let mut archive = selection.archive;
-    let mut entries = selection.entries;
     let mut base = if let Some(prefix) = &selection.prefix {
         format!("{}!{prefix}", archive.path.archive_display())
     } else {
@@ -416,28 +398,25 @@ fn ls(
     };
     // A path that names an archive selects what is inside it, not the entry
     // that stores it.
-    if selection.single && entries.first().is_some_and(ArchiveEntry::is_archive_type) {
-        let entry = entries.first().expect("one entry").clone();
+    if selection.single
+        && selection
+            .entries
+            .first()
+            .is_some_and(ArchiveEntry::is_archive_type)
+    {
+        let entry = selection.entries.first().expect("one entry").clone();
         let (child, _) = context.open_child(&archive, &entry, NestedLimits::default())?;
         base = child.path.archive_display();
         archive = child;
-        let tables = context.tables(archive.origin(), names)?;
-        entries = archive.entries(&tables);
     }
-    let mut traversal = Traversal::default();
-    let mut limits = NestedLimits::default();
-    descend(
-        context,
-        names,
+    let tables = context.tables(archive.origin(), names)?;
+    let traversal = core_search::traverse(
         &archive,
-        entries,
-        if recursive {
-            depth.unwrap_or(usize::MAX)
-        } else {
-            0
-        },
-        &mut limits,
-        &mut traversal,
+        &tables,
+        recursive,
+        depth,
+        NestedLimits::default(),
+        &context.options(),
     );
     let total = traversal.rows.len();
     let offset = offset.min(total);
@@ -539,176 +518,12 @@ fn opened_archives(count: usize, nested: bool) -> String {
     format!("{count} {noun}{plural}")
 }
 
-/// An archive on the traversal stack: the caller's root or an opened child.
-enum WalkArchive<'a> {
-    Root(&'a Archive),
-    Child(Box<Archive>),
-}
-
-impl WalkArchive<'_> {
-    fn get(&self) -> &Archive {
-        match self {
-            Self::Root(archive) => archive,
-            Self::Child(archive) => archive,
-        }
-    }
-}
-
-struct DescendFrame<'a> {
-    archive: WalkArchive<'a>,
-    entries: Vec<ArchiveEntry>,
-    next: usize,
-    depth: usize,
-    depth_left: usize,
-}
-
-/// Appends `entries` to `traversal`, then enters the archives among them when
-/// `depth_left` allows it. The explicit stack keeps a deep tree from growing
-/// the call stack, and an archive that cannot be entered never changes the
-/// access mode of another.
-#[allow(clippy::too_many_arguments)]
-fn descend(
-    context: &Context,
-    names: &[PathBuf],
-    archive: &Archive,
-    entries: Vec<ArchiveEntry>,
-    depth_left: usize,
-    limits: &mut NestedLimits,
-    traversal: &mut Traversal,
-) {
-    let mut stack = vec![DescendFrame {
-        archive: WalkArchive::Root(archive),
-        entries,
-        next: 0,
-        depth: 0,
-        depth_left,
-    }];
-    while let Some(frame) = stack.last_mut() {
-        let Some(entry) = frame.entries.get(frame.next).cloned() else {
-            stack.pop();
-            continue;
-        };
-        frame.next += 1;
-        let archive = frame.archive.get();
-        let path = archive.entry_path(&entry);
-        let depth = frame.depth;
-        let enterable = frame.depth_left > 0 && entry.is_archive_type();
-        traversal.rows.push(Row {
-            path: path.clone(),
-            entry: entry.clone(),
-            depth,
-            archive: archive.path.archive_display(),
-        });
-        if !enterable {
-            continue;
-        }
-        match context.open_child(archive, &entry, *limits) {
-            Ok((child, spent)) => {
-                limits.spooled = limits.spooled.saturating_add(spent);
-                traversal.opened += 1;
-                let child_entries = match context.tables(child.origin(), names) {
-                    Ok(tables) => child.entries(&tables),
-                    Err(reason) => {
-                        traversal
-                            .skipped
-                            .push(format!("{}: {reason}", child.path.archive_display()));
-                        continue;
-                    }
-                };
-                let depth_left = frame.depth_left - 1;
-                stack.push(DescendFrame {
-                    archive: WalkArchive::Child(Box::new(child)),
-                    entries: child_entries,
-                    next: 0,
-                    depth: depth + 1,
-                    depth_left,
-                });
-            }
-            Err(reason) => traversal
-                .skipped
-                .push(format!("{}: {reason}", path.display())),
-        }
-    }
-}
-
-/// The filters `archive search` applies. Every one of them must match.
-struct Filters {
-    name: Option<String>,
-    path: Option<String>,
-    hash: Option<lforge_rage9::rpf::names::Key>,
-    type_id: Option<u8>,
-    extension: Option<String>,
-    readable: Option<bool>,
-    archive: Option<String>,
-}
-
-impl Filters {
-    fn matches(&self, row: &Row) -> bool {
-        if let Some(name) = &self.name {
-            let needle = name.to_ascii_lowercase();
-            let entry = &row.entry;
-            let named = entry
-                .id
-                .name
-                .as_deref()
-                .is_some_and(|name| name.to_ascii_lowercase().contains(&needle))
-                || entry.id.file_label().to_ascii_lowercase().contains(&needle);
-            if !named {
-                return false;
-            }
-        }
-        if let Some(path) = &self.path
-            && !row
-                .path
-                .display()
-                .to_ascii_lowercase()
-                .contains(&path.to_ascii_lowercase())
-        {
-            return false;
-        }
-        if let Some(hash) = self.hash
-            && row.entry.key != Some(hash)
-        {
-            return false;
-        }
-        if let Some(type_id) = self.type_id
-            && row.entry.type_id != Some(type_id)
-        {
-            return false;
-        }
-        if let Some(extension) = &self.extension {
-            let confirmed = row
-                .entry
-                .extension
-                .as_deref()
-                .is_some_and(|confirmed| confirmed.eq_ignore_ascii_case(extension));
-            if !confirmed {
-                return false;
-            }
-        }
-        if let Some(readable) = self.readable
-            && row.entry.readable() != Some(readable)
-        {
-            return false;
-        }
-        if let Some(archive) = &self.archive
-            && !row
-                .archive
-                .to_ascii_lowercase()
-                .contains(&archive.to_ascii_lowercase())
-        {
-            return false;
-        }
-        true
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn search(
     context: &Context,
     names: &[PathBuf],
     target: &std::path::Path,
-    filters: &Filters,
+    filters: &core_search::Filters,
     recursive: bool,
     depth: Option<usize>,
     offset: usize,
@@ -722,54 +537,36 @@ fn search(
             target.display()
         )));
     }
-    let (archives, walk_truncated) =
-        access::collect_archives(target, access::ScanLimits::unlimited(), &cancel)?;
+    let access = context.options();
+    let options = SearchOptions {
+        recursive,
+        depth,
+        nested: NestedLimits::default(),
+        max_matches: None,
+        executable: access.executable,
+        executable_error: access.executable_error,
+        name_files: names,
+    };
     let mut rows: Vec<Row> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
-    let mut truncated = walk_truncated;
-    let mut opened = 0usize;
-    for file in &archives {
-        let archive = match context.open(file) {
-            Ok(archive) => archive,
-            Err(reason) => {
-                skipped.push(format!("{}: {reason}", file.display()));
-                continue;
+    let summary = core_search::search(
+        target,
+        filters,
+        &options,
+        &mut |event| {
+            if let core_search::Event::Match(row) = event {
+                rows.push(*row);
             }
-        };
-        opened += 1;
-        let tables = match context.tables(archive.origin(), names) {
-            Ok(tables) => tables,
-            Err(reason) => {
-                skipped.push(format!("{}: {reason}", file.display()));
-                continue;
-            }
-        };
-        let entries = archive.entries(&tables);
-        let mut traversal = Traversal::default();
-        let mut limits = NestedLimits::default();
-        descend(
-            context,
-            names,
-            &archive,
-            entries,
-            if recursive {
-                depth.unwrap_or(usize::MAX)
-            } else {
-                0
-            },
-            &mut limits,
-            &mut traversal,
-        );
-        opened += traversal.opened;
-        truncated |= traversal.truncated;
-        skipped.extend(traversal.skipped);
-        rows.extend(traversal.rows);
-    }
-    let matched: Vec<&Row> = rows.iter().filter(|row| filters.matches(row)).collect();
-    let total = matched.len();
-    let shown: Vec<&&Row> = matched.iter().skip(offset).take(limit).collect();
+            core_search::Flow::Continue
+        },
+        &cancel,
+    )
+    .map_err(CliError::failure)?;
+    let total = rows.len();
+    let shown: Vec<&Row> = rows.iter().skip(offset).take(limit).collect();
     let output_complete = offset + shown.len() == total;
-    let traversal_complete = !truncated && skipped.is_empty();
+    let truncated = summary.truncated || summary.limit_reached;
+    let traversal_complete = !truncated && summary.skipped.is_empty();
+    let opened = summary.archives_opened;
     if json {
         let entries: Vec<Value> = shown
             .iter()
@@ -791,7 +588,7 @@ fn search(
             "traversal_complete": traversal_complete,
             "traversal_limit_reached": truncated,
             "output_complete": output_complete,
-            "skipped": skipped,
+            "skipped": summary.skipped,
             "entries": entries,
         });
         print_json(&document)?;
@@ -812,8 +609,14 @@ fn search(
             row.path.display()
         );
     }
-    print_traversal_state(traversal_complete, truncated, opened, &skipped, false);
-    for skipped in &skipped {
+    print_traversal_state(
+        traversal_complete,
+        truncated,
+        opened,
+        &summary.skipped,
+        false,
+    );
+    for skipped in &summary.skipped {
         println!("skipped: {skipped}");
     }
     Ok(())
@@ -949,6 +752,21 @@ struct Inspection {
 impl Inspection {
     fn inspected(&self) -> usize {
         self.rows.iter().filter(|row| row.result.is_ok()).count()
+    }
+}
+
+/// An archive on a traversal stack: the caller's root or an opened child.
+enum WalkArchive<'a> {
+    Root(&'a Archive),
+    Child(Box<Archive>),
+}
+
+impl WalkArchive<'_> {
+    fn get(&self) -> &Archive {
+        match self {
+            Self::Root(archive) => archive,
+            Self::Child(archive) => archive,
+        }
     }
 }
 
