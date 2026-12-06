@@ -552,7 +552,7 @@ fn classifies_blocks_by_class_id_and_header() {
     assert_eq!(done, 3);
     assert_eq!(container.blocks[0].storage, Storage::Zlib);
     assert_eq!(container.blocks[1].storage, Storage::ZlibHeaderMissing);
-    assert_eq!(container.blocks[2].storage, Storage::Bcpack(0x04));
+    assert_eq!(container.blocks[2].storage, Storage::Undecoded(0x04));
     assert_eq!(container.blocks[2].class_id, 0x04);
     assert_eq!(container.blocks_zlib(), 1);
 
@@ -832,12 +832,12 @@ fn classifies_every_observed_class() {
         .unwrap();
     let expected = [
         Storage::Stored,
-        Storage::Bcpack(0x04),
+        Storage::Undecoded(0x04),
         Storage::Undecoded(0x0C),
         Storage::Undecoded(0x10),
         Storage::Undecoded(0x14),
         Storage::Undecoded(0x18),
-        Storage::Bcpack(0x1C),
+        Storage::Undecoded(0x1C),
         Storage::Zlib,
     ];
     let actual: Vec<Storage> = container.blocks.iter().map(|block| block.storage).collect();
@@ -1233,7 +1233,7 @@ fn refuses_a_texture_whose_block_class_is_undecoded() {
 }
 
 #[test]
-fn refuses_a_bcpack_block_that_does_not_decode() {
+fn refuses_a_bcpack_block_instead_of_reconstructing_it() {
     let bytes = Build {
         classes: vec![0x04],
         ..Build::default()
@@ -1257,7 +1257,7 @@ fn refuses_a_bcpack_block_that_does_not_decode() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("BCPack"), "{err}");
+    assert!(err.contains("storage class 0x04"), "{err}");
 }
 
 #[test]

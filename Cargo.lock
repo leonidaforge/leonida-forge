@@ -2766,10 +2766,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lforge-bcpack"
-version = "0.1.0"
-
-[[package]]
 name = "lforge-binary"
 version = "0.1.0"
 dependencies = [
@@ -2882,7 +2878,6 @@ dependencies = [
  "flate2",
  "glam",
  "iced-x86",
- "lforge-bcpack",
  "lforge-binary",
  "lforge-scene",
  "log",

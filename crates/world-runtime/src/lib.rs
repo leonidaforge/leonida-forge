@@ -1762,16 +1762,18 @@ mod tests {
         assert_eq!(loaded.counts.scene_triangles, 328_096);
         assert_eq!(loaded.counts.scene_materials, 330);
         eprintln!("scene textures: {}", loaded.counts.scene_textures);
-        // The count is the resolved textures plus the 334 embedded ones. The
-        // 343 references that used to fail now resolve, so it rises by 343.
-        assert_eq!(loaded.counts.scene_textures, 1242);
+        // BCPack reconstruction is not shipped: every reference whose mip chain
+        // needs classes 0x04, 0x0C, 0x10, 0x14, 0x18 or 0x1C fails again, so
+        // the count returns to the pre-decoder baseline. The 334 embedded
+        // textures are included.
+        assert_eq!(loaded.counts.scene_textures, 899);
         let textures = loaded.textures.expect("texture accounting");
         eprintln!("texture report: {textures:?}");
         assert_eq!(textures.lookups, 916);
-        assert_eq!(textures.resolved, 908);
-        assert_eq!(textures.unique, 428);
+        assert_eq!(textures.resolved, 565);
+        assert_eq!(textures.unique, 277);
         assert_eq!(textures.missing, 8);
-        assert_eq!(textures.failed, 0);
+        assert_eq!(textures.failed, 343);
         assert_eq!(textures.ambiguous, 0);
         assert!(!textures.limit_hit);
     }
