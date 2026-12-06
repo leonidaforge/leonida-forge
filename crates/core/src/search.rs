@@ -1,14 +1,15 @@
 //! Archive search shared by the CLI and the desktop.
 //!
-//! One run opens every archive of a scope and streams matches to a sink. The
-//! name tables are loaded once per archive file, nested archives are entered
-//! within one spool budget, and a match limit or cancellation stops the walk
-//! with a summary that says what happened. Nothing is indexed or persisted.
+//! One run opens every archive of a scope and streams matches to a sink. Root
+//! archives can be read on several threads while the sink still receives them
+//! in scope order. Nested archives are entered within one spool budget, and a
+//! match limit or cancellation stops the walk with a summary that says what
+//! happened. Nothing is indexed or persisted.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 use lforge_rage9::rpf::names::Key;
 
@@ -203,6 +204,10 @@ pub struct SearchOptions<'a> {
     pub executable_error: Option<&'a str>,
     /// Name files to read beside each archive's own table, in order.
     pub name_files: &'a [PathBuf],
+    /// Root archives read at once. One reads them one after another, in scope
+    /// order. Values above one keep the output order: results are handed to
+    /// the sink root by root, exactly as a single reader would produce them.
+    pub workers: usize,
 }
 
 impl Default for SearchOptions<'_> {
@@ -215,6 +220,7 @@ impl Default for SearchOptions<'_> {
             executable: None,
             executable_error: None,
             name_files: &[],
+            workers: 1,
         }
     }
 }
@@ -287,66 +293,250 @@ pub fn search(
         archives_done: 0,
         total: archives.len(),
     });
-    let mut tables: HashMap<PathBuf, Arc<NameTables>> = HashMap::new();
-    let mut stopped = false;
+    let workers = options.workers.max(1).min(archives.len().max(1));
+    if workers == 1 {
+        sweep_in_order(&archives, filters, options, sink, cancel, &mut summary);
+    } else {
+        sweep_in_parallel(
+            &archives,
+            filters,
+            options,
+            sink,
+            cancel,
+            &mut summary,
+            workers,
+        );
+    }
+    summary.complete = !summary.cancelled
+        && !summary.limit_reached
+        && !summary.truncated
+        && summary.skipped.is_empty();
+    Ok(summary)
+}
+
+/// Reads every root archive on this thread, handing each result to the sink
+/// before the next one is read.
+fn sweep_in_order(
+    archives: &[PathBuf],
+    filters: &Filters,
+    options: &SearchOptions<'_>,
+    sink: &mut dyn FnMut(Event) -> Flow,
+    cancel: &AtomicBool,
+    summary: &mut Summary,
+) {
     for (index, file) in archives.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             summary.cancelled = true;
             break;
         }
-        if stopped {
-            break;
-        }
         let archive_name = canonical_root(file);
-        if sink(Event::ArchiveStarted {
+        if (sink)(Event::ArchiveStarted {
             archive: archive_name.clone(),
         }) == Flow::Stop
         {
             summary.limit_reached = true;
             break;
         }
-        let access_options = AccessOptions {
-            executable: options.executable,
-            executable_error: options.executable_error,
-            cancel,
-        };
-        let root_path = ResourcePath::root(canonical_root(file));
-        let archive = match Archive::open_file(file, root_path, &access_options) {
-            Ok(archive) => archive,
-            Err(err) => {
-                summary.skipped.push(format!("{}: {err}", file.display()));
-                sink(Event::Skipped {
-                    archive: archive_name,
-                    error: err.to_string(),
-                });
-                sink(Event::Progress {
-                    archives_done: index + 1,
-                    total: archives.len(),
-                });
-                continue;
-            }
-        };
-        summary.archives_opened += 1;
-        let names = match tables.get(file) {
-            Some(names) => Arc::clone(names),
-            None => {
-                let names = match access::load_name_tables(file, options.name_files) {
-                    Ok(names) => Arc::new(names),
-                    Err(reason) => {
-                        summary
-                            .skipped
-                            .push(format!("{}: {reason}", file.display()));
-                        sink(Event::Skipped {
-                            archive: archive_name,
-                            error: reason,
-                        });
-                        continue;
+        let part = read_root(file, &archive_name, filters, options, sink, cancel);
+        let stopped = part.stopped;
+        merge(summary, part.summary);
+        (sink)(Event::Progress {
+            archives_done: index + 1,
+            total: archives.len(),
+        });
+        if stopped {
+            summary.limit_reached = true;
+            break;
+        }
+    }
+}
+
+/// Reads root archives on several threads but hands the results to the sink in
+/// scope order, so a run with workers produces the rows, the skipped list and
+/// the counts of a run without them.
+fn sweep_in_parallel(
+    archives: &[PathBuf],
+    filters: &Filters,
+    options: &SearchOptions<'_>,
+    sink: &mut dyn FnMut(Event) -> Flow,
+    cancel: &AtomicBool,
+    summary: &mut Summary,
+    workers: usize,
+) {
+    let total = archives.len();
+    // Each worker may run ahead of the row being handed over, but only within
+    // this window, which bounds rows held for roots the sink has not reached.
+    let window = (workers * 2).max(1);
+    let next = AtomicUsize::new(0);
+    let shared = Mutex::new(Slots {
+        runs: (0..total).map(|_| None).collect(),
+        handed: 0,
+    });
+    let ready = Condvar::new();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return;
                     }
-                };
-                tables.insert(file.clone(), Arc::clone(&names));
-                names
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= total {
+                        return;
+                    }
+                    // Wait for the sink to get within the window. The wait has
+                    // a deadline so a cancelled run leaves promptly.
+                    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+                    while index >= guard.handed + window {
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (held, _) = ready
+                            .wait_timeout(guard, Duration::from_millis(20))
+                            .unwrap_or_else(|err| err.into_inner());
+                        guard = held;
+                    }
+                    drop(guard);
+                    let file = &archives[index];
+                    let archive_name = canonical_root(file);
+                    let mut run = RootRun::default();
+                    {
+                        let events = &mut run.events;
+                        let mut buffer = |event: Event| {
+                            events.push(event);
+                            Flow::Continue
+                        };
+                        let part =
+                            read_root(file, &archive_name, filters, options, &mut buffer, cancel);
+                        run.summary = part.summary;
+                        run.stopped = part.stopped;
+                    }
+                    let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+                    guard.runs[index] = Some(run);
+                    drop(guard);
+                    ready.notify_all();
+                }
+            });
+        }
+        for index in 0..total {
+            let run = {
+                let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+                loop {
+                    if let Some(run) = guard.runs[index].take() {
+                        break Some(run);
+                    }
+                    // Cancelling does not wait for roots still being read.
+                    if cancel.load(Ordering::Relaxed) {
+                        break None;
+                    }
+                    let (held, _) = ready
+                        .wait_timeout(guard, Duration::from_millis(20))
+                        .unwrap_or_else(|err| err.into_inner());
+                    guard = held;
+                }
+            };
+            let Some(run) = run else {
+                summary.cancelled = true;
+                break;
+            };
+            let stopped = run.stopped;
+            let mut stop = false;
+            for event in run.events {
+                if (sink)(event) == Flow::Stop {
+                    stop = true;
+                    break;
+                }
             }
-        };
+            merge(summary, run.summary);
+            {
+                let mut guard = shared.lock().unwrap_or_else(|err| err.into_inner());
+                guard.handed = index + 1;
+            }
+            ready.notify_all();
+            if stop {
+                summary.limit_reached = true;
+                break;
+            }
+            (sink)(Event::Progress {
+                archives_done: index + 1,
+                total,
+            });
+            if stopped {
+                summary.limit_reached = true;
+                break;
+            }
+        }
+    });
+}
+
+/// Root results ready to be handed over, and how many roots the sink has seen.
+struct Slots {
+    runs: Vec<Option<RootRun>>,
+    handed: usize,
+}
+
+/// What one root archive produced.
+#[derive(Default)]
+struct RootRun {
+    events: Vec<Event>,
+    summary: Summary,
+    stopped: bool,
+}
+
+/// One root archive's counts and whether it stopped early.
+struct RootReport {
+    summary: Summary,
+    stopped: bool,
+}
+
+/// Opens one root archive and walks it, reporting through `sink`.
+fn read_root(
+    file: &Path,
+    archive_name: &str,
+    filters: &Filters,
+    options: &SearchOptions<'_>,
+    sink: &mut dyn FnMut(Event) -> Flow,
+    cancel: &AtomicBool,
+) -> RootReport {
+    let mut summary = Summary::default();
+    let access_options = AccessOptions {
+        executable: options.executable,
+        executable_error: options.executable_error,
+        cancel,
+    };
+    let root_path = ResourcePath::root(canonical_root(file));
+    let archive = match Archive::open_file(file, root_path, &access_options) {
+        Ok(archive) => archive,
+        Err(err) => {
+            summary.skipped.push(format!("{}: {err}", file.display()));
+            sink(Event::Skipped {
+                archive: archive_name.to_string(),
+                error: err.to_string(),
+            });
+            return RootReport {
+                summary,
+                stopped: false,
+            };
+        }
+    };
+    summary.archives_opened += 1;
+    let names = match access::load_name_tables(file, options.name_files) {
+        Ok(names) => names,
+        Err(reason) => {
+            summary
+                .skipped
+                .push(format!("{}: {reason}", file.display()));
+            sink(Event::Skipped {
+                archive: archive_name.to_string(),
+                error: reason,
+            });
+            return RootReport {
+                summary,
+                stopped: false,
+            };
+        }
+    };
+    let walk_stopped = {
         let mut walk = Walk {
             filters,
             options,
@@ -356,20 +546,22 @@ pub fn search(
             stopped: false,
         };
         walk.descend(&archive, &names);
-        if walk.stopped {
-            stopped = true;
-            summary.limit_reached = true;
-        }
-        sink(Event::Progress {
-            archives_done: index + 1,
-            total: archives.len(),
-        });
+        walk.stopped
+    };
+    RootReport {
+        summary,
+        stopped: walk_stopped,
     }
-    summary.complete = !summary.cancelled
-        && !summary.limit_reached
-        && !summary.truncated
-        && summary.skipped.is_empty();
-    Ok(summary)
+}
+
+/// Folds one root archive's counts into the run's.
+fn merge(into: &mut Summary, from: Summary) {
+    into.cancelled |= from.cancelled;
+    into.limit_reached |= from.limit_reached;
+    into.truncated |= from.truncated;
+    into.archives_opened += from.archives_opened;
+    into.matched += from.matched;
+    into.skipped.extend(from.skipped);
 }
 
 struct Frame<'a> {

@@ -45,6 +45,71 @@ fn no_cancel() -> AtomicBool {
     AtomicBool::new(false)
 }
 
+/// The same run with a chosen number of root archives read at once.
+fn run_with_workers(
+    scope: &Path,
+    filters: &Filters,
+    workers: usize,
+) -> (Vec<lforge_core::search::Row>, Summary) {
+    let options = SearchOptions {
+        recursive: true,
+        workers,
+        ..SearchOptions::default()
+    };
+    let mut rows = Vec::new();
+    let summary = search(
+        scope,
+        filters,
+        &options,
+        &mut |event| {
+            if let Event::Match(row) = event {
+                rows.push(*row);
+            }
+            Flow::Continue
+        },
+        &no_cancel(),
+    )
+    .unwrap();
+    (rows, summary)
+}
+
+#[test]
+fn reading_roots_on_several_threads_keeps_the_rows_in_scope_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let files = ["alpha.rpf", "beta.rpf", "gamma.rpf", "delta.rpf"];
+    for (index, file) in files.iter().enumerate() {
+        let name = format!("seen{index}.txt");
+        write_archive(
+            temp.path(),
+            file,
+            &assemble(&[named(name.as_bytes(), &name)], &[]),
+        );
+        fs::write(
+            temp.path().join(format!("{file}.names.txt")),
+            key32_line(&name),
+        )
+        .unwrap();
+    }
+    let filters = Filters {
+        name: Some("seen".to_string()),
+        ..Filters::default()
+    };
+
+    let (one, one_summary) = run_with_workers(temp.path(), &filters, 1);
+    let (four, four_summary) = run_with_workers(temp.path(), &filters, 4);
+    let paths = |rows: &[lforge_core::search::Row]| {
+        rows.iter()
+            .map(|row| row.path.display().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(one.len(), 4, "one match per archive");
+    assert_eq!(paths(&one), paths(&four), "the row order does not change");
+    assert_eq!(one_summary.matched, four_summary.matched);
+    assert_eq!(one_summary.archives_opened, four_summary.archives_opened);
+    assert_eq!(one_summary.skipped, four_summary.skipped);
+    assert!(four_summary.complete);
+}
+
 /// A named row whose name is in the archive's sidecar table. Type 255 uses
 /// the 32-bit key class, so the name is a `key32` of the full name.
 fn named(payload: &[u8], name: &str) -> Spec {

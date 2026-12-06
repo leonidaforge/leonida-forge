@@ -160,6 +160,11 @@ impl SearchWindow {
                     executable: core.executable(),
                     executable_error: core.executable_error(),
                     name_files: &[],
+                    // Leave cores for the window: the run is already CPU-heavy
+                    // per root archive.
+                    workers: std::thread::available_parallelism()
+                        .map(|count| count.get().min(4))
+                        .unwrap_or(1),
                 };
                 let result = search::search(
                     &root,

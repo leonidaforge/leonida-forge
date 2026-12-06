@@ -122,6 +122,9 @@ pub enum Command {
         /// The most matches to show
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        /// Root archives to read at once. 0 picks a bounded default
+        #[arg(long, default_value_t = 0)]
+        workers: usize,
         /// Print as JSON
         #[arg(long)]
         json: bool,
@@ -211,6 +214,7 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
             depth,
             offset,
             limit,
+            workers,
             json,
         } => search(
             &context,
@@ -230,6 +234,7 @@ pub fn run(options: GroupOptions, command: Command) -> Result<(), CliError> {
             depth,
             offset,
             limit,
+            workers,
             json,
         ),
         Command::Inspect {
@@ -376,6 +381,15 @@ fn archive_info(archive: &Archive, json: bool) -> Result<(), CliError> {
 fn size_text(size: Option<u64>) -> String {
     size.map(|size| size.to_string())
         .unwrap_or_else(|| "-".to_string())
+}
+
+/// The most root archives one search reads at once when the caller does not
+/// choose. Root archives are independent, but each one keeps a spool busy while
+/// it decodes nested payloads, so the count stays below the core count.
+pub fn default_workers() -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get().min(8))
+        .unwrap_or(1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -528,6 +542,7 @@ fn search(
     depth: Option<usize>,
     offset: usize,
     limit: usize,
+    workers: usize,
     json: bool,
 ) -> Result<(), CliError> {
     let cancel = AtomicBool::new(false);
@@ -546,6 +561,11 @@ fn search(
         executable: access.executable,
         executable_error: access.executable_error,
         name_files: names,
+        workers: if workers == 0 {
+            default_workers()
+        } else {
+            workers
+        },
     };
     let mut rows: Vec<Row> = Vec::new();
     let summary = core_search::search(
