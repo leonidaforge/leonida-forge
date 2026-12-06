@@ -9,11 +9,10 @@ format can be parsed without its fields being understood. A positive cell here
 does not upgrade a research claim, and a gap in research does not by itself
 limit the application.
 
-Assessment revision `193b311`, from the recognisers in `crates/core/src/inspect.rs`,
-the classifier in `crates/core/src/classify.rs`, the archive commands and the
-format documents under `docs/formats/`. No new sample run was made for this
-document. Where a cell says validated, the evidence is the command or document
-named beside it.
+Assessed from the recognisers in `crates/core/src/inspect.rs`, the classifier in
+`crates/core/src/classify.rs`, the archive commands and the format documents under
+`docs/formats/`. No new sample run was made for this document. Where a cell says
+validated, the evidence is the command or document named beside it.
 
 | Format | Format reference | Recognition | Inspection | Parsing | Decoding | Reconstruction | Export | Rendering | Writing |
 | ------ | ---------------- | ----------- | ---------- | ------- | -------- | -------------- | ------ | --------- | ------- |
