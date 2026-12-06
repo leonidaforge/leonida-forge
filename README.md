@@ -251,6 +251,8 @@ The payload is read on a background thread, bounded to 1 GiB; a larger entry kee
 **Tools > Search…** opens the search window, which runs the same engine as `lforge archive search`, so a query returns the same rows for the same scope in both.
 The scope is the current archive or the whole installation, and queries match a name, a hash prefix or a type label.
 Nested archives are searched with the same spool limits as the browser.
+Root archives are independent, so the engine reads several at once: `--workers` sets how many for `lforge archive search`, and `0` picks a bounded default from the core count.
+A parallel run lists its rows root by root, in the same order and with the same counts as a single-threaded one.
 The status line counts scanned archives and matches, and says when a match limit, a scan limit or a cancellation ended the run.
 **Cancel** stops the run and keeps the rows already found.
 Right-click a result to open it, reveal it in the explorer, open it in the Binary Inspector or save it.
