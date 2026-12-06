@@ -32,6 +32,7 @@ This repository owns documentation of the software: crate and module architectur
 
 - Leonida Forge targets GTA VI only. Treat its file formats, natives and scripts as unknown until verified. Never invent format details, archive entries or research results.
 - Tests MUST use synthetic data. Never commit game files or data extracted from them.
+- BCPack format constants: for the BCPack decoder only, lawfully usable externally derived fixed values (probability tables, codebooks, endpoint presets, dictionaries, index histories, control tables and similar magic values) MAY be used as named constants. Their independent derivation and native bit-exact validation MAY be deferred. Keep them in a dedicated module with meaningful names, explicit dimensions and bounds. Cover them with reproducible native, synthetic and comparison tests. Do not present an unverified constant or a comparison result as independently established format knowledge. This exception does not permit copying or porting external source code, committing game data, inventing entries, accepting unverified algorithmic rules, or ignoring licenses and attribution obligations. Algorithmic rules still require independent verification through native data or reproducible tests.
 - Crate boundaries:
   - `crates/core` MUST NOT depend on GPUI or wgpu.
   - `crates/renderer` MUST NOT depend on GPUI.
