@@ -2960,6 +2960,7 @@ dependencies = [
  "lforge-scene",
  "lforge-texture",
  "lforge-world",
+ "log",
  "serde",
  "serde_json",
 ]

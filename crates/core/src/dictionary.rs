@@ -54,6 +54,34 @@ pub fn recognise(system: &[u8], graphics_len: u64) -> bool {
     dictionary::parse(system, graphics_len, &dictionary::Limits::default()).is_ok()
 }
 
+/// The name hash of every record that carries one, with its record index.
+///
+/// A hash is a key in the dictionary's namespace, not a resolved texture: a
+/// value may occur in more than one record.
+pub fn hashes(system: &[u8], graphics_len: u64) -> Result<Vec<(u32, u32)>, String> {
+    let report = dictionary::parse(system, graphics_len, &dictionary::Limits::default())
+        .map_err(describe)?;
+    let mut out = Vec::new();
+    let by_at: std::collections::HashMap<u32, u32> = report
+        .records
+        .iter()
+        .map(|record| (record.at, record.index))
+        .collect();
+    for (&hash, &at) in report.hashes.iter().zip(report.values.iter()) {
+        if let Some(&record) = by_at.get(&at) {
+            out.push((hash, record));
+        }
+    }
+    for record in &report.records {
+        if let Some(hash) = record.name_hash {
+            out.push((hash, record.index));
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 /// Parses a dictionary and returns the report as a JSON value. `record`
 /// selects one record to show in full; `sample` bounds the list.
 pub fn report(

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use lforge_core::access::{
-    self, AccessOptions, Archive, ExecutableContext, NameTables, NestedLimits,
+    self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, NameTables, NestedLimits,
 };
 use lforge_core::resource::ResourcePath;
 use lforge_model::{self as model, TextureProvider};
@@ -395,9 +395,234 @@ impl TextureUsage {
 
 struct Stores<'a> {
     stores: Option<StoreSet>,
+    dictionaries: Option<DictionaryCatalog>,
     budget: Arc<DecodeBudget>,
     usage: Arc<TextureUsage>,
     cancel: &'a AtomicBool,
+}
+
+struct DictionarySlot {
+    archive: Arc<Archive>,
+    entry: ArchiveEntry,
+    system_len: u64,
+    path: String,
+}
+
+/// The native texture dictionaries the game ships beside the world archives.
+/// A drawable's 32-bit name hash is only meaningful inside a dictionary, so a
+/// reference that has no global store key is looked up here by that hash.
+struct DictionaryCatalog {
+    slots: Vec<DictionarySlot>,
+    by_hash: HashMap<u32, Vec<(u32, u32)>>,
+}
+
+impl DictionaryCatalog {
+    fn scan(
+        game_root: &Path,
+        executable: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        let root = game_root.join("textures.rpf");
+        if !root.is_file() {
+            return Ok(None);
+        }
+        let AssetReader {
+            root: archive,
+            tables,
+            executable: context,
+        } = AssetReader::open(&root, executable, cancel).map_err(|error| error.to_string())?;
+        let mut catalog = Self {
+            slots: Vec::new(),
+            by_hash: HashMap::new(),
+        };
+        walk_dictionaries(
+            Arc::new(archive),
+            &tables,
+            &context,
+            0,
+            cancel,
+            &mut catalog,
+        )?;
+        Ok(Some(catalog))
+    }
+
+    fn find(&self, hash: u32) -> &[(u32, u32)] {
+        self.by_hash.get(&hash).map_or(&[], Vec::as_slice)
+    }
+
+    fn open(
+        &self,
+        slot: usize,
+        cancel: &AtomicBool,
+    ) -> Result<lforge_texture::DictionaryStore, String> {
+        let slot = self
+            .slots
+            .get(slot)
+            .ok_or_else(|| "the dictionary index is stale".to_string())?;
+        let mut bytes = Vec::new();
+        slot.archive
+            .write_entry(&slot.entry, &mut bytes, u64::MAX, cancel)
+            .map_err(|error| format!("{}: {error}", slot.path))?;
+        lforge_texture::DictionaryStore::from_bytes(bytes, slot.system_len)
+            .map_err(|error| format!("{}: {error}", slot.path))
+    }
+}
+
+fn walk_dictionaries(
+    archive: Arc<Archive>,
+    tables: &NameTables,
+    executable: &ExecutableContext,
+    depth: u32,
+    cancel: &AtomicBool,
+    catalog: &mut DictionaryCatalog,
+) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    for entry in archive.entries(tables) {
+        if entry.type_id == Some(5) {
+            let split = match archive.resource_split(&entry, cancel) {
+                Ok(split) => split,
+                Err(error) => {
+                    log::warn!("skipping texture dictionary {}: {error}", entry.display());
+                    continue;
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(error) = archive.write_entry(&entry, &mut bytes, u64::MAX, cancel) {
+                log::warn!("skipping texture dictionary {}: {error}", entry.display());
+                continue;
+            }
+            let system_len = usize::try_from(split.system_len)
+                .map_err(|_| "the dictionary system segment is not addressable".to_string())?;
+            if system_len > bytes.len() {
+                log::warn!(
+                    "skipping texture dictionary {}: decoded payload is shorter than its system segment",
+                    entry.display()
+                );
+                continue;
+            }
+            let hashes =
+                match lforge_core::dictionary::hashes(&bytes[..system_len], split.graphics_len) {
+                    Ok(hashes) => hashes,
+                    Err(error) => {
+                        log::warn!("skipping texture dictionary {}: {error}", entry.display());
+                        continue;
+                    }
+                };
+            let slot = u32::try_from(catalog.slots.len())
+                .map_err(|_| "the dictionary index does not fit u32".to_string())?;
+            let path = archive.entry_path(&entry).display();
+            catalog.slots.push(DictionarySlot {
+                archive: archive.clone(),
+                entry,
+                system_len: split.system_len,
+                path,
+            });
+            for (hash, texture) in hashes {
+                catalog
+                    .by_hash
+                    .entry(hash)
+                    .or_default()
+                    .push((slot, texture));
+            }
+        } else if entry.is_archive_type() && depth < 8 {
+            let options = AccessOptions {
+                executable: Some(executable),
+                executable_error: None,
+                cancel,
+            };
+            match archive.open_child(&entry, NestedLimits::default(), &options) {
+                Ok((child, _)) => {
+                    walk_dictionaries(
+                        Arc::new(child),
+                        tables,
+                        executable,
+                        depth + 1,
+                        cancel,
+                        catalog,
+                    )?;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "skipping nested texture archive {}: {error}",
+                        entry.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Stores<'_> {
+    fn resolve_dictionary(&self, reference: &model::TextureReference) -> model::TextureResolution {
+        let Some(hash) = reference.hash32 else {
+            self.usage.missing.fetch_add(1, Ordering::Relaxed);
+            return model::TextureResolution::Missing;
+        };
+        let Some(catalog) = &self.dictionaries else {
+            self.usage.missing.fetch_add(1, Ordering::Relaxed);
+            return model::TextureResolution::Missing;
+        };
+        let hits = catalog.find(hash);
+        match hits {
+            [] => {
+                self.usage.missing.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Missing
+            }
+            [(slot, texture)] => {
+                let store = match catalog.open(*slot as usize, self.cancel) {
+                    Ok(store) => store,
+                    Err(error) => {
+                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                        return model::TextureResolution::Failed(error);
+                    }
+                };
+                match store.level(*texture, 0, 0, self.cancel) {
+                    Ok(level) => {
+                        let bytes = level.data.len() as u64;
+                        let first = self
+                            .usage
+                            .unique
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .insert(reference.key64);
+                        if first {
+                            if let Err(error) = self.budget.reserve_texture(bytes) {
+                                self.usage.limit_hit.store(true, Ordering::Relaxed);
+                                self.usage
+                                    .unique
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .remove(&reference.key64);
+                                return model::TextureResolution::Failed(error);
+                            }
+                            self.usage.bytes.fetch_add(bytes, Ordering::Relaxed);
+                        }
+                        self.usage.resolved.fetch_add(1, Ordering::Relaxed);
+                        model::TextureResolution::Resolved(model::ResolvedTexture {
+                            level,
+                            source: format!("{}#{texture}", catalog.slots[*slot as usize].path),
+                        })
+                    }
+                    Err(error) => {
+                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                        model::TextureResolution::Failed(error.to_string())
+                    }
+                }
+            }
+            candidates => {
+                self.usage.ambiguous.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Ambiguous(
+                    candidates
+                        .iter()
+                        .map(|(slot, texture)| format!("{slot}#{texture}"))
+                        .collect(),
+                )
+            }
+        }
+    }
 }
 
 impl TextureProvider for Stores<'_> {
@@ -408,10 +633,7 @@ impl TextureProvider for Stores<'_> {
             return model::TextureResolution::Missing;
         };
         match stores.find(reference.key64).as_slice() {
-            [] => {
-                self.usage.missing.fetch_add(1, Ordering::Relaxed);
-                model::TextureResolution::Missing
-            }
+            [] => self.resolve_dictionary(reference),
             [(store_index, texture_index)] => {
                 let store = match stores.open(*store_index) {
                     Ok(store) => store,
@@ -454,6 +676,14 @@ impl TextureProvider for Stores<'_> {
                         })
                     }
                     Err(error) => {
+                        let dictionary_hits = reference.hash32.map_or(0, |hash| {
+                            self.dictionaries
+                                .as_ref()
+                                .map_or(0, |catalog| catalog.find(hash).len())
+                        });
+                        if dictionary_hits > 0 {
+                            return self.resolve_dictionary(reference);
+                        }
                         self.usage.failed.fetch_add(1, Ordering::Relaxed);
                         model::TextureResolution::Failed(error.to_string())
                     }
@@ -486,6 +716,11 @@ pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldSce
         ),
         None => None,
     };
+    let dictionaries = match &request.texture_root {
+        Some(root) => DictionaryCatalog::scan(root, &request.executable, cancel)
+            .map_err(LoadError::Archive)?,
+        None => None,
+    };
     let budget = Arc::new(DecodeBudget::new(request.max_decoded_bytes));
     let usage = Arc::new(TextureUsage::default());
     if cancel.load(Ordering::Relaxed) {
@@ -493,6 +728,7 @@ pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldSce
     }
     let provider = Stores {
         stores,
+        dictionaries,
         budget: budget.clone(),
         usage: usage.clone(),
         cancel,
@@ -1367,16 +1603,10 @@ mod tests {
         );
     }
 
-    #[test]
-    #[ignore = "requires GTA6_ROOT and the sampled build"]
-    fn the_recovered_cafe_fixture_matches_the_original_geometry() {
-        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
-            eprintln!("GTA6_ROOT is not set; runtime cafe fixture skipped");
-            return;
-        };
+    fn cafe_request(root: &Path) -> WorldSceneRequest {
         let scope =
             |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
-        let request = WorldSceneRequest {
+        WorldSceneRequest {
             probes: vec![
                 SceneProbe {
                     request: ProbeRequest {
@@ -1437,7 +1667,17 @@ mod tests {
             max_decoded_bytes: 1024 * 1024 * 1024,
             texture_root: None,
             scene_limits: SceneLimits::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_recovered_cafe_fixture_matches_the_original_geometry() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; runtime cafe fixture skipped");
+            return;
         };
+        let request = cafe_request(&root);
         let loaded = load(&request, &AtomicBool::new(false)).expect("native fixture");
         let chairs = loaded.reports[0]
             .placements
@@ -1490,6 +1730,34 @@ mod tests {
         assert_eq!(loaded.counts.scene_textures, 58);
         assert_eq!(loaded.budget.asset_bytes, loaded.budget.decoded_bytes);
         assert!(loaded.diagnostics.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT, the sampled build and the texture archives"]
+    fn the_cafe_texture_fixture_resolves_external_dictionaries() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; runtime cafe texture fixture skipped");
+            return;
+        };
+        let mut request = cafe_request(&root);
+        request.texture_root = Some(root.clone());
+        let loaded = load(&request, &AtomicBool::new(false)).expect("native texture fixture");
+        assert_eq!(loaded.counts.selected, 58);
+        assert_eq!(loaded.counts.placed, 58);
+        assert_eq!(loaded.counts.unique_assets, 6);
+        assert_eq!(loaded.counts.terrain_instances, 4);
+        assert_eq!(loaded.counts.scene_meshes, 94);
+        assert_eq!(loaded.counts.scene_vertices, 291_197);
+        assert_eq!(loaded.counts.scene_triangles, 328_096);
+        assert_eq!(loaded.counts.scene_materials, 330);
+        assert_eq!(loaded.counts.scene_textures, 909);
+        let textures = loaded.textures.expect("texture accounting");
+        assert_eq!(textures.lookups, 916);
+        assert!(textures.resolved >= 575, "resolved {}", textures.resolved);
+        assert!(textures.missing <= 8, "missing {}", textures.missing);
+        assert!(textures.failed <= 332, "failed {}", textures.failed);
+        assert!(textures.ambiguous <= 1, "ambiguous {}", textures.ambiguous);
+        assert!(!textures.limit_hit);
     }
 
     #[test]

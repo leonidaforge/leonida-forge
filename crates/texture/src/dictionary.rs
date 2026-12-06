@@ -1,6 +1,7 @@
 //! Native RAGE texture dictionaries: a system segment with the dictionary
 //! grammar and a graphics segment with one allocation per record.
 
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use lforge_binary::{Source, read_at};
@@ -11,10 +12,17 @@ use super::{
     swizzle,
 };
 
+/// Where a dictionary's graphics segment is held.
+#[derive(Debug, Clone)]
+enum Graphics {
+    File(Source),
+    Memory(Arc<[u8]>),
+}
+
 /// A type-5 RAGE resource whose system segment passes the dictionary grammar.
 #[derive(Debug, Clone)]
 pub struct DictionaryStore {
-    graphics: Source,
+    graphics: Graphics,
     graphics_len: u64,
     system_len: u64,
     textures: Vec<TextureInfo>,
@@ -43,11 +51,47 @@ impl DictionaryStore {
             .map_err(|err| Error::Invalid(format!("cannot slice the graphics segment: {err}")))?;
         let textures = report.records.iter().map(texture_info).collect::<Vec<_>>();
         Ok(Self {
-            graphics,
+            graphics: Graphics::File(graphics),
             graphics_len,
             system_len,
             textures,
         })
+    }
+
+    /// Opens a decoded resource whose bytes are already in memory. The
+    /// graphics segment starts at `system_len`.
+    pub fn from_bytes(bytes: Vec<u8>, system_len: u64) -> Result<Self, Error> {
+        if system_len == 0 || system_len > bytes.len() as u64 {
+            return Err(Error::Invalid(format!(
+                "the system segment is {system_len} bytes in a {}-byte resource",
+                bytes.len()
+            )));
+        }
+        let graphics_len = bytes.len() as u64 - system_len;
+        let system = &bytes[..usize::try_from(system_len).map_err(|_| {
+            Error::Invalid("the system segment is not addressable on this platform".into())
+        })?];
+        let report = dictionary::parse(system, graphics_len, &dictionary::Limits::default())
+            .map_err(|err| match err {
+                dictionary::Error::NotADictionary(step) => Error::NotDictionary(step.describe()),
+                dictionary::Error::Invalid(reason) => Error::Invalid(reason),
+            })?;
+        let textures = report.records.iter().map(texture_info).collect::<Vec<_>>();
+        Ok(Self {
+            graphics: Graphics::Memory(bytes.into()),
+            graphics_len,
+            system_len,
+            textures,
+        })
+    }
+
+    /// Every record whose stored name hash is `hash`.
+    pub fn find(&self, hash: u32) -> Vec<u32> {
+        self.textures
+            .iter()
+            .filter(|texture| texture.key == u64::from(hash))
+            .map(|texture| texture.index)
+            .collect()
     }
 
     pub fn textures(&self) -> &[TextureInfo] {
@@ -107,12 +151,27 @@ impl DictionaryStore {
                 self.graphics_len
             )));
         }
-        let bytes = read_at(
-            &mut self.graphics.clone(),
-            at,
-            level_info.encoded_len as usize,
-        )
-        .map_err(|err| Error::Invalid(format!("cannot read texture {index}: {err}")))?;
+        let bytes = match &self.graphics {
+            Graphics::File(source) => {
+                read_at(&mut source.clone(), at, level_info.encoded_len as usize)
+                    .map_err(|err| Error::Invalid(format!("cannot read texture {index}: {err}")))?
+            }
+            Graphics::Memory(bytes) => {
+                let start =
+                    usize::try_from(self.system_len.saturating_add(at)).unwrap_or(usize::MAX);
+                let stop =
+                    usize::try_from(self.system_len.saturating_add(end)).unwrap_or(usize::MAX);
+                bytes
+                    .get(start..stop)
+                    .ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "texture {index} reads {at:#x}..{end:#x}, past the {:#x}-byte graphics segment",
+                            self.graphics_len
+                        ))
+                    })?
+                    .to_vec()
+            }
+        };
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }

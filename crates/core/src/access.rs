@@ -1206,6 +1206,35 @@ impl Archive {
         self.path.push(entry.id.clone())
     }
 
+    /// The system/graphics split of `entry` when its row is a chunked native
+    /// resource. The decoded payload is read once and split through the page
+    /// map; callers that also need the bytes should read them separately.
+    pub fn resource_split(
+        &self,
+        entry: &ArchiveEntry,
+        cancel: &AtomicBool,
+    ) -> Result<rpf::resource::PageSplit, String> {
+        let row = entry
+            .row
+            .ok_or_else(|| format!("{} has no native row", entry.display()))?;
+        let table = self
+            .native
+            .metadata
+            .chunk_table(row)
+            .map_err(|err| format!("row {row}: {err}"))?
+            .ok_or_else(|| format!("row {row} has no chunk table, so it is not a resource"))?;
+        let mut bytes = Vec::new();
+        self.write_entry(entry, &mut bytes, u64::MAX, cancel)?;
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        rpf::resource::page_split(
+            &mut cursor,
+            bytes.len() as u64,
+            &table,
+            rpf::RESOURCE_SYSTEM_LIMIT,
+        )
+        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))
+    }
+
     /// Writes the decoded bytes of `entry` to `writer`, within an optional
     /// caller budget.
     ///
