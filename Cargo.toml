@@ -5,6 +5,7 @@ members = [
     "apps/desktop",
     "apps/world-viewer",
     "crates/animation",
+    "crates/bcpack",
     "crates/binary",
     "crates/core",
     "crates/media",
@@ -30,6 +31,7 @@ publish = false
 
 [workspace.dependencies]
 lforge-animation = { path = "crates/animation" }
+lforge-bcpack = { path = "crates/bcpack" }
 lforge-binary = { path = "crates/binary" }
 lforge-core = { path = "crates/core" }
 lforge-media = { path = "crates/media" }

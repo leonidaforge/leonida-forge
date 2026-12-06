@@ -11,6 +11,7 @@ publish.workspace = true
 flate2.workspace = true
 glam.workspace = true
 iced-x86.workspace = true
+lforge-bcpack.workspace = true
 lforge-binary.workspace = true
 lforge-scene.workspace = true
 log.workspace = true
