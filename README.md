@@ -233,7 +233,16 @@ Double-click a Bink2 video (`.bk2`) or an ADAT audio entry to open its media vie
 For KB2 the view reports the variant, frame count, dimensions, frame rate, duration, audio track count and track sample rates.
 For ADAT it reports the variant, the stream, packet and data-block counts, the sample rates, the codec bytes and the packet-framing check.
 Fields whose meaning is not established stay hexadecimal and carry `(meaning unknown)`.
-Playback is not implemented: the view states that video and audio playback are unsupported, and no frame or sample is decoded.
+
+An ADAT bank plays: its `0x0B` streams are Opus, and the window lists every stream with its codec, sample rate, channel count and duration.
+Select a stream and choose **Play**; nothing starts on its own.
+The transport has play and pause, stop, previous and next stream, a timeline that seeks on click and drag, elapsed and total time, and volume and mute.
+The selected stream's channel count and duration come from the Opus packet headers, not from the descriptor's declared value, whose unit is not established.
+Decoding runs on a worker thread that owns the payload and the output device, and it pushes interleaved samples into a bounded queue; closing the window stops the worker, joins it and releases the device.
+A device that does not accept 48 kHz is reported instead of being resampled.
+Playback uses only the packets the container holds: no sample is synthesised and no stream bank is decoded ahead of the queue.
+
+Video playback is not implemented: the view says so, and no frame is decoded.
 **Open in Binary Inspector** shows the same payload as bytes, and **Save As…** writes it out.
 The payload is read on a background thread, bounded to 1 GiB; a larger entry keeps the Binary Inspector path and the view says so. Closing the window cancels the read.
 

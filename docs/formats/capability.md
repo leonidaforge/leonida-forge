@@ -9,7 +9,7 @@ format can be parsed without its fields being understood. A positive cell here
 does not upgrade a research claim, and a gap in research does not by itself
 limit the application.
 
-Assessment revision `e93b321`, from the recognisers in `crates/core/src/inspect.rs`,
+Assessment revision `193b311`, from the recognisers in `crates/core/src/inspect.rs`,
 the classifier in `crates/core/src/classify.rs`, the archive commands and the
 format documents under `docs/formats/`. No new sample run was made for this
 document. Where a cell says validated, the evidence is the command or document
@@ -23,16 +23,19 @@ named beside it.
 | PSIN | `research/formats/metadata/psin`, `research/formats/metadata/pmap` | Implemented | Implemented | Implemented | Implemented: `LSCH` and `PMAP`; names stay hashes; blocks with no defined structure are reported | Not applicable | Implemented: `archive inspect --metadata-output` writes JSON or XML | Not applicable | Unsupported |
 | 0DRP metadata resource | `research/formats/metadata/odrp` | Implemented | Implemented | Implemented | Implemented: 15,767 of 15,768 resources of `data.rpf` decode completely; four blocks of one resource are reported undecoded | Not applicable | Implemented: `archive inspect --metadata-output` writes JSON or XML | Not applicable | Unsupported |
 | Resource page serialization | `research/formats/resources` | Implemented | Implemented | Implemented | Implemented | Partial: page-level output only, no object graph | Implemented: `archive resource` | Not applicable | Unsupported |
-| EDUP, KB2j/KB2n, GFX\*, ADAT | `research/formats/unknown` | Implemented | Implemented | Implemented | Not implemented: no semantic decode | Not applicable | Not applicable | Implemented: media information view for KB2 and ADAT, reporting the parsed structure only; no frame or sample is decoded and playback is stated as unsupported | Unsupported |
+| ADAT | `research/formats/unknown` | Implemented | Implemented | Implemented | Implemented: `0x0B` streams decode as Opus; codec byte `0x02` and unclassified bytes are reported, not decoded | Not applicable | Not applicable | Implemented: audio player with stream selection, transport, seek timeline and volume | Unsupported |
+| EDUP, KB2j/KB2n, GFX\* | `research/formats/unknown` | Implemented | Implemented | Implemented | Not implemented: no semantic decode; no Bink 2 video decoder is available in this build | Not applicable | Not applicable | Implemented: media information view that reports the parsed structure and states that video playback is unsupported | Unsupported |
 | SGD5, type 14, PTFX | `research/formats/unknown` | Unsupported | Unsupported | Unsupported | Unsupported | Not applicable | Unsupported | Unsupported | Unsupported |
 
 ## Distinctions this table relies on
 
 - A structural parse is not a semantic decode. PSIN gives no tag or field a
-  meaning, EDUP compares no key unless a store set is supplied, ADAT names no
-  codec, and KB2 decodes no frame.
-- A media information view is not playback. The view lists the fields the
-  parser establishes and states that video and audio playback are unsupported.
+  meaning, EDUP compares no key unless a store set is supplied, the ADAT
+  container names no codec, and KB2 decodes no frame.
+- An audio or video capability is stated only for what plays. ADAT `0x0B`
+  streams play as Opus because the packets decode as Opus under two independent
+  decoders and the decoder's frame count matches the packet headers; no codec
+  field states it. KB2 stays information only.
 - Recognition is not support. SGD5 and type 14 have research documents but no
   application recogniser.
 - A research tool is not an application feature. The inspectors under
