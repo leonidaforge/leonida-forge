@@ -524,12 +524,18 @@ impl Payload {
         if self.pos >= self.len || buf.is_empty() {
             return Ok(0);
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
         let room = usize::try_from(self.len - self.pos).unwrap_or(usize::MAX);
         let buf_len = buf.len().min(room);
         let buf = &mut buf[..buf_len];
         let pos = self.pos;
         let n = match &mut self.kind {
             Kind::Stored(source) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(cancelled());
+                }
                 let n = source.read_at(pos, buf)?;
                 if n == 0 && !buf.is_empty() {
                     return Err(bad("the stored bytes end early"));
@@ -562,6 +568,9 @@ impl Payload {
                 let buf_len = buf.len().min(room);
                 let buf = &mut buf[..buf_len];
                 if span.chunk.method != ZLIB_METHOD {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(cancelled());
+                    }
                     let n = stored.read_at(span.stored + offset, buf)?;
                     if n == 0 && !buf.is_empty() {
                         return Err(bad(format!("chunk {index} ends early")));
@@ -952,6 +961,36 @@ mod tests {
             chunks: vec![chunk(9, 10, 0)],
         };
         assert!(Payload::chunked(0, PayloadSource::plain(source), 9, &table).is_err());
+    }
+
+    #[test]
+    fn a_cancelled_stored_payload_returns_interrupted() {
+        let (_temp, source) = chunk_file(&[0x11; 1024]);
+        let mut payload = Payload::stored(PayloadSource::plain(source));
+        let cancel = AtomicBool::new(false);
+        let mut buffer = [0u8; 64];
+        assert_eq!(payload.read_cancellable(&mut buffer, &cancel).unwrap(), 64);
+        cancel.store(true, Ordering::Relaxed);
+        let err = payload.read_cancellable(&mut buffer, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn a_cancelled_copied_chunk_returns_interrupted() {
+        let data = vec![0x22u8; 4096];
+        let (_temp, source) = chunk_file(&data);
+        let table = ChunkTable {
+            encoding: 3,
+            chunks: vec![chunk(data.len(), data.len(), 0)],
+        };
+        let mut payload =
+            Payload::chunked(0, PayloadSource::plain(source), data.len() as u64, &table).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut buffer = [0u8; 64];
+        assert_eq!(payload.read_cancellable(&mut buffer, &cancel).unwrap(), 64);
+        cancel.store(true, Ordering::Relaxed);
+        let err = payload.read_cancellable(&mut buffer, &cancel).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
