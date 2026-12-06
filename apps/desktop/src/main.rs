@@ -2,6 +2,7 @@
 
 mod explorer;
 mod files;
+mod search;
 mod settings;
 mod ui;
 mod viewers;

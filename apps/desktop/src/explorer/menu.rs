@@ -309,6 +309,11 @@ impl Explorer {
                 ),
             Menu::Tools => panel
                 .child(
+                    ui::menu_item("search", "Search…", false, true, None)
+                        .on_click(self.menu_action(|this, _, cx| this.open_search(cx), cx)),
+                )
+                .child(ui::menu_separator())
+                .child(
                     ui::menu_item("world-viewer", "World Viewer", false, true, None).on_click(
                         self.menu_action(
                             |this, _, cx| {
@@ -449,6 +454,10 @@ impl Explorer {
                             },
                             cx,
                         )),
+                    )
+                    .child(
+                        ui::menu_item("search-in-archive", "Search in archive…", false, true, None)
+                            .on_click(self.menu_action(|this, _, cx| this.open_search(cx), cx)),
                     )
                     .when_some(exportable, |panel, entry| {
                         panel.child(

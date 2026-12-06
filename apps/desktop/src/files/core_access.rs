@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use lforge_core::access::{
-    self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, NameTables,
-    canonical_root, matches_component,
+    self, AccessOptions, Archive, ArchiveEntry, ExecutableContext, NameTables, canonical_root,
+    matches_component,
 };
 use lforge_core::export::{self, ExportError, ExportOptions};
 use lforge_core::resource::{ResourcePath, split_canonical};
@@ -134,6 +134,14 @@ impl CoreAccess {
         }
     }
 
+    pub fn executable(&self) -> Option<&ExecutableContext> {
+        self.executable.as_ref()
+    }
+
+    pub fn executable_error(&self) -> Option<&str> {
+        self.executable_error.as_deref()
+    }
+
     fn options<'a>(&'a self, cancel: &'a std::sync::atomic::AtomicBool) -> AccessOptions<'a> {
         AccessOptions {
             executable: self.executable.as_ref(),
@@ -151,9 +159,7 @@ impl CoreAccess {
         {
             return Ok(Arc::clone(tables));
         }
-        let tables = Arc::new(
-            access::load_name_tables(root, &[]).map_err(SaveError::Archive)?,
-        );
+        let tables = Arc::new(access::load_name_tables(root, &[]).map_err(SaveError::Archive)?);
         self.tables
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -181,7 +187,7 @@ impl CoreAccess {
         let root_path = ResourcePath::root(canonical_root(root_file));
         let access_options = self.options(cancel);
         let mut archive = Arc::new(
-            Archive::open_file(&root_file, root_path, &access_options)
+            Archive::open_file(root_file, root_path, &access_options)
                 .map_err(|err| SaveError::Archive(err.to_string()))?,
         );
         let tables = self.tables(root_file)?;
@@ -209,12 +215,15 @@ impl CoreAccess {
         {
             return Ok(archive);
         }
-        let mut limits = access::NestedLimits::default();
-        limits.spooled = self
+        let spooled = self
             .archives
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .spooled;
+        let limits = access::NestedLimits {
+            spooled,
+            ..access::NestedLimits::default()
+        };
         let options = self.options(cancel);
         let (child, spooled) = parent
             .open_child(entry, limits, &options)
@@ -247,10 +256,10 @@ impl CoreAccess {
         let root_path = ResourcePath::root(canonical_root(root_file));
         let options = self.options(cancel);
         let mut archive = Arc::new(
-            Archive::open_file(&root_file, root_path, &options)
+            Archive::open_file(root_file, root_path, &options)
                 .map_err(|err| SaveError::Archive(err.to_string()))?,
         );
-        let tables = self.tables(&root_file)?;
+        let tables = self.tables(root_file)?;
         for component in components {
             let entry = one_entry(&archive, &tables, &component)?;
             archive = self.child(&archive, &entry, cancel)?;
@@ -262,6 +271,16 @@ impl CoreAccess {
             .map_err(SaveError::Archive)?;
         Ok(bytes)
     }
+}
+
+/// The file system path the explorer uses for `resource`, rooted at the
+/// archive file the search read.
+pub fn browse_path(root_file: &Path, resource: &ResourcePath) -> PathBuf {
+    let mut path = root_file.to_path_buf();
+    for component in resource.components() {
+        path.push(component);
+    }
+    path
 }
 
 fn one_entry(

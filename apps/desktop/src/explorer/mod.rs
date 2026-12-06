@@ -30,13 +30,13 @@ use crate::files::{
     self, Access, Entry, EntryKind, Executable, ListingLayout, Sort, SortKey, images,
 };
 use crate::settings::{Settings, ViewMode};
-use lforge_core::export::{ExportOptions, Overwrite};
-use lforge_core::output::Protected;
-use lforge_core::resource::ResourcePath;
 use crate::ui;
 use crate::ui::assets::Icon;
 use crate::ui::theme;
 use crate::viewers::{BinaryInspector, DictionaryViewer, ImageViewer, ModelViewer, RendererDemo};
+use lforge_core::export::{ExportOptions, Overwrite};
+use lforge_core::output::Protected;
+use lforge_core::resource::ResourcePath;
 use navigation::{History, Workspace};
 
 use preview::Thumbnail;
@@ -330,6 +330,14 @@ struct Layout {
     center_height: f32,
 }
 
+/// A reveal requested from the search window: the listing to show, the entry
+/// identity to select, and whether to open it once selected.
+struct PendingReveal {
+    dir: PathBuf,
+    identity: String,
+    open: bool,
+}
+
 pub struct Explorer {
     workspace: Workspace,
     listings: HashMap<PathBuf, Listing>,
@@ -370,6 +378,11 @@ pub struct Explorer {
     stale_images: Vec<Arc<RenderImage>>,
     /// Set by navigation so the next frame scrolls the tree and browser to it.
     reveal: Option<PathBuf>,
+    /// A selection the search window asked for, applied when its listing
+    /// arrives.
+    pending_reveal: Option<PendingReveal>,
+    /// A reveal or open that named no single entry.
+    action_error: Option<String>,
     tree_scroll: UniformListScrollHandle,
     browser_scroll: UniformListScrollHandle,
     list_scroll: ScrollHandle,
@@ -385,6 +398,7 @@ pub struct Explorer {
     executable: ExecutableState,
     executable_generation: u64,
     renderer_demo: Option<WindowHandle<RendererDemo>>,
+    search_window: Option<WindowHandle<crate::search::SearchWindow>>,
     _quit_subscription: Subscription,
 }
 
@@ -428,6 +442,8 @@ impl Explorer {
             file_icons: HashMap::new(),
             stale_images: Vec::new(),
             reveal: None,
+            pending_reveal: None,
+            action_error: None,
             tree_scroll: UniformListScrollHandle::new(),
             browser_scroll: UniformListScrollHandle::new(),
             list_scroll: ScrollHandle::new(),
@@ -442,6 +458,7 @@ impl Explorer {
             executable: ExecutableState::Unset,
             executable_generation: 0,
             renderer_demo: None,
+            search_window: None,
             _quit_subscription: cx.on_app_quit(|this, _| {
                 this.save_task = None;
                 this.save_now();
@@ -478,6 +495,23 @@ impl Explorer {
             }
         };
         access.with_layout(self.layout)
+    }
+
+    /// The archive reader the search and media views share.
+    pub(crate) fn core_access(&self) -> Arc<files::core_access::CoreAccess> {
+        Arc::clone(&self.core_access)
+    }
+
+    /// Opens an archive entry the search window holds in the Binary Inspector,
+    /// which reads it through the explorer's own reader.
+    pub(crate) fn open_resource_inspector(
+        &mut self,
+        root_file: &Path,
+        resource: &ResourcePath,
+        cx: &mut Context<Self>,
+    ) {
+        let path = files::core_access::browse_path(root_file, resource);
+        open_binary_inspector(path, self.access(), cx);
     }
 
     /// The configured executable's path, if any.
@@ -604,7 +638,8 @@ impl Explorer {
                     }
                     Loaded::Failed(err) => Listing::Failed(err),
                 };
-                this.listings.insert(dir, listing);
+                this.listings.insert(dir.clone(), listing);
+                this.apply_pending_reveal(&dir, cx);
                 this.update_thumbnail(cx);
                 cx.notify();
             })
@@ -752,6 +787,82 @@ impl Explorer {
     pub fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         self.history.push(dir);
         self.enter_current(None, cx);
+    }
+
+    /// Navigates to the archive that holds `resource` and selects the row
+    /// whose canonical identity matches it exactly. `root_file` is the archive
+    /// file the search read; `open` also opens the row once it is selected.
+    pub(crate) fn reveal_entry(
+        &mut self,
+        root_file: &Path,
+        resource: &ResourcePath,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let components = resource.components();
+        let Some((_, ancestors)) = components.split_last() else {
+            self.action_error = Some("The result names no entry.".to_string());
+            cx.notify();
+            return;
+        };
+        let mut dir = root_file.to_path_buf();
+        for ancestor in ancestors {
+            dir.push(ancestor);
+        }
+        self.pending_reveal = Some(PendingReveal {
+            dir: dir.clone(),
+            identity: resource.tail_identity(),
+            open,
+        });
+        if self.current_dir() == Some(dir.as_path()) {
+            self.apply_pending_reveal(&dir, cx);
+        } else {
+            self.navigate(dir, cx);
+        }
+    }
+
+    /// Selects the pending reveal once its listing is loaded, and reports a
+    /// result that has no exact match instead of guessing.
+    fn apply_pending_reveal(&mut self, dir: &Path, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending_reveal else {
+            return;
+        };
+        if pending.dir != dir {
+            return;
+        }
+        let found = match self.listings.get(dir) {
+            Some(Listing::Loaded(entries)) => entries
+                .iter()
+                .find(|entry| {
+                    entry
+                        .resource
+                        .as_ref()
+                        .is_some_and(|resource| resource.tail_identity() == pending.identity)
+                })
+                .cloned(),
+            Some(Listing::Loading) | Some(Listing::Indexing(_)) | None => return,
+            Some(
+                Listing::NeedsExecutable { .. }
+                | Listing::AuthenticationFailed { .. }
+                | Listing::Failed(_),
+            ) => None,
+        };
+        let pending = self.pending_reveal.take().expect("checked above");
+        let Some(entry) = found else {
+            self.action_error = Some(format!(
+                "No single entry in {} matches {}.",
+                dir.display(),
+                pending.identity
+            ));
+            cx.notify();
+            return;
+        };
+        self.selected = Some(entry.path.clone());
+        self.reveal = Some(entry.path.clone());
+        if pending.open {
+            self.open_entry(&entry, cx);
+        }
+        cx.notify();
     }
 
     /// Shows the current history entry, optionally selecting one of its items.
@@ -911,6 +1022,8 @@ impl Explorer {
             return;
         }
         let path = entry.path.clone();
+        let name = entry.name.clone();
+        let size = entry.size;
         let image = entry.is_supported_image();
         let texture = entry
             .extension()
@@ -1028,6 +1141,7 @@ impl Explorer {
             this.update(cx, |this, cx| {
                 let classification = classified.as_ref().cloned();
                 let capability = classification.as_ref().map(|value| value.capability);
+                let format_id = classification.as_ref().and_then(|value| value.format_id());
                 // A resource container is attempted by the texture viewer only
                 // when the engine's type for it is the texture dictionary one.
                 // The viewer still validates the dictionary grammar and falls
@@ -1056,6 +1170,25 @@ impl Explorer {
                     // is decided before any resource decode is attempted.
                     Ok(Identified::Unknown) if text_document => {
                         crate::viewers::text::open(path, resource, access, cx)
+                    }
+                    // BK2 video and ADAT audio have a structural information
+                    // view. An entry with no canonical resource cannot be read
+                    // through the archive adapter, so it keeps the byte view.
+                    Ok(Identified::Unknown) if matches!(format_id, Some("kb2" | "adat")) => {
+                        let root = files::split_location(&path).map(|(file, _)| file.to_path_buf());
+                        match (root, resource.clone()) {
+                            (Some(root), Some(resource)) => crate::viewers::media::open(
+                                root,
+                                resource,
+                                name.clone(),
+                                size,
+                                this.core_access(),
+                                access.clone(),
+                                cx.entity(),
+                                cx,
+                            ),
+                            _ => open_binary_inspector(path, access, cx),
+                        }
                     }
                     // A drawable resource is a model before it is a container.
                     Ok(Identified::Unknown) if model.is_some() => {
@@ -1267,6 +1400,52 @@ impl Explorer {
         }
     }
 
+    /// Opens the single search window, focused on the archive that is open.
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.search_window
+            && handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+        {
+            return;
+        }
+        let explorer = cx.entity();
+        let scope = self.search_scope();
+        let installation = self.installation_root();
+        let options = window_options("Search", size(px(1100.), px(720.)), cx);
+        match cx.open_window(options, |window, cx| {
+            ui::close_through_gpui(window, cx);
+            cx.new(|cx| crate::search::SearchWindow::new(explorer, scope, installation, cx))
+        }) {
+            Ok(handle) => self.search_window = Some(handle),
+            Err(err) => log::error!("failed to open search: {err:#}"),
+        }
+    }
+
+    /// The archive file the current view belongs to, and the name to show for
+    /// it. A view of a plain folder searches that folder instead.
+    fn search_scope(&self) -> Option<(PathBuf, String)> {
+        let dir = self.current_dir()?;
+        let file = files::split_location(dir)
+            .map(|(file, _)| file.to_path_buf())
+            .unwrap_or_else(|| dir.to_path_buf());
+        let label = file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| file.display().to_string());
+        Some((file, label))
+    }
+
+    /// The configured installation root, or the executable's directory.
+    fn installation_root(&self) -> Option<PathBuf> {
+        self.workspace.gta.clone().or_else(|| {
+            self.configured_executable
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf)
+        })
+    }
+
     fn settings(&self) -> Settings {
         Settings {
             gta_directory: self.workspace.gta.clone(),
@@ -1391,19 +1570,57 @@ impl Explorer {
         if entry.kind != EntryKind::File {
             return;
         }
+        let root = files::split_location(&entry.path).map(|(file, _)| file.to_path_buf());
+        self.begin_export(
+            entry.path.clone(),
+            entry.resource.clone(),
+            root,
+            entry.name.clone(),
+            entry.size,
+            cx,
+        );
+    }
+
+    /// Saves a result the search window holds, which has no browser entry.
+    pub(crate) fn start_export_resource(
+        &mut self,
+        root_file: PathBuf,
+        resource: Arc<ResourcePath>,
+        label: String,
+        total: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_export(
+            root_file.clone(),
+            Some(resource),
+            Some(root_file),
+            label,
+            total,
+            cx,
+        );
+    }
+
+    /// Asks where to save one entry, then exports it in the background.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_export(
+        &mut self,
+        source: PathBuf,
+        resource: Option<Arc<ResourcePath>>,
+        root_file: Option<PathBuf>,
+        label: String,
+        total: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
         let current = self.export.as_ref().map(|export| &export.state);
         let Some(generation) = self.export_requests.begin(current) else {
             return;
         };
-        let source = entry.path.clone();
-        let resource = entry.resource.clone();
-        let label = entry.name.clone();
-        let total = entry.size;
+        let name = label.clone();
         let dir = self.export_directory();
         // Generated names for RPF9 entries; a ZIP entry's own name otherwise.
         // Only a suggestion: the dialog returns the destination, and no entry
         // name is joined to a path.
-        let prompt = cx.prompt_for_new_path(&dir, Some(entry.name.as_str()));
+        let prompt = cx.prompt_for_new_path(&dir, Some(name.as_str()));
         cx.spawn(async move |this, cx| {
             let dest = match prompt.await {
                 Ok(Ok(Some(dest))) => dest,
@@ -1426,7 +1643,9 @@ impl Explorer {
                 }
             };
             this.update(cx, |this, cx| {
-                this.run_export(generation, source, resource, label, total, dest, cx)
+                this.run_export(
+                    generation, source, resource, root_file, label, total, dest, cx,
+                )
             })
             .ok();
         })
@@ -1443,6 +1662,7 @@ impl Explorer {
         generation: u64,
         source: PathBuf,
         resource: Option<Arc<ResourcePath>>,
+        root_file: Option<PathBuf>,
         label: String,
         total: Option<u64>,
         dest: PathBuf,
@@ -1457,9 +1677,11 @@ impl Explorer {
         }
         // The game installation is read only. The check resolves links, so a
         // destination that points into it is refused as well.
-        let on_disk = files::split_location(&source)
-            .map(|(file, _)| file.to_path_buf())
-            .unwrap_or_else(|| source.clone());
+        let on_disk = root_file.unwrap_or_else(|| {
+            files::split_location(&source)
+                .map(|(file, _)| file.to_path_buf())
+                .unwrap_or_else(|| source.clone())
+        });
         let protected = Protected::installation(
             self.workspace.gta.as_deref(),
             self.configured_executable.as_deref(),
@@ -1619,8 +1841,8 @@ impl Explorer {
         {
             return dir.clone();
         }
-        if let Some(documents) = std::env::var_os("USERPROFILE")
-            .map(|home| PathBuf::from(home).join("Documents"))
+        if let Some(documents) =
+            std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Documents"))
             && documents.is_dir()
         {
             return documents;
@@ -1715,6 +1937,9 @@ impl Render for Explorer {
             })
             .when_some(self.viewer_error.clone(), |el, message| {
                 el.child(self.render_viewer_error(&message, cx))
+            })
+            .when_some(self.action_error.clone(), |el, message| {
+                el.child(self.render_action_error(&message, cx))
             })
             .when_some(self.open_menu.clone(), |el, menu| {
                 el.child(self.render_menu_overlay(&menu, cx))
@@ -2217,6 +2442,46 @@ impl Explorer {
             .child(format!("{} view", self.view_mode.label()))
     }
 
+    /// A result the search window asked to reveal did not match one row. The
+    /// card names the archive and identity; it is never replaced by a guess.
+    fn render_action_error(&self, message: &str, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .right(px(16.))
+            .top(px(MENU_BAR_HEIGHT + 12.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .w(px(440.))
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(theme::ERROR))
+            .bg(rgb(theme::SURFACE))
+            .shadow_lg()
+            .text_sm()
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme::ERROR))
+                    .child("The entry could not be revealed"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT))
+                    .child(message.to_string()),
+            )
+            .child(div().flex().justify_end().child(
+                ui::button("dismiss-action-error", "Dismiss").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.action_error = None;
+                        cx.notify();
+                    },
+                )),
+            ))
+    }
+
     /// A launch failure is actionable, unlike a log line that a release build
     /// does not show. The card names the failed path or configuration and stays
     /// until dismissed or a later launch succeeds.
@@ -2607,7 +2872,10 @@ mod export_tests {
     fn progress_text_names_bytes_and_percentage() {
         assert_eq!(export_progress_text(512, Some(1024)), "512 of 1,024 (50%)");
         assert_eq!(export_progress_text(512, None), "512");
-        assert_eq!(export_progress_text(4096, Some(1024)), "4,096 of 1,024 (100%)");
+        assert_eq!(
+            export_progress_text(4096, Some(1024)),
+            "4,096 of 1,024 (100%)"
+        );
     }
 
     #[test]

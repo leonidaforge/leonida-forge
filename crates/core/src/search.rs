@@ -281,6 +281,12 @@ pub fn search(
         Err(reason) => return Err(reason),
     };
     summary.truncated = walk_truncated;
+    // The scope's archive count is known before the first one is opened, so a
+    // caller can show it while the first table of contents is authenticated.
+    sink(Event::Progress {
+        archives_done: 0,
+        total: archives.len(),
+    });
     let mut tables: HashMap<PathBuf, Arc<NameTables>> = HashMap::new();
     let mut stopped = false;
     for (index, file) in archives.iter().enumerate() {

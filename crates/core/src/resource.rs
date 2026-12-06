@@ -412,6 +412,24 @@ impl ResourcePath {
         parts
     }
 
+    /// The identity after the root file name: the entered archives and the
+    /// entry. Two paths opened from different spellings of the same archive
+    /// file (a full path and a file name) share this part.
+    pub fn tail_identity(&self) -> String {
+        let mut parts: Vec<String> = self.ancestors.iter().map(EntryId::identity).collect();
+        if let Some(entry) = &self.entry {
+            parts.push(entry.identity());
+        }
+        let mut out = String::new();
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                out.push(SEPARATOR);
+            }
+            out.push_str(part);
+        }
+        out
+    }
+
     /// Every limitation of this path, without repeats.
     pub fn limitations(&self) -> Vec<&'static str> {
         let mut limits: Vec<&'static str> = Vec::new();
