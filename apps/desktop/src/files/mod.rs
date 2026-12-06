@@ -6,6 +6,7 @@
 
 pub mod animation;
 pub mod archive;
+pub mod core_access;
 #[cfg(test)]
 mod eviction;
 pub mod executable;

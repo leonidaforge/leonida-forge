@@ -70,6 +70,8 @@ pub struct Settings {
     pub tree_width: f32,
     pub preview_width: f32,
     pub last_directory: Option<PathBuf>,
+    /// The folder the save dialog opens in. Never the game folder.
+    pub export_directory: Option<PathBuf>,
     /// A local game executable, used only to authenticate the processed table
     /// of contents of RPF9 archives. Only the path is stored: no key state, IV
     /// or executable bytes are kept.
@@ -90,6 +92,7 @@ impl Default for Settings {
             tree_width: DEFAULT_TREE_WIDTH,
             preview_width: DEFAULT_PREVIEW_WIDTH,
             last_directory: None,
+            export_directory: None,
             executable: None,
         }
     }
@@ -165,6 +168,7 @@ mod tests {
             tree_width: 300.,
             preview_width: 260.,
             last_directory: Some(PathBuf::from(r"E:\Mods ä\cars")),
+            export_directory: Some(PathBuf::from(r"E:\Exports")),
             executable: Some(PathBuf::from(r"D:\Spiele\GTA VI\game.exe")),
         };
         settings.save(&path).unwrap();

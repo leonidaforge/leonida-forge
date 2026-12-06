@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -30,6 +30,9 @@ use crate::files::{
     self, Access, Entry, EntryKind, Executable, ListingLayout, Sort, SortKey, images,
 };
 use crate::settings::{Settings, ViewMode};
+use lforge_core::export::{ExportOptions, Overwrite};
+use lforge_core::output::Protected;
+use lforge_core::resource::ResourcePath;
 use crate::ui;
 use crate::ui::assets::Icon;
 use crate::ui::theme;
@@ -241,8 +244,16 @@ struct Export {
     generation: u64,
     label: String,
     cancel: Arc<AtomicBool>,
+    /// Bytes written so far, updated from the decode thread.
+    progress: Arc<AtomicU64>,
+    /// The entry's declared size, when it has one.
+    total: Option<u64>,
+    /// Set once the export is long enough to deserve the toast card.
+    show_toast: bool,
+    started: std::time::Instant,
     state: ExportState,
     _task: Task<()>,
+    _ticker: Task<()>,
 }
 
 enum ExportState {
@@ -345,6 +356,11 @@ pub struct Explorer {
     details_widths: [f32; 3],
     export: Option<Export>,
     export_requests: ExportRequests,
+    /// Where a save dialog opens, from the last successful export.
+    export_directory: Option<PathBuf>,
+    /// Archive access through `lforge_core::access`, rebuilt when the
+    /// configured executable changes.
+    core_access: Arc<files::core_access::CoreAccess>,
     viewer_error: Option<String>,
     thumbnail: Option<Thumbnail>,
     shell: Option<ShellWorker>,
@@ -400,6 +416,10 @@ impl Explorer {
             details_widths: settings.details_widths.map(clamp_details_column),
             export: None,
             export_requests: ExportRequests::default(),
+            export_directory: settings.export_directory.clone(),
+            core_access: Arc::new(files::core_access::CoreAccess::new(
+                settings.executable.clone(),
+            )),
             viewer_error: None,
             thumbnail: None,
             shell: ShellWorker::start()
@@ -856,6 +876,7 @@ impl Explorer {
     /// state, IV or executable bytes are kept anywhere.
     fn set_executable(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.configured_executable = Some(path.clone());
+        self.core_access = Arc::new(files::core_access::CoreAccess::new(Some(path.clone())));
         self.schedule_save(cx);
         self.check_executable(path, cx);
     }
@@ -866,6 +887,7 @@ impl Explorer {
         }
         self.executable_generation += 1;
         self.executable = ExecutableState::Unset;
+        self.core_access = Arc::new(files::core_access::CoreAccess::new(None));
         self.schedule_save(cx);
         self.reload_waiting_listings(cx);
         cx.notify();
@@ -1258,6 +1280,7 @@ impl Explorer {
             tree_width: self.tree_width,
             preview_width: self.preview_width,
             last_directory: self.current_dir().map(Path::to_path_buf),
+            export_directory: self.export_directory.clone(),
             executable: self.configured_executable.clone(),
         }
     }
@@ -1373,8 +1396,10 @@ impl Explorer {
             return;
         };
         let source = entry.path.clone();
+        let resource = entry.resource.clone();
         let label = entry.name.clone();
-        let dir = initial_export_dir(&source);
+        let total = entry.size;
+        let dir = self.export_directory();
         // Generated names for RPF9 entries; a ZIP entry's own name otherwise.
         // Only a suggestion: the dialog returns the destination, and no entry
         // name is joined to a path.
@@ -1401,7 +1426,7 @@ impl Explorer {
                 }
             };
             this.update(cx, |this, cx| {
-                this.run_export(generation, source, label, dest, cx)
+                this.run_export(generation, source, resource, label, total, dest, cx)
             })
             .ok();
         })
@@ -1412,11 +1437,14 @@ impl Explorer {
     /// invariant at the actual start, so a request that lost the slot while
     /// its dialog was delayed cannot replace the running export or write its
     /// destination.
+    #[allow(clippy::too_many_arguments)]
     fn run_export(
         &mut self,
         generation: u64,
         source: PathBuf,
+        resource: Option<Arc<ResourcePath>>,
         label: String,
+        total: Option<u64>,
         dest: PathBuf,
         cx: &mut Context<Self>,
     ) {
@@ -1427,29 +1455,125 @@ impl Explorer {
             );
             return;
         }
+        // The game installation is read only. The check resolves links, so a
+        // destination that points into it is refused as well.
+        let on_disk = files::split_location(&source)
+            .map(|(file, _)| file.to_path_buf())
+            .unwrap_or_else(|| source.clone());
+        let protected = Protected::installation(
+            self.workspace.gta.as_deref(),
+            self.configured_executable.as_deref(),
+            &[on_disk.as_path()],
+        );
+        if let Err(reason) = protected.check(&dest) {
+            self.export = Some(Export {
+                generation,
+                label,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: Arc::new(AtomicU64::new(0)),
+                total,
+                show_toast: true,
+                started: std::time::Instant::now(),
+                state: ExportState::Failed(reason),
+                _task: cx.spawn(async move |_, _| {}),
+                _ticker: cx.spawn(async move |_, _| {}),
+            });
+            cx.notify();
+            return;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
         let access = self.access();
+        let core = Arc::clone(&self.core_access);
+        let core_root = on_disk.clone();
+        // The native dialog confirms a replacement before it returns a path.
+        // A destination that does not exist yet is refused, so a file created
+        // in between is never clobbered.
+        let overwrite = if dest.exists() {
+            Overwrite::Replace
+        } else {
+            Overwrite::Refuse
+        };
+        let options = ExportOptions {
+            overwrite,
+            raw: false,
+        };
         let task = cx.spawn({
             let cancel = cancel.clone();
+            let progress = progress.clone();
             async move |this, cx| {
                 let result = cx
                     .background_spawn({
-                        let (source, dest) = (source, dest.clone());
-                        async move { files::export_with(&source, &dest, &access, &cancel) }
+                        let (source, dest, cancel, progress, core, root) = (
+                            source,
+                            dest.clone(),
+                            cancel.clone(),
+                            progress.clone(),
+                            core,
+                            core_root,
+                        );
+                        async move {
+                            let counted = |bytes: u64| progress.store(bytes, Ordering::Relaxed);
+                            match resource {
+                                Some(resource) => core
+                                    .save(&root, &resource, &dest, &options, &counted, &cancel)
+                                    .map_err(|err| err.to_string()),
+                                None => files::export_with(&source, &dest, &access, &cancel)
+                                    .map_err(|err| err.to_string()),
+                            }
+                        }
                     })
                     .await;
+                let cancelled = cancel.load(Ordering::Relaxed);
                 this.update(cx, |this, cx| {
-                    this.finish_export(generation, &dest, result, cx)
+                    this.finish_export(generation, &dest, result, cancelled, cx)
                 })
                 .ok();
+            }
+        });
+        let ticker = cx.spawn({
+            let progress = progress.clone();
+            async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    let running = this
+                        .update(cx, |this, cx| {
+                            let Some(export) = this.export.as_mut() else {
+                                return false;
+                            };
+                            if export.generation != generation {
+                                return false;
+                            }
+                            let written = progress.load(Ordering::Relaxed);
+                            if !export.show_toast
+                                && (written >= 64 * 1024 * 1024
+                                    || export.started.elapsed() >= Duration::from_secs(1))
+                            {
+                                export.show_toast = true;
+                            }
+                            cx.notify();
+                            matches!(export.state, ExportState::Running)
+                        })
+                        .unwrap_or(false);
+                    if !running {
+                        break;
+                    }
+                }
             }
         });
         self.export = Some(Export {
             generation,
             label,
             cancel,
+            progress,
+            total,
+            show_toast: false,
+            started: std::time::Instant::now(),
             state: ExportState::Running,
             _task: task,
+            _ticker: ticker,
         });
         cx.notify();
     }
@@ -1458,17 +1582,22 @@ impl Explorer {
         &mut self,
         generation: u64,
         dest: &Path,
-        result: io::Result<u64>,
+        result: Result<u64, String>,
+        cancelled: bool,
         cx: &mut Context<Self>,
     ) {
         if self.export.as_ref().map(|export| export.generation) != Some(generation) {
             return;
         }
-        match export_outcome(result, dest) {
+        match export_outcome(result, cancelled, dest) {
             ExportOutcome::Cancelled => self.export = None,
             ExportOutcome::Done(message) => {
                 if let Some(export) = &mut self.export {
                     export.state = ExportState::Done(message);
+                }
+                if let Some(parent) = dest.parent() {
+                    self.export_directory = Some(parent.to_path_buf());
+                    self.schedule_save(cx);
                 }
                 // A result that needs no action clears itself after a moment.
                 self.dismiss_export_later(generation, cx);
@@ -1480,6 +1609,23 @@ impl Explorer {
             }
         }
         cx.notify();
+    }
+
+    /// The folder a save dialog opens in: the last successful export's folder,
+    /// then Documents, never the game folder.
+    fn export_directory(&self) -> PathBuf {
+        if let Some(dir) = &self.export_directory
+            && dir.is_dir()
+        {
+            return dir.clone();
+        }
+        if let Some(documents) = std::env::var_os("USERPROFILE")
+            .map(|home| PathBuf::from(home).join("Documents"))
+            && documents.is_dir()
+        {
+            return documents;
+        }
+        PathBuf::new()
     }
 
     fn dismiss_export_later(&self, generation: u64, cx: &mut Context<Self>) {
@@ -2004,6 +2150,17 @@ impl Explorer {
             Some(size) => format!("1 item selected ({})", files::format_size(size)),
             None => "1 item selected".to_string(),
         });
+        let export_status = self.export.as_ref().and_then(|export| match &export.state {
+            ExportState::Running if export.cancel.load(Ordering::Relaxed) => {
+                Some(format!("Cancelling {}…", export.label))
+            }
+            ExportState::Running => Some(format!(
+                "Saving {}… {}",
+                export.label,
+                export_progress_text(export.progress.load(Ordering::Relaxed), export.total)
+            )),
+            ExportState::Done(_) | ExportState::Failed(_) => None,
+        });
         let location = self.current_dir().and_then(|dir| {
             let root = self.workspace.root_of(dir)?;
             let relative = dir.strip_prefix(root).ok()?.display().to_string();
@@ -2036,6 +2193,10 @@ impl Explorer {
             .when_some(executable, |el, executable| {
                 el.child(separator())
                     .child(div().max_w(px(280.)).truncate().child(executable))
+            })
+            .when_some(export_status, |el, status| {
+                el.child(separator())
+                    .child(div().max_w(px(420.)).truncate().child(status))
             })
             .child(div().flex_1())
             .when_some(location, |el, (glyph, root, relative)| {
@@ -2098,19 +2259,26 @@ impl Explorer {
     }
 
     /// A small card in the corner showing an export's progress or result. It
-    /// floats over the layout, so it never shifts the panels.
-    fn render_export_toast(&self, cx: &Context<Self>) -> impl IntoElement {
+    /// floats over the layout, so it never shifts the panels. A short export
+    /// is reported in the status bar only; the card appears after about one
+    /// second or 64 MiB.
+    fn render_export_toast(&self, cx: &Context<Self>) -> AnyElement {
         let export = self.export.as_ref();
         let running = matches!(export.map(|e| &e.state), Some(ExportState::Running));
         let cancelling = export.is_some_and(|e| e.cancel.load(Ordering::Relaxed));
         let failed = matches!(export.map(|e| &e.state), Some(ExportState::Failed(_)));
+        let visible = export.is_some_and(|e| e.show_toast || !running);
+        if !visible {
+            return div().size_0().into_any_element();
+        }
         let lines: Vec<String> = match export.map(|e| &e.state) {
             Some(ExportState::Running) if cancelling => vec!["Cancelling…".to_string()],
             Some(ExportState::Running) => {
-                vec![format!(
-                    "Saving {}…",
-                    export.map(|e| e.label.as_str()).unwrap_or_default()
-                )]
+                let export = export.expect("running export");
+                vec![
+                    format!("Saving {}…", export.label),
+                    export_progress_text(export.progress.load(Ordering::Relaxed), export.total),
+                ]
             }
             Some(ExportState::Done(message)) | Some(ExportState::Failed(message)) => {
                 message.lines().map(str::to_string).collect()
@@ -2171,6 +2339,7 @@ impl Explorer {
                         )
                     }),
             )
+            .into_any_element()
     }
 }
 
@@ -2208,15 +2377,6 @@ fn stage_label(stage: u8) -> &'static str {
     }
 }
 
-/// The directory the save dialog opens in: the folder holding the archive the
-/// entry comes from, or the entry's own folder for a file on disk.
-fn initial_export_dir(source: &Path) -> PathBuf {
-    let on_disk = files::split_location(source)
-        .map(|(file, _)| file)
-        .unwrap_or(source);
-    on_disk.parent().map(Path::to_path_buf).unwrap_or_default()
-}
-
 /// Whether a new export may begin. Only one export runs at a time: a new one
 /// is refused while another is still writing, so a second Save As cannot take
 /// over or cancel an export already in progress. A finished result waiting to
@@ -2225,18 +2385,35 @@ fn can_start_export(current: Option<&ExportState>) -> bool {
     !matches!(current, Some(ExportState::Running))
 }
 
+/// The written bytes, with a percentage when the entry declares its size.
+fn export_progress_text(written: u64, total: Option<u64>) -> String {
+    let written_text = files::format_bytes_exact(written);
+    match total.filter(|total| *total > 0) {
+        Some(total) => {
+            let percent = (written.saturating_mul(100) / total).min(100);
+            format!(
+                "{written_text} of {} ({percent}%)",
+                files::format_bytes_exact(total)
+            )
+        }
+        None => written_text,
+    }
+}
+
 /// Builds the result shown when an export ends. The success message is
 /// deliberately neutral: it never implies the saved bytes are a verified or
 /// byte-identical original file.
-fn export_outcome(result: io::Result<u64>, dest: &Path) -> ExportOutcome {
+fn export_outcome(result: Result<u64, String>, cancelled: bool, dest: &Path) -> ExportOutcome {
     let name = window_title(dest);
+    if cancelled {
+        return ExportOutcome::Cancelled;
+    }
     match result {
         Ok(bytes) => ExportOutcome::Done(format!(
             "Saved {} bytes to {name}.",
             files::format_bytes_exact(bytes)
         )),
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => ExportOutcome::Cancelled,
-        Err(err) => ExportOutcome::Failed(format!("Could not save {name}: {err}")),
+        Err(message) => ExportOutcome::Failed(format!("Could not save {name}: {message}")),
     }
 }
 
@@ -2403,7 +2580,7 @@ mod export_tests {
     #[test]
     fn outcome_messages_are_neutral_and_honest() {
         let dest = Path::new("out").join("texture.dds");
-        match export_outcome(Ok(2048), &dest) {
+        match export_outcome(Ok(2048), false, &dest) {
             ExportOutcome::Done(message) => {
                 assert!(
                     message.contains("Saved 2,048 bytes to texture.dds."),
@@ -2413,19 +2590,24 @@ mod export_tests {
             }
             _ => panic!("expected a completed export"),
         }
-        let cancelled = io::Error::new(io::ErrorKind::Interrupted, "cancelled");
         assert!(matches!(
-            export_outcome(Err(cancelled), &dest),
+            export_outcome(Err("cancelled".into()), true, &dest),
             ExportOutcome::Cancelled
         ));
-        let failed = io::Error::other("disk full");
-        match export_outcome(Err(failed), &dest) {
+        match export_outcome(Err("disk full".into()), false, &dest) {
             ExportOutcome::Failed(message) => {
                 assert!(message.contains("Could not save texture.dds"), "{message}");
                 assert!(message.contains("disk full"), "{message}");
             }
             _ => panic!("expected a failed export"),
         }
+    }
+
+    #[test]
+    fn progress_text_names_bytes_and_percentage() {
+        assert_eq!(export_progress_text(512, Some(1024)), "512 of 1,024 (50%)");
+        assert_eq!(export_progress_text(512, None), "512");
+        assert_eq!(export_progress_text(4096, Some(1024)), "4,096 of 1,024 (100%)");
     }
 
     #[test]
@@ -2485,22 +2667,6 @@ mod export_tests {
         assert!(!requests.finish(delayed, Some(&ExportState::Running)));
         // The running export keeps the slot.
         assert!(requests.busy(Some(&ExportState::Running)));
-    }
-
-    #[test]
-    fn initial_dir_is_the_folder_holding_the_source() {
-        // A plain path that does not exist falls back to its own folder.
-        assert_eq!(
-            initial_export_dir(Path::new("plain/dir/file.bin")),
-            PathBuf::from("plain/dir")
-        );
-
-        // An archive entry opens in the archive file's folder.
-        let temp = tempfile::tempdir().unwrap();
-        let archive = temp.path().join("pack.rpf");
-        std::fs::write(&archive, b"9FPR0000").unwrap();
-        let entry = archive.join("data").join("x.xml");
-        assert_eq!(initial_export_dir(&entry), temp.path());
     }
 
     #[test]
