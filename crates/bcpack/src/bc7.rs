@@ -10,7 +10,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::tables::{BC7_CONTROL_INDEX, BC7_CONTROLS, BC7_DICTIONARY};
-use crate::{Error, check_cancel, residual};
+use crate::{Error, check_cancel, deinterleave, interleave, residual};
 
 /// One preset block from before the chunk: 24 endpoint bytes and 32 index
 /// nibbles, both top-aligned. Every bundled entry establishes one subset.
@@ -127,26 +127,6 @@ impl Control {
             _ => 1,
         }
     }
-}
-
-#[inline]
-fn interleave(even: u16, odd: u16) -> u8 {
-    let mut out = 0u8;
-    for k in 0..4 {
-        out |= (((even >> k) & 1) as u8) << (2 * k);
-        out |= (((odd >> k) & 1) as u8) << (2 * k + 1);
-    }
-    out
-}
-
-#[inline]
-fn deinterleave(value: u8) -> (u16, u16) {
-    let (mut even, mut odd) = (0u16, 0u16);
-    for k in 0..4 {
-        even |= u16::from((value >> (2 * k)) & 1) << k;
-        odd |= u16::from((value >> (2 * k + 1)) & 1) << k;
-    }
-    (even, odd)
 }
 
 #[inline]

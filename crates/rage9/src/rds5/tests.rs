@@ -600,7 +600,7 @@ fn decodes_a_zlib_block_and_reports_padding() {
 #[test]
 fn refuses_blocks_it_cannot_decode() {
     let bytes = Build {
-        classes: vec![0x0C],
+        classes: vec![0x08],
         ..Build::default()
     }
     .build(&[zlib_block()], 0);
@@ -632,7 +632,7 @@ fn refuses_blocks_it_cannot_decode() {
     .unwrap_err()
     .to_string();
     assert!(
-        err.contains("storage class 0x0c") || err.contains("is not decoded"),
+        err.contains("storage class 0x08") || err.contains("is not decoded"),
         "{err}"
     );
     let err = decode_block(
@@ -833,10 +833,10 @@ fn classifies_every_observed_class() {
     let expected = [
         Storage::Stored,
         Storage::Bcpack(0x04),
-        Storage::Undecoded(0x0C),
-        Storage::Undecoded(0x10),
-        Storage::Undecoded(0x14),
-        Storage::Undecoded(0x18),
+        Storage::Bcpack(0x0C),
+        Storage::Bcpack(0x10),
+        Storage::Bcpack(0x14),
+        Storage::Bcpack(0x18),
         Storage::Bcpack(0x1C),
         Storage::Zlib,
     ];
@@ -1213,7 +1213,7 @@ fn reconstructs_a_stored_class_texture_verbatim() {
 #[test]
 fn refuses_a_texture_whose_block_class_is_undecoded() {
     let bytes = Build {
-        classes: vec![0x0C],
+        classes: vec![0x08],
         entries: vec![Descriptor::default().bytes()],
         ..Build::default()
     }
@@ -1229,7 +1229,7 @@ fn refuses_a_texture_whose_block_class_is_undecoded() {
     )
     .unwrap_err()
     .to_string();
-    assert!(err.contains("storage class 0x0c"), "{err}");
+    assert!(err.contains("storage class 0x08"), "{err}");
 }
 
 #[test]

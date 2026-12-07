@@ -8,9 +8,13 @@ fn main() {
     let mut args = std::env::args().skip(1);
     let codec = match args.next().as_deref() {
         Some("bc1") => lforge_bcpack::Codec::Bc1,
+        Some("bc3") => lforge_bcpack::Codec::Bc3,
+        Some("bc4") => lforge_bcpack::Codec::Bc4,
+        Some("bc5") => lforge_bcpack::Codec::Bc5,
+        Some("bc6h") => lforge_bcpack::Codec::Bc6h,
         Some("bc7") => lforge_bcpack::Codec::Bc7,
         other => {
-            eprintln!("usage: decode bc1|bc7 CHUNK OUTPUT_LEN OUT [START [END]]");
+            eprintln!("usage: decode bc1|bc3|bc4|bc5|bc6h|bc7 CHUNK OUTPUT_LEN OUT [START [END]]");
             eprintln!("got codec {other:?}");
             std::process::exit(2);
         }

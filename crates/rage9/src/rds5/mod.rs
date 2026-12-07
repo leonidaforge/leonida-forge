@@ -15,10 +15,10 @@
 //! ```
 //!
 //! Block records carry a storage class in bits 24..29 of their first word.
-//! Three classes are decoded: `0x20` is one complete zlib stream, `0x00` is
-//! stored content of the block's virtual length, and `0x04` / `0x1C` are
-//! BCPack BC1 / BC7 chunks whose reconstruction is the block's virtual length.
-//! The other four observed classes keep their id and are refused.
+//! Two stored forms are decoded: `0x20` is one complete zlib stream and `0x00`
+//! is stored content of the block's virtual length. The six BCPack classes
+//! `0x04`, `0x0C`, `0x10`, `0x14`, `0x18` and `0x1C` reconstruct their BCn
+//! block bytes to the block's virtual length. Any other class id is refused.
 //!
 //! Two readings of the first word fit the observed population: a six-bit
 //! class in bits 24..29 with a 24-bit offset, or a four-bit class in bits
@@ -228,8 +228,8 @@ pub enum Storage {
     Zlib,
     /// Class `0x00`: stored content of the block's virtual length.
     Stored,
-    /// Class `0x04` (BC1) or `0x1C` (BC7): a BCPack chunk whose
-    /// reconstruction is the block's virtual length.
+    /// Class `0x04`, `0x0C`, `0x10`, `0x14`, `0x18` or `0x1C`: a BCPack
+    /// chunk whose reconstruction is the block's virtual length.
     Bcpack(u8),
     /// Class `0x20` without a zlib header. This contradicts the class, so
     /// the block is reported and never decoded.
@@ -272,7 +272,7 @@ impl Storage {
     fn of(class: u8, head: &[u8]) -> Self {
         match class & 0x3C {
             0x00 => Storage::Stored,
-            0x04 | 0x1C => Storage::Bcpack(class & 0x3C),
+            0x04 | 0x0C | 0x10 | 0x14 | 0x18 | 0x1C => Storage::Bcpack(class & 0x3C),
             0x20 => {
                 if is_zlib_header(head) {
                     Storage::Zlib
@@ -877,6 +877,10 @@ pub fn decode_block<R: Read + Seek>(
     if let Storage::Bcpack(class) = block.storage {
         let codec = match class {
             0x04 => BcpackCodec::Bc1,
+            0x0C => BcpackCodec::Bc3,
+            0x10 => BcpackCodec::Bc4,
+            0x14 => BcpackCodec::Bc5,
+            0x18 => BcpackCodec::Bc6h,
             0x1C => BcpackCodec::Bc7,
             _ => {
                 return Err(invalid(format!(
