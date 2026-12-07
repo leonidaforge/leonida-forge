@@ -35,6 +35,9 @@ use lforge_rage9::rpf::names::{
 
 use crate::resource::{EntryId, ResourcePath};
 
+/// The system/graphics split a resource row's page map declares.
+pub use lforge_rage9::rpf::resource::PageSplit;
+
 /// The largest table-of-contents area the RPF9 format can declare. The
 /// length field is a `u32`, so this is a representation bound, not a policy
 /// limit.
@@ -1226,26 +1229,47 @@ impl Archive {
         entry: &ArchiveEntry,
         cancel: &AtomicBool,
     ) -> Result<(rpf::resource::PageSplit, Vec<u8>), String> {
-        let row = entry
-            .row
-            .ok_or_else(|| format!("{} has no native row", entry.display()))?;
+        let mut bytes = Vec::new();
+        self.write_entry(entry, &mut bytes, u64::MAX, cancel)?;
+        let split = self.resource_page_split(entry, &bytes)?.ok_or_else(|| {
+            let row = entry.row.unwrap_or(0);
+            format!("row {row} has no chunk table, so it is not a resource")
+        })?;
+        Ok((split, bytes))
+    }
+
+    /// The system/graphics split declared by an entry's page map, when its row
+    /// is a chunked native resource. `Ok(None)` means the row carries no chunk
+    /// table, so the payload is not a paged resource.
+    ///
+    /// The page map is the engine's own boundary. A caller that would
+    /// otherwise infer the split from the payload content should prefer this
+    /// answer.
+    pub fn resource_page_split(
+        &self,
+        entry: &ArchiveEntry,
+        bytes: &[u8],
+    ) -> Result<Option<rpf::resource::PageSplit>, String> {
+        let Some(row) = entry.row else {
+            return Ok(None);
+        };
         let table = self
             .native
             .metadata
             .chunk_table(row)
-            .map_err(|err| format!("row {row}: {err}"))?
-            .ok_or_else(|| format!("row {row} has no chunk table, so it is not a resource"))?;
-        let mut bytes = Vec::new();
-        self.write_entry(entry, &mut bytes, u64::MAX, cancel)?;
-        let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let split = rpf::resource::page_split(
+            .map_err(|err| format!("row {row}: {err}"))?;
+        let Some(table) = table else {
+            return Ok(None);
+        };
+        let mut cursor = std::io::Cursor::new(bytes);
+        rpf::resource::page_split(
             &mut cursor,
             bytes.len() as u64,
             &table,
             rpf::RESOURCE_SYSTEM_LIMIT,
         )
-        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))?;
-        Ok((split, bytes))
+        .map(Some)
+        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))
     }
 
     /// Writes the decoded bytes of `entry` to `writer`, within an optional
