@@ -7,7 +7,7 @@ use serde::ser::{SerializeStruct, Serializer};
 use crate::archetype::Archetype;
 use crate::discovery::{self, DiscoveryLimits, DiscoveryOutcome};
 use crate::identity::{ResourceId, WorldBuildId};
-use crate::placement::{MapTier, RawPlacement, SourceMap};
+use crate::placement::{EntitySet, EntitySetMember, MapTier, RawPlacement, SourceMap};
 use crate::resolve::{AssetReference, Candidate, resolve_asset};
 use crate::transform::{Transform, TransformError};
 use crate::{Bounds, ProbeError, Resolution, UnresolvedReason, UnsupportedReason};
@@ -202,7 +202,30 @@ pub struct MapReport {
     pub entity_sets: usize,
     pub default_entity_sets: usize,
     pub composition_issues: usize,
+    pub parent: Option<u32>,
+    pub parents: Vec<u32>,
+    pub light_set: [Option<u32>; 3],
+    pub entity_set_details: Vec<EntitySetReport>,
     pub selected: bool,
+}
+
+/// One entity set of a map and how its members bind.
+#[derive(Debug, Clone, Serialize)]
+pub struct EntitySetReport {
+    pub name: Option<u32>,
+    pub members: usize,
+    /// Members that name a record of the map's `entities` array.
+    pub entity_members: usize,
+    /// Members that name a record outside the array.
+    pub record_members: usize,
+    /// Record members that decode as a placement.
+    pub decoded_records: usize,
+    /// Record members of a structure that is not a `CEntityDef`.
+    pub foreign_records: usize,
+    /// Record members that exist but do not decode.
+    pub invalid_records: usize,
+    /// Members whose reference binds to no record.
+    pub unresolved_members: usize,
 }
 
 /// What one content-set name covers in the decoded maps.
@@ -234,7 +257,30 @@ pub struct CompositionReport {
     pub entity_sets_declared: usize,
     pub entity_set_members: usize,
     pub entity_set_record_members: usize,
+    pub entity_set_decoded_members: usize,
+    pub entity_set_unknown_members: usize,
     pub default_entity_sets_declared: usize,
+    /// Parent references read from the decoded maps.
+    pub parent_references: usize,
+    /// Parent references whose hash names another decoded map.
+    pub parents_resolved: usize,
+    /// Parent references whose hash names no decoded map.
+    pub parents_unresolved: usize,
+    /// Parent references that name the map itself.
+    pub self_parent_references: usize,
+    pub maps_with_unresolved_parents: usize,
+    pub maps_in_parent_cycles: usize,
+    /// Name hashes that more than one decoded map declares.
+    pub duplicate_map_names: usize,
+    /// 64-bit parent hashes read from the maps.
+    pub parent64_references: usize,
+    /// Light-map hashes read from the maps.
+    pub light_references: usize,
+    /// Light-map hashes that name another decoded map.
+    pub light_resolved: usize,
+    /// Light-map hashes that name no decoded map.
+    pub light_unresolved: usize,
+    pub maps_with_unresolved_lights: usize,
     pub content_sets: Vec<ContentSetReport>,
 }
 
@@ -409,11 +455,26 @@ impl ProbeReport {
         ));
         if composition.entity_sets_declared > 0 || composition.default_entity_sets_declared > 0 {
             output.push_str(&format!(
-                "entity sets: {} declared ({} members, {} outside the entity array), {} default names (activation not supported)\n",
+                "entity sets: {} declared ({} members, {} outside the entity array, {} resolve to placements, {} unknown), {} default names (activation not established)\n",
                 composition.entity_sets_declared,
                 composition.entity_set_members,
                 composition.entity_set_record_members,
+                composition.entity_set_decoded_members,
+                composition.entity_set_unknown_members,
                 composition.default_entity_sets_declared
+            ));
+        }
+        if composition.parent_references > 0 || composition.light_references > 0 {
+            output.push_str(&format!(
+                "parents: {} references ({} resolved to decoded maps, {} unresolved, {} self, {} maps on cycles); light maps: {} references ({} resolved, {} unresolved)\n",
+                composition.parent_references,
+                composition.parents_resolved,
+                composition.parents_unresolved,
+                composition.self_parent_references,
+                composition.maps_in_parent_cycles,
+                composition.light_references,
+                composition.light_resolved,
+                composition.light_unresolved
             ));
         }
         if composition.maps_with_unresolved_composition > 0 {
@@ -509,8 +570,24 @@ pub fn probe_with_cancel(
             .map(|set| set.members.len())
             .sum::<usize>();
         composition.entity_set_record_members += map.composition.entity_set_record_members();
+        composition.entity_set_decoded_members += map.composition.entity_set_decoded_members();
+        composition.entity_set_unknown_members += map.composition.entity_set_unknown_members();
         composition.default_entity_sets_declared += map.composition.default_entity_sets.len();
+        composition.parent64_references +=
+            map.composition.parents64.len() + usize::from(map.composition.parent64.is_some());
     }
+    let parents = parent_graph(&catalog.maps);
+    composition.parent_references = parents.references;
+    composition.parents_resolved = parents.resolved;
+    composition.parents_unresolved = parents.unresolved;
+    composition.self_parent_references = parents.self_references;
+    composition.maps_with_unresolved_parents = parents.maps_with_unresolved;
+    composition.maps_in_parent_cycles = parents.maps_in_cycles;
+    composition.duplicate_map_names = parents.duplicate_names;
+    composition.light_references = parents.light_references;
+    composition.light_resolved = parents.light_resolved;
+    composition.light_unresolved = parents.light_unresolved;
+    composition.maps_with_unresolved_lights = parents.maps_with_unresolved_lights;
     composition.content_sets = set_counts
         .into_iter()
         .map(|(name, (maps, entities))| ContentSetReport {
@@ -556,6 +633,15 @@ pub fn probe_with_cancel(
             entity_sets: map.composition.entity_sets.len(),
             default_entity_sets: map.composition.default_entity_sets.len(),
             composition_issues: map.composition.issues.len(),
+            parent: map.composition.parent,
+            parents: map.composition.parents.clone(),
+            light_set: map.composition.light_set,
+            entity_set_details: map
+                .composition
+                .entity_sets
+                .iter()
+                .map(entity_set_report)
+                .collect(),
             selected,
         });
         if !selected {
@@ -904,6 +990,140 @@ fn transform_error(error: TransformError) -> UnsupportedReason {
     }
 }
 
+/// Parent-reference accounting over the decoded maps.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ParentGraph {
+    references: usize,
+    resolved: usize,
+    unresolved: usize,
+    self_references: usize,
+    maps_with_unresolved: usize,
+    maps_in_cycles: usize,
+    duplicate_names: usize,
+    light_references: usize,
+    light_resolved: usize,
+    light_unresolved: usize,
+    maps_with_unresolved_lights: usize,
+}
+
+/// Resolves the stored parent hashes against the map-name hashes of the
+/// decoded set. A parent must name a decoded map to be resolved; a hash that
+/// names no map is reported, never guessed.
+fn parent_graph(maps: &[SourceMap]) -> ParentGraph {
+    let mut graph = ParentGraph::default();
+    let mut names: std::collections::BTreeMap<u32, usize> = std::collections::BTreeMap::new();
+    for (index, map) in maps.iter().enumerate() {
+        if let Some(name) = map.name_hash32
+            && names.insert(name, index).is_some()
+        {
+            graph.duplicate_names += 1;
+        }
+    }
+    let mut edges = vec![Vec::new(); maps.len()];
+    for (index, map) in maps.iter().enumerate() {
+        let mut unresolved = false;
+        let stored = map
+            .composition
+            .parent
+            .iter()
+            .chain(map.composition.parents.iter())
+            .copied()
+            .filter(|hash| *hash != 0);
+        for parent in stored {
+            graph.references += 1;
+            if Some(parent) == map.name_hash32 {
+                graph.self_references += 1;
+                edges[index].push(index);
+                continue;
+            }
+            match names.get(&parent) {
+                Some(target) => {
+                    graph.resolved += 1;
+                    edges[index].push(*target);
+                }
+                None => {
+                    graph.unresolved += 1;
+                    unresolved = true;
+                }
+            }
+        }
+        if unresolved {
+            graph.maps_with_unresolved += 1;
+        }
+        let mut unresolved_light = false;
+        for light in map.composition.light_set.iter().flatten() {
+            graph.light_references += 1;
+            if names.contains_key(light) {
+                graph.light_resolved += 1;
+            } else {
+                graph.light_unresolved += 1;
+                unresolved_light = true;
+            }
+        }
+        if unresolved_light {
+            graph.maps_with_unresolved_lights += 1;
+        }
+    }
+
+    // Iterative depth-first walk: a parent edge back to a node on the current
+    // path puts every node from that ancestor to the current node on a cycle.
+    let mut colour = vec![0u8; maps.len()];
+    let mut on_cycle = vec![false; maps.len()];
+    let mut path = Vec::new();
+    for start in 0..maps.len() {
+        if colour[start] != 0 {
+            continue;
+        }
+        colour[start] = 1;
+        path.push(start);
+        let mut stack = vec![(start, 0usize)];
+        while let Some((node, edge)) = stack.last_mut() {
+            if *edge < edges[*node].len() {
+                let target = edges[*node][*edge];
+                *edge += 1;
+                match colour[target] {
+                    0 => {
+                        colour[target] = 1;
+                        path.push(target);
+                        stack.push((target, 0));
+                    }
+                    1 => {
+                        if let Some(position) = path.iter().position(|item| *item == target) {
+                            for member in &path[position..] {
+                                on_cycle[*member] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                colour[*node] = 2;
+                path.pop();
+                stack.pop();
+            }
+        }
+    }
+    graph.maps_in_cycles = on_cycle.iter().filter(|value| **value).count();
+    graph
+}
+
+fn entity_set_report(set: &EntitySet) -> EntitySetReport {
+    EntitySetReport {
+        name: set.name,
+        members: set.members.len(),
+        entity_members: set.entity_members,
+        record_members: set
+            .members
+            .iter()
+            .filter(|member| matches!(member, EntitySetMember::Record { .. }))
+            .count(),
+        decoded_records: set.decoded_records,
+        foreign_records: set.foreign_records,
+        invalid_records: set.invalid_records,
+        unresolved_members: set.unresolved_members,
+    }
+}
+
 fn inside_sphere(point: [f32; 3], at: [f32; 3], radius: f32) -> bool {
     let dx = point[0] - at[0];
     let dy = point[1] - at[1];
@@ -1219,6 +1439,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_set_composes_only_the_streamed_base() {
+        let streamed = synthetic_map(0, None);
+        let clean = synthetic_map(1, Some(0x1F4A_8613));
+        let ungrouped = synthetic_map(1, None);
+        let selection = ContentSelection::Sets(vec![0xDEAD_BEEF]);
+        assert!(selection.includes(&streamed));
+        assert!(!selection.includes(&clean));
+        assert!(!selection.includes(&ungrouped));
+        assert!(!selection.selects_set(0x1F4A_8613));
+        assert_eq!(selection.requested_sets(), &[0xDEAD_BEEF]);
+    }
+
+    #[test]
+    fn several_named_sets_compose_together() {
+        let streamed = synthetic_map(0, None);
+        let clean = synthetic_map(1, Some(0x1F4A_8613));
+        let damaged = synthetic_map(1, Some(0xA137_09B7));
+        let ungrouped = synthetic_map(1, None);
+        let selection = ContentSelection::Sets(vec![0x1F4A_8613, 0xA137_09B7]);
+        assert!(selection.includes(&streamed));
+        assert!(selection.includes(&clean));
+        assert!(selection.includes(&damaged));
+        assert!(!selection.includes(&ungrouped));
+        assert_eq!(selection.requested_sets().len(), 2);
+    }
+
+    #[test]
     fn a_content_set_selection_needs_at_least_one_set() {
         let error = ContentSelection::Sets(Vec::new())
             .validate()
@@ -1227,6 +1474,82 @@ mod tests {
         assert!(ContentSelection::Streamed.validate().is_ok());
         assert!(ContentSelection::All.validate().is_ok());
         assert!(ContentSelection::Sets(vec![0x1F4A_8613]).validate().is_ok());
+    }
+
+    fn map_with_parents(name: u32, parents: Vec<u32>) -> SourceMap {
+        let mut map = synthetic_map(0, None);
+        map.name_hash32 = Some(name);
+        map.composition.parents = parents;
+        map
+    }
+
+    #[test]
+    fn parent_references_resolve_to_decoded_map_names() {
+        let child = map_with_parents(0x10, vec![0x20, 0x999]);
+        let parent = map_with_parents(0x20, Vec::new());
+        let graph = parent_graph(&[child, parent]);
+        assert_eq!(graph.references, 2);
+        assert_eq!(graph.resolved, 1);
+        assert_eq!(graph.unresolved, 1);
+        assert_eq!(graph.maps_with_unresolved, 1);
+        assert_eq!(graph.maps_in_cycles, 0);
+    }
+
+    #[test]
+    fn a_parent_cycle_is_reported_and_does_not_hide_the_self_reference() {
+        let first = map_with_parents(0x1, vec![0x2]);
+        let second = map_with_parents(0x2, vec![0x1, 0x2]);
+        let graph = parent_graph(&[first, second]);
+        assert_eq!(graph.references, 3);
+        assert_eq!(graph.resolved, 2);
+        assert_eq!(graph.self_references, 1);
+        assert_eq!(graph.maps_in_cycles, 2);
+    }
+
+    #[test]
+    fn duplicate_map_names_are_reported_once() {
+        let first = map_with_parents(0x1, Vec::new());
+        let second = map_with_parents(0x1, Vec::new());
+        let graph = parent_graph(&[first, second]);
+        assert_eq!(graph.duplicate_names, 1);
+    }
+
+    #[test]
+    fn light_hashes_resolve_against_the_same_map_names() {
+        let mut map = map_with_parents(0x1, Vec::new());
+        map.composition.light_set = [Some(0x2), Some(0x3), None];
+        let target = map_with_parents(0x2, Vec::new());
+        let graph = parent_graph(&[map, target]);
+        assert_eq!(graph.light_references, 2);
+        assert_eq!(graph.light_resolved, 1);
+        assert_eq!(graph.light_unresolved, 1);
+        assert_eq!(graph.maps_with_unresolved_lights, 1);
+    }
+
+    #[test]
+    fn an_entity_set_reports_how_its_members_bind() {
+        let set = EntitySet {
+            name: Some(0x2BAC_2833),
+            members: vec![
+                EntitySetMember::Entity(4),
+                EntitySetMember::Record {
+                    block: 3,
+                    record: 9,
+                },
+                EntitySetMember::Unresolved,
+            ],
+            entity_members: 1,
+            decoded_records: 1,
+            foreign_records: 0,
+            invalid_records: 0,
+            unresolved_members: 1,
+        };
+        let report = entity_set_report(&set);
+        assert_eq!(report.members, 3);
+        assert_eq!(report.entity_members, 1);
+        assert_eq!(report.record_members, 1);
+        assert_eq!(report.decoded_records, 1);
+        assert_eq!(report.unresolved_members, 1);
     }
 
     const AYOKA_CLEAN_SET: u32 = 0x1F4A_8613;
@@ -1284,11 +1607,51 @@ mod tests {
         assert_eq!(base.composition.ungrouped_conditional_maps, 0);
         assert_eq!(base.composition.excluded_entities, 18);
         // The four maps that declare entity sets reference 123 records, all
-        // outside their entity arrays, and declare no default set.
+        // outside their entity arrays, every one decodes as a `CEntityDef`
+        // placement, and no map declares a default set.
         assert_eq!(base.composition.entity_sets_declared, 54);
         assert_eq!(base.composition.entity_set_members, 123);
         assert_eq!(base.composition.entity_set_record_members, 123);
+        assert_eq!(base.composition.entity_set_decoded_members, 123);
+        assert_eq!(base.composition.entity_set_unknown_members, 0);
         assert_eq!(base.composition.default_entity_sets_declared, 0);
+        // Every stored parent hash names a decoded map in the same scope, and
+        // no map is its own parent or sits on a parent cycle.
+        assert_eq!(base.composition.parent_references, 5_156);
+        assert_eq!(base.composition.parents_resolved, 5_156);
+        assert_eq!(base.composition.parents_unresolved, 0);
+        assert_eq!(base.composition.self_parent_references, 0);
+        assert_eq!(base.composition.maps_in_parent_cycles, 0);
+        assert_eq!(base.composition.duplicate_map_names, 0);
+        // Every light-map hash names a decoded map too.
+        assert_eq!(base.composition.light_references, 1_344);
+        assert_eq!(base.composition.light_resolved, 1_344);
+        assert_eq!(base.composition.light_unresolved, 0);
+
+        // The declarations are split: one map lists all 27 set names without
+        // members, three tile maps carry the 123 members.
+        let declaring: Vec<&MapReport> =
+            base.maps.iter().filter(|map| map.entity_sets > 0).collect();
+        assert_eq!(declaring.len(), 4);
+        let mut set_names = std::collections::BTreeSet::new();
+        for map in &declaring {
+            for set in &map.entity_set_details {
+                if let Some(name) = set.name {
+                    set_names.insert(name);
+                }
+            }
+        }
+        assert_eq!(set_names.len(), 27);
+        assert!(declaring.iter().any(|map| map.entity_sets == 27
+            && map.entity_set_details.iter().all(|set| set.members == 0)));
+        assert_eq!(
+            declaring
+                .iter()
+                .flat_map(|map| map.entity_set_details.iter())
+                .map(|set| set.members)
+                .sum::<usize>(),
+            123
+        );
 
         let base_keys = placement_keys(&base);
         let clean_keys = placement_keys(&clean);

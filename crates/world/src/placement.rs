@@ -78,6 +78,17 @@ pub struct RawPlacement {
 pub struct EntitySet {
     pub name: Option<u32>,
     pub members: Vec<EntitySetMember>,
+    /// Members that name a record of this map's `entities` array.
+    pub entity_members: usize,
+    /// Members that name a `CEntityDef` record the map stores beside the array
+    /// and that decode as a placement.
+    pub decoded_records: usize,
+    /// Members that name a record of another structure.
+    pub foreign_records: usize,
+    /// Members whose record exists but does not decode as a `CEntityDef`.
+    pub invalid_records: usize,
+    /// Members whose reference binds to no record at all.
+    pub unresolved_members: usize,
 }
 
 /// What one entity-set member reference names.
@@ -131,6 +142,22 @@ impl MapComposition {
             .flat_map(|set| set.members.iter())
             .filter(|member| matches!(member, EntitySetMember::Record { .. }))
             .count()
+    }
+
+    /// Entity-set members that resolve to a placement of the map.
+    pub fn entity_set_decoded_members(&self) -> usize {
+        self.entity_sets
+            .iter()
+            .map(|set| set.entity_members + set.decoded_records)
+            .sum()
+    }
+
+    /// Entity-set members that name no record or a record of another kind.
+    pub fn entity_set_unknown_members(&self) -> usize {
+        self.entity_sets
+            .iter()
+            .map(|set| set.foreign_records + set.invalid_records + set.unresolved_members)
+            .sum()
     }
 }
 
@@ -375,6 +402,7 @@ fn composition(document: &Document, root: &Record, targets: &[EntityTarget]) -> 
                         continue;
                     };
                     composition.entity_sets.push(parse_entity_set(
+                        document,
                         record,
                         targets,
                         &mut composition.issues,
@@ -384,6 +412,7 @@ fn composition(document: &Document, root: &Record, targets: &[EntityTarget]) -> 
             Ok(ArrayElements::Records { records }) => {
                 for record in records {
                     composition.entity_sets.push(parse_entity_set(
+                        document,
                         record,
                         targets,
                         &mut composition.issues,
@@ -412,32 +441,36 @@ fn composition(document: &Document, root: &Record, targets: &[EntityTarget]) -> 
 }
 
 fn parse_entity_set(
+    document: &Document,
     record: &Record,
     targets: &[EntityTarget],
     issues: &mut Vec<String>,
 ) -> EntitySet {
     let name = hash32(record, 0).filter(|value| *value != 0);
+    let mut set = EntitySet {
+        name,
+        members: Vec::new(),
+        entity_members: 0,
+        decoded_records: 0,
+        foreign_records: 0,
+        invalid_records: 0,
+        unresolved_members: 0,
+    };
     let Some(field) = field_at(record, 8) else {
         issues.push("an entity set has no member array".to_string());
-        return EntitySet {
-            name,
-            members: Vec::new(),
-        };
+        return set;
     };
-    let mut members = Vec::new();
+    let mut member_targets = Vec::new();
     match &field.value {
         Value::Array(array) => match &array.elements {
             Ok(ArrayElements::Reference { links }) => {
                 for link in links {
-                    members.push(match link.target {
-                        Some(target) => member(targets, target),
-                        None => EntitySetMember::Unresolved,
-                    });
+                    member_targets.push(link.target);
                 }
             }
             Ok(ArrayElements::Structure { links, .. }) => {
                 for link in links {
-                    members.push(member(targets, link.target));
+                    member_targets.push(Some(link.target));
                 }
             }
             Ok(ArrayElements::Empty { .. }) => {}
@@ -455,7 +488,38 @@ fn parse_entity_set(
             other.kind()
         )),
     }
-    EntitySet { name, members }
+    for target in member_targets {
+        let Some(target) = target else {
+            set.members.push(EntitySetMember::Unresolved);
+            set.unresolved_members += 1;
+            continue;
+        };
+        match member(targets, target) {
+            EntitySetMember::Entity(index) => {
+                set.members.push(EntitySetMember::Entity(index));
+                set.entity_members += 1;
+            }
+            EntitySetMember::Record { block, record } => {
+                match record_at(document, block, record) {
+                    Some(member_record) if member_record.structure == CENTITY_DEF => {
+                        if parse_entity(member_record, 0).is_ok() {
+                            set.decoded_records += 1;
+                        } else {
+                            set.invalid_records += 1;
+                        }
+                    }
+                    Some(_) => set.foreign_records += 1,
+                    None => set.unresolved_members += 1,
+                }
+                set.members.push(EntitySetMember::Record { block, record });
+            }
+            EntitySetMember::Unresolved => {
+                set.members.push(EntitySetMember::Unresolved);
+                set.unresolved_members += 1;
+            }
+        }
+    }
+    set
 }
 
 fn member(targets: &[EntityTarget], target: lforge_rage9::psin::pso::Target) -> EntitySetMember {

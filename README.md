@@ -151,9 +151,14 @@ lforge debug world probe "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/
   --content-set 0x1F4A8613
 ```
 
-The entity-set arrays some interior maps declare are parsed and counted but not
-composed: no sampled map stores a default entity set, so their activation is
-unknown and their members are never hidden or added by the viewer.
+The entity-set arrays some interior maps declare are parsed but not composed:
+a set holds `CEntityDef` records the map stores outside its `entities` array,
+every member resolves to a placement, and the activation and add-or-replace
+rules are not established. No sampled map stores a default entity set, so the
+viewer never hides or adds members; the probe reports each set's member and
+resolution counts instead. Map-parent and light-map hashes are resolved against
+the decoded map names and reported as resolved or unresolved references; no
+parent transform is applied because the stored placements are already absolute.
 
 The viewer loads on a background executor. **Load Area** requests the edited
 fields, **Cancel** stops the active load, and **Retry** re-reads the installation
