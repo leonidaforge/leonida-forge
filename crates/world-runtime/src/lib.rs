@@ -214,6 +214,9 @@ pub struct SceneCounts {
     pub placed: usize,
     pub skipped_unresolved: usize,
     pub skipped_dictionary: usize,
+    /// Placements whose asset was missing, unreadable or unsupported. The
+    /// rest of the area still loads and the reason is in the diagnostics.
+    pub skipped_asset: usize,
     pub unique_assets: usize,
     pub cache_hits: usize,
     pub terrain_instances: usize,
@@ -395,7 +398,7 @@ impl TextureUsage {
 
 struct Stores<'a> {
     stores: Option<StoreSet>,
-    dictionaries: Option<DictionaryCatalog>,
+    sources: Option<TextureSources>,
     budget: Arc<DecodeBudget>,
     usage: Arc<TextureUsage>,
     cancel: &'a AtomicBool,
@@ -408,15 +411,27 @@ struct DictionarySlot {
     path: String,
 }
 
-/// The native texture dictionaries the game ships beside the world archives.
+/// The native texture dictionaries and the duplicate table the game ships
+/// beside the world archives.
+///
 /// A drawable's 32-bit name hash is only meaningful inside a dictionary, so a
-/// reference that has no global store key is looked up here by that hash.
+/// reference that has no global store key is looked up here by that hash. The
+/// duplicate table maps referenced keys to the stored key that holds the same
+/// texture.
+struct TextureSources {
+    dictionaries: DictionaryCatalog,
+    duplicates: Option<lforge_texture::DuplicateTable>,
+}
+
 struct DictionaryCatalog {
     slots: Vec<DictionarySlot>,
     by_hash: HashMap<u32, Vec<(u32, u32)>>,
 }
 
-impl DictionaryCatalog {
+impl TextureSources {
+    /// The duplicate table's path inside `textures.rpf`.
+    const DUPLICATES: &'static str = "ttdb/globalduplicates.ztdup";
+
     fn scan(
         game_root: &Path,
         executable: &Path,
@@ -436,14 +451,16 @@ impl DictionaryCatalog {
             tables,
             executable: context,
         } = AssetReader::open(&root, executable, cancel).map_err(|error| error.to_string())?;
-        let mut catalog = Self {
+        let mut catalog = DictionaryCatalog {
             slots: Vec::new(),
             by_hash: HashMap::new(),
         };
         let mut visited = HashSet::new();
         visited.insert(archive.path.display());
+        let archive = Arc::new(archive);
+        let duplicates = Self::load_duplicates(&archive, &tables, cancel);
         walk_dictionaries(
-            Arc::new(archive),
+            Arc::clone(&archive),
             &tables,
             &context,
             0,
@@ -451,9 +468,52 @@ impl DictionaryCatalog {
             &mut catalog,
             &mut visited,
         )?;
-        Ok(Some(catalog))
+        Ok(Some(Self {
+            dictionaries: catalog,
+            duplicates,
+        }))
     }
 
+    /// Reads and parses the duplicate table when `textures.rpf` carries one. A
+    /// missing or unreadable table is not fatal: the references it would have
+    /// translated stay unresolved, and the reason is logged.
+    fn load_duplicates(
+        archive: &Archive,
+        tables: &NameTables,
+        cancel: &AtomicBool,
+    ) -> Option<lforge_texture::DuplicateTable> {
+        let entry = archive.entries(tables).into_iter().find(|entry| {
+            let path = entry.display().to_string();
+            path.ends_with(Self::DUPLICATES)
+        })?;
+        let mut bytes = Vec::new();
+        if let Err(error) = archive.write_entry(&entry, &mut bytes, 64 * 1024 * 1024, cancel) {
+            log::warn!("skipping duplicate table {}: {error}", entry.display());
+            return None;
+        }
+        match lforge_texture::DuplicateTable::from_bytes(&bytes) {
+            Ok(table) => Some(table),
+            Err(error) => {
+                log::warn!("skipping duplicate table {}: {error}", entry.display());
+                None
+            }
+        }
+    }
+
+    fn find(&self, hash: u32) -> &[(u32, u32)] {
+        self.dictionaries.find(hash)
+    }
+
+    fn open(
+        &self,
+        slot: usize,
+        cancel: &AtomicBool,
+    ) -> Result<lforge_texture::DictionaryStore, String> {
+        self.dictionaries.open(slot, cancel)
+    }
+}
+
+impl DictionaryCatalog {
     fn find(&self, hash: u32) -> &[(u32, u32)] {
         self.by_hash.get(&hash).map_or(&[], Vec::as_slice)
     }
@@ -567,15 +627,20 @@ impl Stores<'_> {
             self.usage.missing.fetch_add(1, Ordering::Relaxed);
             return model::TextureResolution::Missing;
         };
-        let Some(catalog) = &self.dictionaries else {
+        let Some(sources) = &self.sources else {
             self.usage.missing.fetch_add(1, Ordering::Relaxed);
             return model::TextureResolution::Missing;
         };
-        let hits = catalog.find(hash);
+        let hits = sources.find(hash);
         if std::env::var_os("LFORGE_TEXTURE_TRACE").is_some() {
             let candidates = hits
                 .iter()
-                .map(|(slot, texture)| format!("{}#{texture}", catalog.slots[*slot as usize].path))
+                .map(|(slot, texture)| {
+                    format!(
+                        "{}#{texture}",
+                        sources.dictionaries.slots[*slot as usize].path
+                    )
+                })
                 .collect::<Vec<_>>();
             eprintln!(
                 "dictionary key=0x{:016X} hash=0x{hash:08X} hits={:?}",
@@ -588,7 +653,7 @@ impl Stores<'_> {
                 model::TextureResolution::Missing
             }
             [(slot, texture)] => {
-                let store = match catalog.open(*slot as usize, self.cancel) {
+                let store = match sources.open(*slot as usize, self.cancel) {
                     Ok(store) => store,
                     Err(error) => {
                         self.usage.failed.fetch_add(1, Ordering::Relaxed);
@@ -619,7 +684,10 @@ impl Stores<'_> {
                         self.usage.resolved.fetch_add(1, Ordering::Relaxed);
                         model::TextureResolution::Resolved(model::ResolvedTexture {
                             level,
-                            source: format!("{}#{texture}", catalog.slots[*slot as usize].path),
+                            source: format!(
+                                "{}#{texture}",
+                                sources.dictionaries.slots[*slot as usize].path
+                            ),
                         })
                     }
                     Err(error) => {
@@ -644,63 +712,96 @@ impl Stores<'_> {
 impl TextureProvider for Stores<'_> {
     fn resolve(&self, reference: &model::TextureReference) -> model::TextureResolution {
         self.usage.lookups.fetch_add(1, Ordering::Relaxed);
+        let tracing = std::env::var_os("LFORGE_TEXTURE_TRACE").is_some();
         let Some(stores) = &self.stores else {
             self.usage.missing.fetch_add(1, Ordering::Relaxed);
             return model::TextureResolution::Missing;
         };
-        match stores.find(reference.key64).as_slice() {
-            [] => self.resolve_dictionary(reference),
-            [(store_index, texture_index)] => {
-                let store = match stores.open(*store_index) {
-                    Ok(store) => store,
-                    Err(error) => {
-                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
-                        return model::TextureResolution::Failed(error.to_string());
+        let store_hits = stores.find(reference.key64);
+        if tracing && store_hits.is_empty() {
+            let hash = reference
+                .hash32
+                .map_or_else(|| "none".to_string(), |hash| format!("0x{hash:08X}"));
+            eprintln!(
+                "store miss material={} parameter=0x{:08X} key=0x{:016X} hash={hash}",
+                reference.material, reference.parameter, reference.key64
+            );
+        }
+        match store_hits.as_slice() {
+            [] => {
+                // A referenced key can be a duplicate entry that the native
+                // table maps to the stored descriptor key. The translation is
+                // a declared relationship, so the stored key keeps the
+                // authority the reference key had.
+                if let Some(stored) = self
+                    .sources
+                    .as_ref()
+                    .and_then(|sources| sources.duplicates.as_ref())
+                    .and_then(|duplicates| duplicates.find(reference.key64))
+                {
+                    if tracing {
+                        eprintln!(
+                            "duplicate key=0x{:016X} -> stored=0x{stored:016X}",
+                            reference.key64
+                        );
                     }
-                };
-                let Some(info) = store.textures().get(*texture_index as usize) else {
-                    self.usage.failed.fetch_add(1, Ordering::Relaxed);
-                    return model::TextureResolution::Failed(
-                        "texture descriptor disappeared".into(),
-                    );
-                };
-                match store.level(*texture_index, 0, self.cancel) {
-                    Ok(level) => {
-                        let bytes = level.data.len() as u64;
-                        let first = self
-                            .usage
-                            .unique
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .insert(reference.key64);
-                        if first {
-                            if let Err(error) = self.budget.reserve_texture(bytes) {
-                                self.usage.limit_hit.store(true, Ordering::Relaxed);
-                                self.usage
-                                    .unique
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .remove(&reference.key64);
-                                return model::TextureResolution::Failed(error);
-                            }
-                            self.usage.bytes.fetch_add(bytes, Ordering::Relaxed);
+                    match stores.find(stored).as_slice() {
+                        [(store_index, texture_index)] => {
+                            return self.resolve_stored(
+                                stores,
+                                *store_index,
+                                *texture_index,
+                                stored,
+                            );
                         }
-                        self.usage.resolved.fetch_add(1, Ordering::Relaxed);
-                        model::TextureResolution::Resolved(model::ResolvedTexture {
-                            level,
-                            source: info.dimensions().to_string(),
-                        })
-                    }
-                    Err(error) => {
-                        // The global key stays authoritative. A 32-bit
-                        // dictionary hash is a different namespace, so a failed
-                        // global decode is not retried through the dictionaries.
-                        self.usage.failed.fetch_add(1, Ordering::Relaxed);
-                        model::TextureResolution::Failed(error.to_string())
+                        [] => {
+                            log::warn!(
+                                "duplicate table maps 0x{:016X} to 0x{stored:016X}, which no store indexes",
+                                reference.key64
+                            );
+                        }
+                        candidates => {
+                            if let Some(resolved) =
+                                self.resolve_identical(stores, candidates, stored)
+                            {
+                                return resolved;
+                            }
+                            self.usage.ambiguous.fetch_add(1, Ordering::Relaxed);
+                            return model::TextureResolution::Ambiguous(
+                                candidates
+                                    .iter()
+                                    .map(|(store, texture)| format!("{store}#{texture}"))
+                                    .collect(),
+                            );
+                        }
                     }
                 }
+                self.resolve_dictionary(reference)
+            }
+            [(store_index, texture_index)] => {
+                self.resolve_stored(stores, *store_index, *texture_index, reference.key64)
             }
             candidates => {
+                if tracing {
+                    let listed = candidates
+                        .iter()
+                        .map(|(store, texture)| {
+                            let path = stores.path(*store).map_or_else(
+                                || format!("{store}"),
+                                |path| path.display().to_string(),
+                            );
+                            format!("{path}#{texture}")
+                        })
+                        .collect::<Vec<_>>();
+                    eprintln!(
+                        "store ambiguous material={} parameter=0x{:08X} key=0x{:016X} candidates={listed:?}",
+                        reference.material, reference.parameter, reference.key64
+                    );
+                }
+                if let Some(resolved) = self.resolve_identical(stores, candidates, reference.key64)
+                {
+                    return resolved;
+                }
                 self.usage.ambiguous.fetch_add(1, Ordering::Relaxed);
                 model::TextureResolution::Ambiguous(
                     candidates
@@ -710,6 +811,107 @@ impl TextureProvider for Stores<'_> {
                 )
             }
         }
+    }
+}
+
+impl Stores<'_> {
+    /// Decodes one descriptor and accounts for it. `effective_key` is the key
+    /// whose payload the texture is, so two references that duplicate the same
+    /// stored texture count its bytes once.
+    fn resolve_stored(
+        &self,
+        stores: &StoreSet,
+        store_index: usize,
+        texture_index: u32,
+        effective_key: u64,
+    ) -> model::TextureResolution {
+        let store = match stores.open(store_index) {
+            Ok(store) => store,
+            Err(error) => {
+                self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                return model::TextureResolution::Failed(error.to_string());
+            }
+        };
+        let Some(info) = store.textures().get(texture_index as usize) else {
+            self.usage.failed.fetch_add(1, Ordering::Relaxed);
+            return model::TextureResolution::Failed("texture descriptor disappeared".into());
+        };
+        match store.level(texture_index, 0, self.cancel) {
+            Ok(level) => {
+                let bytes = level.data.len() as u64;
+                let first = self
+                    .usage
+                    .unique
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(effective_key);
+                if first {
+                    if let Err(error) = self.budget.reserve_texture(bytes) {
+                        self.usage.limit_hit.store(true, Ordering::Relaxed);
+                        self.usage
+                            .unique
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .remove(&effective_key);
+                        return model::TextureResolution::Failed(error);
+                    }
+                    self.usage.bytes.fetch_add(bytes, Ordering::Relaxed);
+                }
+                self.usage.resolved.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Resolved(model::ResolvedTexture {
+                    level,
+                    source: info.dimensions().to_string(),
+                })
+            }
+            Err(error) => {
+                // The global key stays authoritative. A 32-bit dictionary hash
+                // is a different namespace, so a failed global decode is not
+                // retried through the dictionaries.
+                self.usage.failed.fetch_add(1, Ordering::Relaxed);
+                model::TextureResolution::Failed(error.to_string())
+            }
+        }
+    }
+
+    /// Resolves a key that several stores index when every candidate holds the
+    /// same level-0 payload. Identical bytes mean the stores duplicate one
+    /// texture, so the reference keeps its meaning whichever store answers it.
+    /// Any difference, or any candidate that fails to decode, leaves the
+    /// reference ambiguous: equality across stores is evidence, similarity is
+    /// not.
+    fn resolve_identical(
+        &self,
+        stores: &StoreSet,
+        candidates: &[(usize, u32)],
+        effective_key: u64,
+    ) -> Option<model::TextureResolution> {
+        // Comparing payloads costs a decode per candidate, so a key that many
+        // stores index stays ambiguous instead of spending an unbounded budget.
+        const MAX_CANDIDATES: usize = 8;
+        if candidates.len() < 2 || candidates.len() > MAX_CANDIDATES {
+            return None;
+        }
+        let tracing = std::env::var_os("LFORGE_TEXTURE_TRACE").is_some();
+        let mut previous: Option<Vec<u8>> = None;
+        for (store_index, texture_index) in candidates {
+            let store = stores.open(*store_index).ok()?;
+            let level = store.level(*texture_index, 0, self.cancel).ok()?;
+            if previous
+                .as_ref()
+                .is_some_and(|previous| *previous != level.data)
+            {
+                return None;
+            }
+            previous = Some(level.data);
+        }
+        let (store_index, texture_index) = candidates[0];
+        if tracing {
+            eprintln!(
+                "store identical key=0x{effective_key:016X} candidates={} resolved={store_index}#{texture_index}",
+                candidates.len()
+            );
+        }
+        Some(self.resolve_stored(stores, store_index, texture_index, effective_key))
     }
 }
 
@@ -727,9 +929,10 @@ pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldSce
         ),
         None => None,
     };
-    let dictionaries = match &request.texture_root {
-        Some(root) => DictionaryCatalog::scan(root, &request.executable, cancel)
-            .map_err(LoadError::Archive)?,
+    let sources = match &request.texture_root {
+        Some(root) => {
+            TextureSources::scan(root, &request.executable, cancel).map_err(LoadError::Archive)?
+        }
         None => None,
     };
     let budget = Arc::new(DecodeBudget::new(request.max_decoded_bytes));
@@ -739,7 +942,7 @@ pub fn load(request: &WorldSceneRequest, cancel: &AtomicBool) -> Result<WorldSce
     }
     let provider = Stores {
         stores,
-        dictionaries,
+        sources,
         budget: budget.clone(),
         usage: usage.clone(),
         cancel,
@@ -834,6 +1037,10 @@ fn load_inner(
                     return Err(LoadError::Cancelled);
                 }
                 return Err(error);
+            }
+            if let Ok(PlacementOutcome::Skipped(reason)) = result {
+                counts.skipped_asset = counts.skipped_asset.saturating_add(1);
+                diagnostics.push(reason);
             }
         }
         reports.push(report);
@@ -1014,7 +1221,7 @@ fn append_placement(
     max_asset_bytes: u64,
     scene_limits: SceneLimits,
     build: &str,
-) -> Result<(), LoadError> {
+) -> Result<PlacementOutcome, LoadError> {
     let Some(transform) = placement.transform.as_resolved() else {
         counts.skipped_unresolved = counts.skipped_unresolved.saturating_add(1);
         diagnostics.push(format!(
@@ -1025,7 +1232,7 @@ fn append_placement(
                 .reason()
                 .unwrap_or("the transform is not resolved")
         ));
-        return Ok(());
+        return Ok(PlacementOutcome::Reported);
     };
     let Some(asset) = placement.asset.as_resolved() else {
         counts.skipped_unresolved = counts.skipped_unresolved.saturating_add(1);
@@ -1037,7 +1244,7 @@ fn append_placement(
                 .reason()
                 .unwrap_or("the asset is not resolved")
         ));
-        return Ok(());
+        return Ok(PlacementOutcome::Reported);
     };
     if asset.kind == AssetKind::DrawableDictionary {
         counts.skipped_dictionary = counts.skipped_dictionary.saturating_add(1);
@@ -1045,7 +1252,7 @@ fn append_placement(
             "drawable dictionary {} is resolved but not decoded at runtime",
             asset.resource.path.display()
         ));
-        return Ok(());
+        return Ok(PlacementOutcome::Reported);
     }
 
     let key = AssetCacheKey::new(build, asset, max_asset_bytes);
@@ -1059,14 +1266,31 @@ fn append_placement(
                 "no aggregate decoded bytes remain for the next asset".into(),
             ));
         }
-        let (bytes, decoded_bytes) =
-            reader.read_asset(&asset.resource, max_asset_bytes, remaining, cancel)?;
+        let content = match reader.read_asset(&asset.resource, max_asset_bytes, remaining, cancel) {
+            Ok(content) => content,
+            Err(AssetProblem::Asset(reason)) => {
+                return Ok(PlacementOutcome::Skipped(format!(
+                    "{}: {reason}",
+                    asset.resource.path.display()
+                )));
+            }
+            Err(AssetProblem::Fatal(error)) => return Err(error),
+        };
         budget
-            .reserve_asset(decoded_bytes)
+            .reserve_asset(content.decoded_bytes)
             .map_err(LoadError::Budget)?;
-        let decoded = decode_asset(asset.kind, &bytes, provider).map_err(|error| {
-            LoadError::Decode(format!("{}: {error}", asset.resource.path.display()))
-        })?;
+        let decoded =
+            match decode_asset(asset.kind, &content.bytes, content.split.as_ref(), provider) {
+                Ok(decoded) => decoded,
+                // One unreadable or unsupported asset must not hide the rest of
+                // the area. The placement is reported instead.
+                Err(error) => {
+                    return Ok(PlacementOutcome::Skipped(format!(
+                        "{}: {error}",
+                        asset.resource.path.display()
+                    )));
+                }
+            };
         let source = Arc::new(DecodedAsset::new(decoded));
         cache.insert(key, Arc::clone(&source));
         source
@@ -1113,7 +1337,7 @@ fn append_placement(
     counts.scene_indices = indices;
     counts.scene_materials = materials;
     counts.scene_textures = textures;
-    Ok(())
+    Ok(PlacementOutcome::Placed)
 }
 
 fn append_scene(target: &mut Scene, source: &Scene, transform: glam::Mat4) {
@@ -1144,15 +1368,41 @@ fn append_scene(target: &mut Scene, source: &Scene, transform: glam::Mat4) {
         .extend(source.diagnostics.iter().cloned());
 }
 
+/// The system segment length of a resource payload.
+///
+/// A resource row declares its boundary in the page map, and that answer wins.
+/// The content heuristic in [`model::split_resource`] is the fallback for a
+/// payload whose row carries no chunk table.
+fn resource_system_len(
+    bytes: &[u8],
+    declared: Option<&access::PageSplit>,
+) -> Result<usize, String> {
+    let system_len = match declared {
+        Some(split) => split.system_len,
+        None => {
+            model::split_resource(bytes)
+                .ok_or_else(|| "resource has no split payload".to_string())?
+                .system_len as u64
+        }
+    };
+    let payload_len = bytes.len() as u64;
+    if system_len > payload_len {
+        return Err(format!(
+            "the system segment is {system_len} bytes, longer than the {payload_len}-byte payload"
+        ));
+    }
+    Ok(system_len as usize)
+}
+
 fn decode_asset(
     kind: AssetKind,
     bytes: &[u8],
+    declared: Option<&access::PageSplit>,
     provider: &dyn TextureProvider,
 ) -> Result<Scene, String> {
-    let split =
-        model::split_resource(bytes).ok_or_else(|| "resource has no split payload".to_string())?;
-    let system = &bytes[..split.system_len];
-    let graphics = &bytes[split.system_len..];
+    let system_len = resource_system_len(bytes, declared)?;
+    let system = &bytes[..system_len];
+    let graphics = &bytes[system_len..];
     match kind {
         AssetKind::Fragment => model::decode_fragment(system, graphics, provider)
             .map(|decoded| decoded.scene)
@@ -1164,6 +1414,24 @@ fn decode_asset(
             Err("drawable dictionaries need an explicit member selection".into())
         }
     }
+}
+
+/// Why one placement could not contribute to the scene.
+enum AssetProblem {
+    /// The asset itself is missing, unreadable or over the per-asset limit.
+    /// Other placements can still be placed.
+    Asset(String),
+    /// The request as a whole cannot continue.
+    Fatal(LoadError),
+}
+
+/// What one placement contributed.
+enum PlacementOutcome {
+    Placed,
+    /// The placement was skipped for a reason that names the asset.
+    Skipped(String),
+    /// The placement was skipped and its counter was already updated.
+    Reported,
 }
 
 struct AssetReader {
@@ -1208,16 +1476,16 @@ impl AssetReader {
         max_asset_bytes: u64,
         remaining_bytes: u64,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<u8>, u64), LoadError> {
+    ) -> Result<AssetContent, AssetProblem> {
         let components = resource.path.components();
         if components.is_empty() {
-            return Err(LoadError::Archive("resource path is empty".into()));
+            return Err(AssetProblem::Asset("resource path is empty".into()));
         }
         let max_bytes = max_asset_bytes.min(remaining_bytes);
         if max_bytes == 0 {
-            return Err(LoadError::Budget(
+            return Err(AssetProblem::Fatal(LoadError::Budget(
                 "no aggregate decoded bytes remain for the next asset".into(),
-            ));
+            )));
         }
         let options = AccessOptions {
             executable: Some(&self.executable),
@@ -1227,7 +1495,7 @@ impl AssetReader {
         let mut current: Option<Archive> = None;
         for component in &components[..components.len() - 1] {
             if cancel.load(Ordering::Relaxed) {
-                return Err(LoadError::Cancelled);
+                return Err(AssetProblem::Fatal(LoadError::Cancelled));
             }
             let archive = current.as_ref().unwrap_or(&self.root);
             let entry = archive
@@ -1235,7 +1503,7 @@ impl AssetReader {
                 .into_iter()
                 .find(|entry| access::matches_component(entry, component, None))
                 .ok_or_else(|| {
-                    LoadError::Archive(format!(
+                    AssetProblem::Asset(format!(
                         "archive component not found: {}",
                         resource.path.archive_display()
                     ))
@@ -1244,9 +1512,9 @@ impl AssetReader {
                 .open_child(&entry, NestedLimits::default(), &options)
                 .map_err(|error| {
                     if cancel.load(Ordering::Relaxed) {
-                        LoadError::Cancelled
+                        AssetProblem::Fatal(LoadError::Cancelled)
                     } else {
-                        LoadError::Archive(error.to_string())
+                        AssetProblem::Asset(format!("{}: {error}", entry.display()))
                     }
                 })?;
             current = Some(child);
@@ -1259,12 +1527,12 @@ impl AssetReader {
             .into_iter()
             .find(|entry| access::matches_component(entry, final_component, None))
             .ok_or_else(|| {
-                LoadError::Archive(format!("asset not found: {}", resource.path.display()))
+                AssetProblem::Asset(format!("asset not found: {}", resource.path.display()))
             })?;
         if let Some(declared) = entry.logical_size
             && declared > max_bytes
         {
-            return Err(LoadError::Budget(format!(
+            return Err(AssetProblem::Asset(format!(
                 "{} declares {declared} bytes, over the {max_bytes} byte asset or aggregate limit",
                 resource.path.display()
             )));
@@ -1274,18 +1542,35 @@ impl AssetReader {
             .write_entry(&entry, &mut bytes, max_bytes, cancel)
             .map_err(|error| {
                 if cancel.load(Ordering::Relaxed) {
-                    LoadError::Cancelled
+                    AssetProblem::Fatal(LoadError::Cancelled)
                 } else if error.contains("output limit") {
-                    LoadError::Budget(format!(
+                    AssetProblem::Asset(format!(
                         "{} exceeds the {max_bytes} byte asset or aggregate limit",
                         resource.path.display()
                     ))
                 } else {
-                    LoadError::Archive(error)
+                    AssetProblem::Asset(format!("{}: {error}", entry.display()))
                 }
             })?;
-        Ok((bytes, written.bytes))
+        // A paged resource declares its own system/graphics boundary. A
+        // payload whose row carries no chunk table reports `None`, and the
+        // decoder then infers the boundary from the content.
+        let split = archive
+            .resource_page_split(&entry, &bytes)
+            .map_err(AssetProblem::Asset)?;
+        Ok(AssetContent {
+            bytes,
+            decoded_bytes: written.bytes,
+            split,
+        })
     }
+}
+
+/// One placement's decoded asset payload and the split its row declares.
+struct AssetContent {
+    bytes: Vec<u8>,
+    decoded_bytes: u64,
+    split: Option<access::PageSplit>,
 }
 
 #[cfg(test)]
@@ -1617,6 +1902,132 @@ mod tests {
         );
     }
 
+    fn one_page_split(system_len: u64) -> access::PageSplit {
+        access::PageSplit {
+            system_len,
+            graphics_len: 0x100,
+            system_pages: 1,
+            graphics_pages: 1,
+        }
+    }
+
+    #[test]
+    fn a_declared_page_split_is_used_when_the_content_has_no_marker() {
+        // A drawable whose graphics segment carries no mesh-blob marker cannot
+        // be split by the content heuristic. Its page map still declares the
+        // boundary, so the declared answer is used.
+        let bytes = vec![0u8; 0x400];
+        assert!(model::split_resource(&bytes).is_none());
+        assert_eq!(
+            resource_system_len(&bytes, Some(&one_page_split(0x180))),
+            Ok(0x180)
+        );
+        assert!(resource_system_len(&bytes, None).is_err());
+    }
+
+    #[test]
+    fn a_declared_split_longer_than_the_payload_is_refused() {
+        let bytes = vec![0u8; 0x100];
+        let problem = resource_system_len(&bytes, Some(&one_page_split(0x180)))
+            .expect_err("a split past the payload is invalid");
+        assert!(problem.contains("longer than"), "{problem}");
+    }
+
+    #[test]
+    fn an_unsupported_payload_reports_a_decode_error_rather_than_a_split_error() {
+        // Zeroed bytes have a declared split but no drawable root. The failure
+        // names the parse, so a caller can skip this placement and keep the
+        // rest of the area.
+        let bytes = vec![0u8; 0x400];
+        let problem = decode_asset(
+            AssetKind::Drawable,
+            &bytes,
+            Some(&one_page_split(0x180)),
+            &NoTex,
+        )
+        .expect_err("zeroed bytes hold no drawable");
+        assert!(!problem.contains("no split payload"), "{problem}");
+    }
+
+    struct NoTex;
+
+    impl TextureProvider for NoTex {
+        fn resolve(&self, _reference: &model::TextureReference) -> model::TextureResolution {
+            model::TextureResolution::Missing
+        }
+    }
+
+    /// The standalone viewer's default café request: the placement scope with
+    /// no archetype filter plus the terrain probe, at the radius the
+    /// interactive viewer uses.
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_unfiltered_cafe_area_places_every_supported_resource() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; unfiltered cafe fixture skipped");
+            return;
+        };
+        let executable = root.join("game_scarlett_master.exe");
+        let scope =
+            |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
+        let limits = DiscoveryLimits {
+            max_depth: 8,
+            max_archives: 4_096,
+            max_maps: 2_048,
+            max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+            max_support_decoded_bytes: 1024 * 1024 * 1024,
+        };
+        let probe = |archive: PathBuf, radius: f32, terrain: Option<bool>| SceneProbe {
+            request: ProbeRequest {
+                archive,
+                at: [1890.0, 1160.0, 4.8],
+                radius,
+                executable: Some(executable.clone()),
+                limits,
+            },
+            filter: SceneFilter {
+                tiers: match terrain {
+                    Some(true) => vec![MapTier::Hd],
+                    _ => Vec::new(),
+                },
+                terrain,
+                ..SceneFilter::default()
+            },
+        };
+        let request = WorldSceneRequest {
+            probes: vec![
+                probe(
+                    scope("levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf"),
+                    40.0,
+                    None,
+                ),
+                probe(
+                    scope(
+                        "levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04_metadata.rpf",
+                    ),
+                    80.0,
+                    Some(true),
+                ),
+            ],
+            archive_root: root.join("levels.rpf"),
+            executable,
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 1024 * 1024 * 1024,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        };
+        // Before the declared page split was preferred, the area failed at
+        // levels.rpf!...sb1_merged.rpf!0x0432653945C36229.zdr, whose graphics
+        // segment carries no mesh-blob marker. The resource declares a
+        // 7,728-byte system page and a 2,336-byte graphics page.
+        let loaded = load(&request, &AtomicBool::new(false)).expect("unfiltered cafe area");
+        assert_eq!(loaded.counts.selected, 143);
+        assert_eq!(loaded.counts.placed, 142);
+        assert_eq!(loaded.counts.skipped_dictionary, 1);
+        assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
+        assert!(loaded.counts.scene_materials > 0);
+    }
+
     fn cafe_request(root: &Path) -> WorldSceneRequest {
         let scope =
             |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
@@ -1764,19 +2175,49 @@ mod tests {
         assert_eq!(loaded.counts.scene_vertices, 291_197);
         assert_eq!(loaded.counts.scene_triangles, 328_096);
         assert_eq!(loaded.counts.scene_materials, 330);
-        eprintln!("scene textures: {}", loaded.counts.scene_textures);
-        // The count is the resolved textures plus the 334 embedded ones. The
-        // 343 references that used to fail now resolve, so it rises by 343.
-        assert_eq!(loaded.counts.scene_textures, 1242);
+        // Every reference resolves: six referenced keys belong to the native
+        // duplicate table, which maps each to the stored descriptor that holds
+        // the texture. The count is the resolved textures plus the 334
+        // embedded ones, so it rises by eight over the pre-duplicate baseline.
+        assert_eq!(loaded.counts.scene_textures, 1250);
         let textures = loaded.textures.expect("texture accounting");
         eprintln!("texture report: {textures:?}");
         assert_eq!(textures.lookups, 916);
-        assert_eq!(textures.resolved, 908);
-        assert_eq!(textures.unique, 428);
-        assert_eq!(textures.missing, 8);
+        assert_eq!(textures.resolved, 916);
+        assert_eq!(textures.unique, 432);
+        assert_eq!(textures.missing, 0);
         assert_eq!(textures.failed, 0);
         assert_eq!(textures.ambiguous, 0);
+        assert_eq!(textures.bytes, 241_385_552);
         assert!(!textures.limit_hit);
+        // The duplicate table also supplies two diffuse references that used to
+        // be missing, so two materials that drew the checker now sample a
+        // texture. The eight that remain all use shader 0x360E396B, whose
+        // sixteen texture parameters are named by no table in the install.
+        // Five of those slots are sRGB, so the format marks colour data without
+        // saying which slot is the albedo, and no slot is bound to a parameter
+        // this build names.
+        let no_diffuse = loaded
+            .scene
+            .materials
+            .iter()
+            .filter(|material| material.diffuse.is_none())
+            .count();
+        let dirt = loaded
+            .scene
+            .materials
+            .iter()
+            .filter(|material| material.dirt_diffuse.is_some())
+            .count();
+        let checker = loaded
+            .scene
+            .materials
+            .iter()
+            .filter(|material| material.diffuse.is_none() && material.dirt_diffuse.is_none())
+            .count();
+        assert_eq!(no_diffuse, 101);
+        assert_eq!(dirt, 93);
+        assert_eq!(checker, 8);
     }
 
     #[test]
@@ -1828,6 +2269,61 @@ mod tests {
                 .iter()
                 .any(|diagnostic| diagnostic.contains("drawable dictionary"))
         );
+    }
+
+    /// The same lowlands selection with texture resolution enabled. It is a
+    /// separate fixture from the geometry one above, which keeps textures off.
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the texture archives"]
+    fn the_textured_lowlands_fixture_reports_its_texture_coverage() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; textured lowlands fixture skipped");
+            return;
+        };
+        let archive = PathBuf::from(format!(
+            "{}!levels/americas/map/environment/island_01/lo_lowlands/lo_spl/lo_spl_metadata.rpf",
+            root.join("levels.rpf").display()
+        ));
+        let request = WorldSceneRequest {
+            probes: vec![SceneProbe {
+                request: ProbeRequest {
+                    archive,
+                    at: [-1631.57, 3979.15, 37.97],
+                    radius: 200.0,
+                    executable: Some(root.join("game_scarlett_master.exe")),
+                    limits: DiscoveryLimits {
+                        max_depth: 8,
+                        max_archives: 4096,
+                        max_maps: 2048,
+                        max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+                        max_support_decoded_bytes: 1024 * 1024 * 1024,
+                    },
+                },
+                filter: SceneFilter::default(),
+            }],
+            archive_root: root.join("levels.rpf"),
+            executable: root.join("game_scarlett_master.exe"),
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 4 * 1024 * 1024 * 1024,
+            texture_root: Some(root.clone()),
+            scene_limits: SceneLimits::default(),
+        };
+        let loaded = load(&request, &AtomicBool::new(false)).expect("textured lowlands fixture");
+        let textures = loaded.textures.expect("texture accounting");
+        eprintln!("textured lowlands report: {textures:?}");
+        assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
+        assert_eq!(textures.lookups, 1156);
+        // Six keys are indexed by both a maps store and the terrain store with
+        // the same suffix. Their level-0 payloads are byte-identical, so the
+        // stores hold one texture and the reference resolves instead of
+        // staying ambiguous.
+        assert_eq!(textures.resolved, 1156);
+        assert_eq!(textures.unique, 725);
+        assert_eq!(textures.missing, 0);
+        assert_eq!(textures.failed, 0);
+        assert_eq!(textures.ambiguous, 0);
+        assert_eq!(textures.bytes, 290_940_848);
+        assert!(!textures.limit_hit);
     }
 
     #[test]

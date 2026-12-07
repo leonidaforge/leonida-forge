@@ -93,6 +93,7 @@ struct LoadSummary {
     placed: usize,
     skipped_dictionary: usize,
     skipped_unresolved: usize,
+    skipped_asset: usize,
     unique_assets: usize,
     terrain_instances: usize,
     meshes: u64,
@@ -110,6 +111,7 @@ impl LoadSummary {
             placed: scene.counts.placed,
             skipped_dictionary: scene.counts.skipped_dictionary,
             skipped_unresolved: scene.counts.skipped_unresolved,
+            skipped_asset: scene.counts.skipped_asset,
             unique_assets: scene.counts.unique_assets,
             terrain_instances: scene.counts.terrain_instances,
             meshes: scene.counts.scene_meshes,
@@ -117,10 +119,11 @@ impl LoadSummary {
             vertices: scene.counts.scene_vertices,
             triangles: scene.counts.scene_triangles,
             texture_slots: scene.counts.scene_textures,
-            partial: scene
-                .reports
-                .iter()
-                .any(|report| report.status != ProbeStatus::Complete),
+            partial: scene.counts.skipped_asset > 0
+                || scene
+                    .reports
+                    .iter()
+                    .any(|report| report.status != ProbeStatus::Complete),
         }
     }
 }
@@ -410,8 +413,13 @@ impl WorldViewer {
                 } else {
                     ""
                 };
+                let assets = if summary.skipped_asset > 0 {
+                    format!(" · {} assets skipped", summary.skipped_asset)
+                } else {
+                    String::new()
+                };
                 self.status = format!(
-                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved",
+                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved{assets}",
                     summary.placed,
                     summary.selected,
                     summary.terrain_instances,
