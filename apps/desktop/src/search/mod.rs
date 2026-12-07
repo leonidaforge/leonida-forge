@@ -18,6 +18,7 @@ use gpui::{
     Task, UniformListScrollHandle, Window, anchored, deferred, div, prelude::*, px, rgb,
     uniform_list,
 };
+use lforge_core::resource::ResourcePath;
 use lforge_core::search::{
     self, Activity, ActivitySnapshot, Event, Filters, Flow, Row, SearchOptions, Summary, TypeGroup,
 };
@@ -340,7 +341,7 @@ impl SearchWindow {
         let Some(row) = self.rows.get(index).cloned() else {
             return;
         };
-        let Some(root) = self.scope_root() else {
+        let Some(root) = reveal_root(&row.path) else {
             return;
         };
         self.menu = None;
@@ -699,6 +700,21 @@ fn complete_text(matched: usize, archives: usize) -> String {
     format!("Complete · {matched} matches in {archives} archives")
 }
 
+/// The archive file a row was found in, which is where revealing it starts.
+///
+/// A row's path begins at the root archive the sweep read, so the scope root
+/// is the wrong start whenever the scope is the installation: it would drop
+/// the archive file and look for the entry in a directory that does not exist.
+fn reveal_root(path: &ResourcePath) -> Option<PathBuf> {
+    let name = path.root_name();
+    if name.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(
+        name.replace('/', std::path::MAIN_SEPARATOR_STR),
+    ))
+}
+
 /// The line a running search shows.
 ///
 /// The engine keeps these counters current while a root archive is still being
@@ -773,6 +789,16 @@ mod tests {
             complete_text(17, 4373),
             "Complete · 17 matches in 4373 archives"
         );
+    }
+
+    #[test]
+    fn a_row_is_revealed_from_the_archive_file_it_was_found_in() {
+        // An installation-wide sweep roots every row at the archive it read,
+        // so the reveal has to start there and not at the installation.
+        let path = ResourcePath::root("D:/GTA VI/audio.rpf");
+        let root = reveal_root(&path).expect("a row names its archive");
+        assert!(root.to_string_lossy().ends_with("audio.rpf"), "{root:?}");
+        assert!(!root.to_string_lossy().contains('/'), "{root:?}");
     }
 
     #[test]
