@@ -1123,6 +1123,7 @@ fn append_scene(target: &mut Scene, source: &Scene, transform: glam::Mat4) {
     for material in &source.materials {
         let mut material = material.clone();
         material.diffuse = material.diffuse.map(|index| index + texture_base);
+        material.dirt_diffuse = material.dirt_diffuse.map(|index| index + texture_base);
         material.normal = material.normal.map(|index| index + texture_base);
         material.specular = material.specular.map(|index| index + texture_base);
         for binding in &mut material.bindings {
@@ -1575,6 +1576,7 @@ mod tests {
         source.textures.push(texture("source"));
         source.materials.push(Material {
             diffuse: Some(0),
+            dirt_diffuse: Some(0),
             normal: Some(0),
             specular: Some(0),
             double_sided: false,
@@ -1603,6 +1605,7 @@ mod tests {
         assert_eq!(target.meshes.len(), 1);
         assert_eq!(target.textures.len(), 2);
         assert_eq!(target.materials[1].diffuse, Some(1));
+        assert_eq!(target.materials[1].dirt_diffuse, Some(1));
         assert_eq!(target.materials[1].normal, Some(1));
         assert_eq!(target.materials[1].specular, Some(1));
         assert_eq!(target.materials[1].bindings[0].texture, 1);

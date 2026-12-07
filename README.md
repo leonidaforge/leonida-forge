@@ -138,6 +138,11 @@ the wheel changes speed. **Go** moves the camera to the typed `X,Y,Z`
 coordinate. The camera starts near the requested centre and the status bar
 reports the selected, placed, skipped and terrain counts.
 
+In textured mode a surface samples its diffuse texture. A material whose shader
+binds no diffuse samples that shader's dirt diffuse texture instead. The magenta
+checker remains only for materials that bind no colour texture at all, and for
+a material whose colour texture is declared but could not be resolved.
+
 `lforge-world-runtime` assembles a scene from the installed game when it is
 called. It reads the resolver's bounded placements, opens the assets from the
 archive tree, decodes their geometry and textures, and applies each placement
@@ -197,7 +202,7 @@ Decoding lives in `lforge-texture`, outside the UI.
 It decodes format 28 as linear RGBA8, formats 71 and 72 as BC1, format 77 as BC3, format 80 as BC4, format 83 as BC5 and formats 98 and 99 as BC7, with row-major 4 x 4 blocks.
 Format 54 is decoded as R16_FLOAT as a candidate reading; no simple-2D sample confirms it.
 Only simple 2D textures are decoded. A kind that is not 2, or an array of more than one slice, is reported as unsupported.
-Block storage classes `0x20` (zlib) and `0x00` (stored) are decoded. Other storage classes are reported by value and not decoded; the UI and map stores sampled in this build commonly use class `0x04`, whose content is unknown.
+Block storage classes `0x20` (zlib) and `0x00` (stored) are decoded, and the six BCPack classes `0x04`, `0x0C`, `0x10`, `0x14`, `0x18` and `0x1C` reconstruct their BCn block bytes in stored order. Other values are reported by value and not decoded.
 RDS5 levels are stored smallest first and the stream is right-aligned in the descriptor range, so the viewer reads level 0 from the end of that range. The descriptor's mip word is shown, but its relation to a level count is not established.
 A type-5 RAGE resource row whose system segment passes the dictionary grammar opens in the same dictionary viewer. The viewer reads the system and graphics split from the row's chunk table and page map. A type-5 row that is not a dictionary, or whose split cannot be established, opens in the Binary Inspector instead. A native dictionary record with no stored name is shown with a synthesized `Texture N` label; the label is not a recovered name.
 Native dictionary records carry one stored level in the sampled assets. A non-zero `+0x40` stores that level as a 4 KiB tile grid; the viewer reorders it before decoding. Only level 0 is exposed; the raw mip word is shown without turning allocation padding into another level.
@@ -275,7 +280,7 @@ name is shown as folders; every other row is listed in `Unnamed Entries` with it
 stored key as the label. The archive's row index is diagnostic metadata and is not
 a resource identifier.
 
-`--texture N` reconstructs the bytes of one RDS5 element through every block its descriptor names, in the order the descriptor declares, and reports the chain: descriptor fields, virtual range, selected block count, storage classes, stored length, padding, the reconstructed length and whether the chain is complete. The report lists the components separately: descriptor, block selection, storage class, decompression and virtual reconstruction have a supported byte-level path, while pixel format, element ordering and mip selection are not established. `--output FILE` writes those bytes; `--overwrite` replaces an existing file. The bytes are the element's stored representation, not a decoded image: no pixel format is established, so nothing is interpreted as texels. The unit-size fits in the research are candidate extent relationships, not byte scales, and the application uses none of them.
+`--texture N` reconstructs the bytes of one RDS5 element through every block its descriptor names, in the order the descriptor declares, and reports the chain: descriptor fields, virtual range, selected block count, storage classes, stored length, padding, the reconstructed length and whether the chain is complete. The report lists the components separately: descriptor, block selection, storage class, decompression and virtual reconstruction have a supported byte-level path (including the six BCPack classes), while pixel format, element ordering and mip selection are not established. `--output FILE` writes those bytes; `--overwrite` replaces an existing file. The bytes are the element's stored representation, not a decoded image: no pixel format is established, so nothing is interpreted as texels. The unit-size fits in the research are candidate extent relationships, not byte scales, and the application uses none of them.
 
 A RAGE resource is stored as one zlib stream per page, system pages first.
 Leonida Forge reads the page counts from the resource's page map and takes the pages from the streams that follow.

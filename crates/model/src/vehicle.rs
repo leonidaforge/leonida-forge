@@ -150,6 +150,7 @@ pub fn append_scene(target: &mut Scene, source: &Scene, transform: Mat4) -> usiz
     for material in &source.materials {
         let mut material = material.clone();
         material.diffuse = material.diffuse.map(|index| index + texture_base);
+        material.dirt_diffuse = material.dirt_diffuse.map(|index| index + texture_base);
         material.normal = material.normal.map(|index| index + texture_base);
         material.specular = material.specular.map(|index| index + texture_base);
         // Mirroring a wheel reverses its triangle winding; drawing both sides

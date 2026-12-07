@@ -301,10 +301,26 @@ fn two_equally_supported_boundaries_are_reported_as_ambiguous() {
 fn texture_semantics_are_taken_from_the_parameter_hashes() {
     assert_eq!(semantic(DIFFUSE_TEX), TextureSemantic::Diffuse);
     assert_eq!(semantic(DIFFUSE_TEX2), TextureSemantic::Diffuse);
+    assert_eq!(semantic(DIRT_DIFFUSE_TEX), TextureSemantic::DirtDiffuse);
     assert_eq!(semantic(BUMP_TEX), TextureSemantic::Normal);
     assert_eq!(semantic(SPECULAR_TEX), TextureSemantic::Specular);
     assert_eq!(semantic(SPECULAR_TEX2), TextureSemantic::Specular2);
     assert_eq!(semantic(0x1234_5678), TextureSemantic::Unknown);
+}
+
+/// The parameter name hash `tintpalettetex`. A palette strip carries the
+/// surface's tint colours, not a diffuse image.
+const TINT_PALETTE_TEX: u32 = 0x2C8D_7182;
+
+fn one_pixel_level() -> SourceLevel {
+    SourceLevel {
+        width: 1,
+        height: 1,
+        level: 0,
+        format: lforge_texture::pixel_format(28),
+        data: vec![255, 255, 255, 255],
+        swizzled: false,
+    }
 }
 
 fn shader(bucket: u8) -> Shader {
@@ -532,6 +548,114 @@ fn specular_tex_fills_the_sampled_slot_and_tex2_stays_distinct() {
         vec![TextureSemantic::Specular2, TextureSemantic::Specular]
     );
     assert!(!material.missing_texture);
+}
+
+fn build_with_parameters(
+    hashes: &[u32],
+    provider: &dyn TextureProvider,
+) -> (Material, Scene, Vec<Diagnostic>) {
+    let mut scene = Scene::new();
+    let mut diagnostics = Vec::new();
+    let embedded = HashMap::new();
+    let mut embedded_indices = HashMap::new();
+    let mut texture_bindings = Vec::new();
+    let mut external_indices = HashMap::new();
+    let shader = shader_with_parameters(hashes);
+    let material = {
+        let mut context = MaterialContext {
+            provider,
+            graphics: &[],
+            embedded: &embedded,
+            embedded_indices: &mut embedded_indices,
+            texture_bindings: &mut texture_bindings,
+            external_indices: &mut external_indices,
+            scene: &mut scene,
+            diagnostics: &mut diagnostics,
+        };
+        build_material(&shader, 0, &mut context)
+    };
+    (material, scene, diagnostics)
+}
+
+#[test]
+fn a_dirt_diffuse_fills_its_own_slot_and_not_the_diffuse_slot() {
+    let provider = OneTexture(one_pixel_level());
+    let (material, scene, diagnostics) = build_with_parameters(&[DIRT_DIFFUSE_TEX], &provider);
+    assert_eq!(material.dirt_diffuse, Some(0));
+    assert!(material.diffuse.is_none());
+    assert!(!material.missing_texture);
+    assert!(diagnostics.is_empty());
+    assert_eq!(scene.textures.len(), 1);
+    assert_eq!(material.bindings.len(), 1);
+    assert_eq!(material.bindings[0].semantic, TextureSemantic::DirtDiffuse);
+    assert_eq!(material.bindings[0].parameter, DIRT_DIFFUSE_TEX);
+}
+
+#[test]
+fn a_regular_diffuse_wins_over_a_dirt_diffuse() {
+    let provider = OneTexture(one_pixel_level());
+    let (material, scene, _) = build_with_parameters(&[DIRT_DIFFUSE_TEX, DIFFUSE_TEX], &provider);
+    assert_eq!(material.dirt_diffuse, Some(0));
+    assert_eq!(material.diffuse, Some(1));
+    // Both slots keep their own identity and texture index.
+    assert_eq!(scene.textures.len(), 2);
+    assert_eq!(
+        material
+            .bindings
+            .iter()
+            .map(|binding| (binding.parameter, binding.texture, binding.semantic))
+            .collect::<Vec<_>>(),
+        vec![
+            (DIRT_DIFFUSE_TEX, 0, TextureSemantic::DirtDiffuse),
+            (DIFFUSE_TEX, 1, TextureSemantic::Diffuse),
+        ]
+    );
+}
+
+#[test]
+fn a_missing_dirt_texture_leaves_the_preview_without_a_diffuse() {
+    let (material, scene, diagnostics) = build_with_parameters(&[DIRT_DIFFUSE_TEX], &NoTextures);
+    assert!(material.dirt_diffuse.is_none());
+    assert!(material.diffuse.is_none());
+    assert!(material.missing_texture);
+    assert!(scene.textures.is_empty());
+    assert!(diagnostics.iter().any(|d| d.reason.contains("not present")));
+}
+
+#[test]
+fn palette_bump_and_specular_never_become_a_diffuse() {
+    let provider = OneTexture(one_pixel_level());
+    let (material, _, _) =
+        build_with_parameters(&[TINT_PALETTE_TEX, BUMP_TEX, SPECULAR_TEX], &provider);
+    assert!(material.diffuse.is_none());
+    assert!(material.dirt_diffuse.is_none());
+    assert_eq!(material.normal, Some(1));
+    assert_eq!(material.specular, Some(2));
+    assert_eq!(
+        material
+            .bindings
+            .iter()
+            .map(|binding| binding.semantic)
+            .collect::<Vec<_>>(),
+        vec![
+            TextureSemantic::Unknown,
+            TextureSemantic::Normal,
+            TextureSemantic::Specular,
+        ]
+    );
+}
+
+#[test]
+fn an_unrecognised_parameter_stays_unknown_and_unbound() {
+    // One of the two colour-tagged slots of the shader family whose parameter
+    // names are not established. It must not become a diffuse on the strength
+    // of its format alone.
+    let provider = OneTexture(one_pixel_level());
+    let (material, _, _) = build_with_parameters(&[0x3463_94EA], &provider);
+    assert!(material.diffuse.is_none());
+    assert!(material.dirt_diffuse.is_none());
+    assert_eq!(material.bindings.len(), 1);
+    assert_eq!(material.bindings[0].semantic, TextureSemantic::Unknown);
 }
 
 #[test]

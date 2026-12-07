@@ -2,7 +2,7 @@
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
-use lforge_scene::{AlphaMode, Mesh, Scene, Vertex, VertexInfluences};
+use lforge_scene::{AlphaMode, Material, Mesh, Scene, Vertex, VertexInfluences};
 use wgpu::util::DeviceExt;
 
 use crate::Error;
@@ -297,14 +297,14 @@ impl GpuScene {
         for material in &scene.materials {
             // A missing auxiliary binding does not invalidate a resolved
             // diffuse texture. The checker is the fallback only when no
-            // diffuse slot resolved at all.
-            let fallback_diffuse = if material.diffuse.is_none() {
+            // colour slot resolved at all.
+            let preview_diffuse = preview_diffuse(material);
+            let fallback_diffuse = if preview_diffuse.is_none() {
                 &fallback.checker
             } else {
                 &fallback.white
             };
-            let diffuse = material
-                .diffuse
+            let diffuse = preview_diffuse
                 .and_then(|index| textures.get(index))
                 .and_then(Option::as_ref)
                 .map_or(&fallback_diffuse.view, |texture| &texture.view);
@@ -538,6 +538,15 @@ impl GpuScene {
         }
         Ok(())
     }
+}
+
+/// The texture index the preview samples as surface colour.
+///
+/// A regular diffuse wins. A dirt diffuse is a preview substitute only for
+/// materials whose shader binds no regular diffuse, and it stays a distinct
+/// role on the material for later shading work.
+fn preview_diffuse(material: &Material) -> Option<usize> {
+    material.diffuse.or(material.dirt_diffuse)
 }
 
 /// Builds the overlay lines of a scene's skeleton, when it has one.
@@ -796,4 +805,39 @@ fn upload_skin(
     });
     queue.write_buffer(&buffer, 0, bytemuck::cast_slice(&skinned));
     Ok(GpuSkin { vertices: buffer })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::preview_diffuse;
+    use lforge_scene::Material;
+
+    #[test]
+    fn the_preview_prefers_a_regular_diffuse() {
+        let material = Material {
+            diffuse: Some(3),
+            dirt_diffuse: Some(1),
+            ..Material::default()
+        };
+        assert_eq!(preview_diffuse(&material), Some(3));
+    }
+
+    #[test]
+    fn the_preview_falls_back_to_the_dirt_diffuse() {
+        let material = Material {
+            dirt_diffuse: Some(2),
+            ..Material::default()
+        };
+        assert_eq!(preview_diffuse(&material), Some(2));
+    }
+
+    #[test]
+    fn a_material_without_a_colour_slot_has_no_preview_diffuse() {
+        let material = Material {
+            normal: Some(4),
+            specular: Some(5),
+            ..Material::default()
+        };
+        assert_eq!(preview_diffuse(&material), None);
+    }
 }

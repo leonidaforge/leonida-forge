@@ -50,6 +50,7 @@ const FLOAT_VERTEX_PREFIX: usize = 0x60;
 
 pub const DIFFUSE_TEX: u32 = 0xC8E8_C282;
 pub const DIFFUSE_TEX2: u32 = 0x0DF4_7048;
+pub const DIRT_DIFFUSE_TEX: u32 = 0x7485_DAFB;
 pub const BUMP_TEX: u32 = 0x1E77_BF4C;
 pub const SPECULAR_TEX: u32 = 0xC6F4_6E79;
 pub const SPECULAR_TEX2: u32 = 0x739E_3D0D;
@@ -1437,6 +1438,9 @@ fn build_material(
             TextureSemantic::Diffuse if material.diffuse.is_none() => {
                 material.diffuse = Some(texture_index);
             }
+            TextureSemantic::DirtDiffuse if material.dirt_diffuse.is_none() => {
+                material.dirt_diffuse = Some(texture_index);
+            }
             TextureSemantic::Normal if material.normal.is_none() => {
                 material.normal = Some(texture_index);
             }
@@ -1473,6 +1477,7 @@ fn alpha_mode(shader: &Shader) -> AlphaMode {
 fn semantic(parameter: u32) -> TextureSemantic {
     match parameter {
         DIFFUSE_TEX | DIFFUSE_TEX2 => TextureSemantic::Diffuse,
+        DIRT_DIFFUSE_TEX => TextureSemantic::DirtDiffuse,
         BUMP_TEX => TextureSemantic::Normal,
         SPECULAR_TEX => TextureSemantic::Specular,
         SPECULAR_TEX2 => TextureSemantic::Specular2,

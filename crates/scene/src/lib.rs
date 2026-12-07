@@ -204,6 +204,10 @@ pub enum TextureSemantic {
     /// The second specular slot. The viewer binds it but keeps the first
     /// specular map as the one the shader samples.
     Specular2,
+    /// A diffuse texture of the shader's dirt layer. The native compositing
+    /// of the clean and dirty layers is not established, so this role is
+    /// distinct from [`Self::Diffuse`] and only feeds the preview.
+    DirtDiffuse,
     Unknown,
 }
 
@@ -224,6 +228,9 @@ pub struct Material {
     pub name: String,
     pub base_color: [f32; 4],
     pub diffuse: Option<usize>,
+    /// A dirt-layer diffuse texture, kept apart from [`Self::diffuse`] because
+    /// the shader blends it with the clean surface rather than replacing it.
+    pub dirt_diffuse: Option<usize>,
     pub normal: Option<usize>,
     pub specular: Option<usize>,
     pub alpha_mode: AlphaMode,
@@ -248,6 +255,7 @@ impl Default for Material {
             name: String::new(),
             base_color: [1.0; 4],
             diffuse: None,
+            dirt_diffuse: None,
             normal: None,
             specular: None,
             alpha_mode: AlphaMode::Opaque,
