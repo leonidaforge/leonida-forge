@@ -12,6 +12,7 @@
 mod cache;
 mod decode;
 mod dictionary;
+mod duplicates;
 mod embedded;
 mod format;
 mod image;
@@ -22,6 +23,7 @@ mod tests;
 
 pub use cache::ImageCache;
 pub use dictionary::DictionaryStore;
+pub use duplicates::DuplicateTable;
 pub use embedded::{EmbeddedTexture, decode_embedded, embedded_textures};
 pub use format::{Codec, PixelFormat, pixel_format};
 pub use image::Image;
