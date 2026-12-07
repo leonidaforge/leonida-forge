@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use lforge_scene::Scene;
 use lforge_world_runtime::{
-    DiscoveryLimits, MapTier, ProbeRequest, SceneFilter, SceneLimits, SceneProbe, WorldSceneRequest,
+    ContentSelection, DiscoveryLimits, MapTier, ProbeRequest, SceneFilter, SceneLimits, SceneProbe,
+    WorldSceneRequest,
 };
 use serde::Deserialize;
 
@@ -15,6 +16,7 @@ const DEFAULT_TERRAIN_SCOPE: &str =
 const DEFAULT_CENTER: [f32; 3] = [1890.0, 1160.0, 4.8];
 const DEFAULT_PLACEMENT_RADIUS: f32 = 8.0;
 const DEFAULT_TERRAIN_RADIUS: f32 = 80.0;
+const DEFAULT_MAP_BUDGET: usize = 2_048;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorldViewerConfig {
@@ -29,6 +31,8 @@ pub(crate) struct AreaOverride {
     center: Option<[f32; 3]>,
     placement_radius: Option<f32>,
     terrain_radius: Option<f32>,
+    map_budget: Option<usize>,
+    content: Option<ContentSelection>,
 }
 
 impl AreaOverride {
@@ -47,6 +51,12 @@ impl AreaOverride {
         }
         if let Some(radius) = self.terrain_radius {
             area.terrain_radius = radius;
+        }
+        if let Some(budget) = self.map_budget {
+            area.map_budget = budget;
+        }
+        if let Some(content) = &self.content {
+            area.content = content.clone();
         }
         area
     }
@@ -83,6 +93,8 @@ impl ConfigSource {
         let mut executable = None;
         let mut area = AreaOverride::default();
         let mut textures = false;
+        let mut content_mode: Option<String> = None;
+        let mut content_sets: Vec<String> = Vec::new();
         let mut args = args.into_iter();
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -128,10 +140,20 @@ impl ConfigSource {
                             .map_err(|_| "--terrain-radius needs a number")?,
                     );
                 }
+                "--content" => content_mode = Some(args.next().ok_or("--content needs a mode")?),
+                "--content-set" => {
+                    content_sets.push(args.next().ok_or("--content-set needs a name hash")?)
+                }
+                "--map-budget" => {
+                    let value = args.next().ok_or("--map-budget needs a number")?;
+                    area.map_budget =
+                        Some(value.parse().map_err(|_| "--map-budget needs a number")?);
+                }
                 "--textures" => textures = true,
                 other => return Err(format!("unexpected argument {other}")),
             }
         }
+        area.content = content_selection(content_mode.as_deref(), &content_sets)?;
         Ok(Self {
             command_line: (game_root.is_some() || executable.is_some()).then_some(
                 WorldViewerConfig {
@@ -185,6 +207,8 @@ pub(crate) struct AreaConfig {
     pub center: [f32; 3],
     pub placement_radius: f32,
     pub terrain_radius: f32,
+    pub map_budget: usize,
+    pub content: ContentSelection,
 }
 
 impl AreaConfig {
@@ -199,6 +223,8 @@ impl AreaConfig {
             center: DEFAULT_CENTER,
             placement_radius: DEFAULT_PLACEMENT_RADIUS,
             terrain_radius: DEFAULT_TERRAIN_RADIUS,
+            map_budget: DEFAULT_MAP_BUDGET,
+            content: ContentSelection::Streamed,
         }
     }
 
@@ -218,6 +244,9 @@ impl AreaConfig {
                     "The {label} radius must be greater than zero and at most 5000."
                 ));
             }
+        }
+        if self.map_budget == 0 {
+            return Err("The map budget must be greater than zero.".into());
         }
         Ok(self)
     }
@@ -248,7 +277,7 @@ impl AreaConfig {
         let limits = DiscoveryLimits {
             max_depth: 8,
             max_archives: 4_096,
-            max_maps: 2_048,
+            max_maps: self.map_budget,
             max_decoded_bytes: 2 * 1024 * 1024 * 1024,
             max_support_decoded_bytes: 1024 * 1024 * 1024,
         };
@@ -259,6 +288,7 @@ impl AreaConfig {
                 radius,
                 executable: Some(executable.clone()),
                 limits,
+                content: self.content.clone(),
             },
             filter: SceneFilter {
                 // Placement scopes keep every authored tier. A lowlands scope
@@ -317,6 +347,39 @@ pub(crate) fn neutral_scene(mut scene: Scene) -> Scene {
     scene
 }
 
+/// Resolves the optional content flags into one typed selection.
+pub(crate) fn content_selection(
+    mode: Option<&str>,
+    sets: &[String],
+) -> Result<Option<ContentSelection>, String> {
+    let mut names = Vec::new();
+    for text in sets {
+        let text = text.trim();
+        let (digits, radix) = match text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            Some(digits) => (digits, 16),
+            None => (text, 10),
+        };
+        let value = u32::from_str_radix(digits, radix)
+            .map_err(|_| "--content-set needs a 32-bit name hash".to_string())?;
+        if !names.contains(&value) {
+            names.push(value);
+        }
+    }
+    let mode = match mode {
+        Some(mode) => mode.trim().to_ascii_lowercase(),
+        None if names.is_empty() => return Ok(None),
+        None => "sets".to_string(),
+    };
+    match (mode.as_str(), names.is_empty()) {
+        ("all", true) => Ok(Some(ContentSelection::All)),
+        ("all", false) => Err("--content all already includes every map".into()),
+        ("streamed", true) => Ok(Some(ContentSelection::Streamed)),
+        ("streamed", false) | ("sets", false) => Ok(Some(ContentSelection::Sets(names))),
+        ("sets", true) => Err("--content sets needs at least one --content-set".into()),
+        _ => Err("--content needs streamed, all or sets".into()),
+    }
+}
+
 pub(crate) fn parse_coordinate(text: &str) -> Result<[f32; 3], String> {
     let values: Vec<f32> = text
         .split(|character: char| character == ',' || character.is_whitespace())
@@ -337,6 +400,31 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn content_flags_resolve_to_one_selection() {
+        assert_eq!(content_selection(None, &[]).unwrap(), None);
+        assert_eq!(
+            content_selection(Some("all"), &[]).unwrap(),
+            Some(ContentSelection::All)
+        );
+        assert_eq!(
+            content_selection(Some("streamed"), &[]).unwrap(),
+            Some(ContentSelection::Streamed)
+        );
+        assert_eq!(
+            content_selection(None, &["0x1f4a8613".to_string()]).unwrap(),
+            Some(ContentSelection::Sets(vec![0x1F4A_8613]))
+        );
+        assert_eq!(
+            content_selection(Some("streamed"), &["524977683".to_string()]).unwrap(),
+            Some(ContentSelection::Sets(vec![0x1F4A_8613]))
+        );
+        assert!(content_selection(Some("all"), &["1".to_string()]).is_err());
+        assert!(content_selection(Some("sets"), &[]).is_err());
+        assert!(content_selection(Some("bogus"), &[]).is_err());
+        assert!(content_selection(Some("streamed"), &["zz".to_string()]).is_err());
+    }
 
     fn temporary_game() -> (tempfile::TempDir, WorldViewerConfig) {
         let temp = tempfile::tempdir().unwrap();
@@ -375,12 +463,52 @@ mod tests {
         assert_eq!(request.probes[1].filter.tiers, vec![MapTier::Hd]);
         assert_eq!(request.probes[1].filter.terrain, Some(true));
         assert!(request.texture_root.is_none());
+        assert_eq!(
+            request.probes[0].request.content,
+            ContentSelection::Streamed
+        );
 
         let mut without_terrain = area;
         without_terrain.terrain_scope.clear();
         let request = without_terrain.build_request(&host, true).unwrap();
         assert_eq!(request.probes.len(), 1);
         assert_eq!(request.texture_root, host.game_root.clone());
+    }
+
+    #[test]
+    fn content_selection_reaches_every_probe() {
+        let (_temp, host) = temporary_game();
+        let mut area = AreaConfig::for_game_root(host.game_root.as_deref());
+        area.content = ContentSelection::Sets(vec![0x1F4A_8613]);
+        let request = area.build_request(&host, false).unwrap();
+        for probe in &request.probes {
+            assert_eq!(
+                probe.request.content,
+                ContentSelection::Sets(vec![0x1F4A_8613])
+            );
+        }
+
+        let source =
+            ConfigSource::from_args(["--content-set".to_string(), "0x1f4a8613".to_string()])
+                .unwrap();
+        let area = source.area(&host);
+        assert_eq!(area.content, ContentSelection::Sets(vec![0x1F4A_8613]));
+    }
+
+    #[test]
+    fn the_map_budget_override_reaches_the_probes() {
+        let (_temp, host) = temporary_game();
+        let mut area = AreaConfig::for_game_root(host.game_root.as_deref());
+        assert_eq!(area.map_budget, 2_048);
+        area.map_budget = 3_200;
+        let request = area.build_request(&host, false).unwrap();
+        assert_eq!(request.probes[0].request.limits.max_maps, 3_200);
+        assert!(area.clone().validated().is_ok());
+
+        let source =
+            ConfigSource::from_args(["--map-budget".to_string(), "3200".to_string()]).unwrap();
+        assert_eq!(source.area(&host).map_budget, 3_200);
+        assert!(ConfigSource::from_args(["--map-budget".to_string(), "zero".to_string()]).is_err());
     }
 
     #[test]
@@ -453,6 +581,8 @@ mod tests {
             center: [0.0; 3],
             placement_radius: 0.0,
             terrain_radius: 1.0,
+            map_budget: DEFAULT_MAP_BUDGET,
+            content: ContentSelection::Streamed,
         };
         assert!(area.validated().is_err());
     }

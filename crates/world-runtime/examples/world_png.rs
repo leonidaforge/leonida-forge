@@ -81,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         radius: probe.radius,
                         executable: Some(executable.clone()),
                         limits,
+                        content: lforge_world::ContentSelection::Streamed,
                     },
                     filter: SceneFilter {
                         archetype_names: probe.filter.archetype_names,
@@ -102,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 radius: options.radius,
                 executable: Some(executable.clone()),
                 limits,
+                content: lforge_world::ContentSelection::Streamed,
             },
             filter: SceneFilter {
                 archetype_names: options.archetypes.clone(),

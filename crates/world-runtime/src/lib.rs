@@ -20,7 +20,9 @@ use lforge_model::{self as model, TextureProvider};
 use lforge_scene::Scene;
 use lforge_texture::StoreSet;
 use lforge_world::{AssetKind, Placement, ProbeError, ProbeReport, run_probe_with_cancel};
-pub use lforge_world::{DiscoveryLimits, MapTier, ProbeRequest, ProbeStatus};
+pub use lforge_world::{
+    ContentSelection, ContentSetReport, DiscoveryLimits, MapTier, ProbeRequest, ProbeStatus,
+};
 
 mod identity;
 
@@ -1756,6 +1758,7 @@ mod tests {
                     radius: 1.0,
                     executable: None,
                     limits: DiscoveryLimits::default(),
+                    content: lforge_world::ContentSelection::Streamed,
                 },
                 filter: SceneFilter::default(),
             }],
@@ -1790,6 +1793,7 @@ mod tests {
                 radius: 1.0,
                 executable: None,
                 limits: DiscoveryLimits::default(),
+                content: lforge_world::ContentSelection::Streamed,
             },
             filter: SceneFilter::default(),
         };
@@ -2105,6 +2109,7 @@ mod tests {
                 radius,
                 executable: Some(executable.clone()),
                 limits,
+                content: lforge_world::ContentSelection::Streamed,
             },
             filter: SceneFilter {
                 tiers: match terrain {
@@ -2200,6 +2205,7 @@ mod tests {
                             max_decoded_bytes: 2 * 1024 * 1024 * 1024,
                             max_support_decoded_bytes: 1024 * 1024 * 1024,
                         },
+                        content: lforge_world::ContentSelection::Streamed,
                     },
                     filter: SceneFilter {
                         archetype_names: vec![
@@ -2225,6 +2231,7 @@ mod tests {
                             max_decoded_bytes: 2 * 1024 * 1024 * 1024,
                             max_support_decoded_bytes: 1024 * 1024 * 1024,
                         },
+                        content: lforge_world::ContentSelection::Streamed,
                     },
                     filter: SceneFilter {
                         archetype_names: Vec::new(),
@@ -2397,6 +2404,7 @@ mod tests {
                         max_decoded_bytes: 2 * 1024 * 1024 * 1024,
                         max_support_decoded_bytes: 1024 * 1024 * 1024,
                     },
+                    content: lforge_world::ContentSelection::Streamed,
                 },
                 filter: SceneFilter::default(),
             }],
@@ -2450,6 +2458,7 @@ mod tests {
                         max_decoded_bytes: 2 * 1024 * 1024 * 1024,
                         max_support_decoded_bytes: 1024 * 1024 * 1024,
                     },
+                    content: lforge_world::ContentSelection::Streamed,
                 },
                 filter: SceneFilter::default(),
             }],
@@ -2488,6 +2497,7 @@ mod tests {
                     radius: 1.0,
                     executable: None,
                     limits: DiscoveryLimits::default(),
+                    content: lforge_world::ContentSelection::Streamed,
                 },
                 filter: SceneFilter::default(),
             }],

@@ -131,12 +131,36 @@ terrain probe. `--textures` starts in textured mode; the sidebar toggles it
 later. `--placement-radius` and `--terrain-radius` must both be positive even
 when terrain is disabled.
 
+Placement maps are composed by their native content-set name. A map that stores
+a non-zero content-set name is conditional content: it belongs to one named
+variant such as a clean or damaged bridge, and the variant a running game has
+active is not recorded in the installation. The viewer loads the streamed base
+by default, omits the conditional maps, and reports how many conditional maps
+and sets it left out; the status line also states how many conditional entities
+in the requested radius were excluded.
+`--content all` composes every decoded map instead, which is a diagnostic union
+of all variants rather than a game state. `--content-set <hash>` (repeatable)
+adds the maps of one named set to the streamed base; a second set can be
+compared by loading it separately. `--map-budget <n>` raises the decoded-map
+cap when a variant sits past the default 2,048 maps of a large metadata
+archive. The same typed input is available on the CLI:
+
+```sh
+lforge debug world probe "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --at 1655,1341,5 --radius 30 --exe "$GTA6_ROOT/game.exe" \
+  --content-set 0x1F4A8613
+```
+
+The entity-set arrays some interior maps declare are parsed and counted but not
+composed: no sampled map stores a default entity set, so their activation is
+unknown and their members are never hidden or added by the viewer.
+
 The viewer loads on a background executor. **Load Area** requests the edited
 fields, **Cancel** stops the active load, and **Retry** re-reads the installation
 settings. WASD moves, Q/E moves down/up, right-drag looks, Shift is faster, and
 the wheel changes speed. **Go** moves the camera to the typed `X,Y,Z`
 coordinate. The camera starts near the requested centre and the status bar
-reports the selected, placed, skipped and terrain counts.
+reports the selected, placed, skipped, terrain and conditional-content counts.
 
 In textured mode a surface samples its diffuse texture. A material whose shader
 binds no diffuse samples that shader's dirt diffuse texture instead. The magenta

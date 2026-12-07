@@ -102,10 +102,24 @@ struct LoadSummary {
     triangles: u64,
     texture_slots: u64,
     partial: bool,
+    content_mode: &'static str,
+    conditional_maps: usize,
+    content_sets: usize,
+    excluded_entities: usize,
 }
 
 impl LoadSummary {
     fn from_scene(scene: &WorldScene) -> Self {
+        let mut content_mode = "streamed";
+        let mut conditional_maps = 0;
+        let mut content_sets = std::collections::BTreeSet::new();
+        let mut excluded_entities = 0;
+        for report in &scene.reports {
+            content_mode = report.composition.mode;
+            conditional_maps += report.composition.maps_conditional;
+            excluded_entities += report.composition.excluded_entities;
+            content_sets.extend(report.composition.content_sets.iter().map(|set| set.name));
+        }
         Self {
             selected: scene.counts.selected,
             placed: scene.counts.placed,
@@ -124,6 +138,10 @@ impl LoadSummary {
                     .reports
                     .iter()
                     .any(|report| report.status != ProbeStatus::Complete),
+            content_mode,
+            conditional_maps,
+            content_sets: content_sets.len(),
+            excluded_entities,
         }
     }
 }
@@ -289,6 +307,8 @@ impl WorldViewer {
             center: parse_coordinate(self.area_center.read(cx).text())?,
             placement_radius,
             terrain_radius,
+            map_budget: self.area.map_budget,
+            content: self.area.content.clone(),
         }
         .validated()
     }
@@ -418,8 +438,26 @@ impl WorldViewer {
                 } else {
                     String::new()
                 };
+                let content = if summary.content_mode == "all" {
+                    " · all content".to_string()
+                } else if summary.conditional_maps > 0 {
+                    format!(
+                        " · {} content, {} conditional maps in {} sets",
+                        summary.content_mode, summary.conditional_maps, summary.content_sets
+                    )
+                } else {
+                    format!(" · {} content", summary.content_mode)
+                };
+                let excluded = if summary.excluded_entities > 0 {
+                    format!(
+                        " · {} conditional entities in radius excluded",
+                        summary.excluded_entities
+                    )
+                } else {
+                    String::new()
+                };
                 self.status = format!(
-                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved{assets}",
+                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved{assets}{content}{excluded}",
                     summary.placed,
                     summary.selected,
                     summary.terrain_instances,

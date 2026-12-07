@@ -386,6 +386,7 @@ fn build_request(options: &Options) -> WorldSceneRequest {
                     max_support_decoded_bytes: 512 * 1024 * 1024,
                     ..DiscoveryLimits::default()
                 },
+                content: lforge_world_runtime::ContentSelection::Streamed,
             },
             filter: SceneFilter::default(),
         }],
