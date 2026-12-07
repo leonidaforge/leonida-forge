@@ -6,6 +6,16 @@ use crate::{Bounds, ResourceId};
 pub const CMAP_DATA: u32 = 0xD359_3FA6;
 pub const CENTITY_DEF: u32 = 0xCE50_1483;
 
+/// The `CMapData` entity array offset.
+pub const ROOT_ENTITIES: u32 = 208;
+/// The `CMapData` entity-set array offset.
+pub const ROOT_ENTITY_SETS: u32 = 224;
+/// The `CMapData` default entity-set array offset.
+pub const ROOT_DEFAULT_ENTITY_SETS: u32 = 240;
+/// `flags` bit 0. Every map that sets it also stores a content-set name, and
+/// no map without it stores one, across the sampled area.
+pub const MAP_FLAG_CONTENT_SET: u32 = 1;
+
 /// A placement map's tier, read from the resource name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MapTier {
@@ -40,6 +50,7 @@ pub struct SourceMap {
     pub source_entities: usize,
     pub placements: Vec<RawPlacement>,
     pub invalid: Vec<String>,
+    pub composition: MapComposition,
 }
 
 /// One decoded entity record before archetype or asset resolution.
@@ -60,6 +71,67 @@ pub struct RawPlacement {
     pub num_children: u32,
     pub lod_level: u8,
     pub flags: u32,
+}
+
+/// One entity set declared by a map. `name` is the stored set-name hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntitySet {
+    pub name: Option<u32>,
+    pub members: Vec<EntitySetMember>,
+}
+
+/// What one entity-set member reference names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntitySetMember {
+    /// Index into the map's entity array.
+    Entity(u32),
+    /// A `CEntityDef` record the map stores outside its entity array, such as
+    /// an instanced prop. The record is named, not resolved to an index.
+    Record { block: u32, record: u32 },
+    /// The stored reference binds to no record.
+    Unresolved,
+}
+
+/// The composition fields a `CMapData` root stores beside its entities.
+///
+/// The fields are raw observations. `content_set` is the stored `setName`
+/// hash; [`MapComposition::is_conditional`] is the typed reading used by the
+/// resolver. The light-set fields are three unnamed hashes between `parent`
+/// and `override`; their grouping is Probable, so they are kept as a triple.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapComposition {
+    pub flags: u32,
+    pub content_flags: u32,
+    pub content_set: Option<u32>,
+    pub content_set64: Option<u64>,
+    pub override_name: Option<u32>,
+    pub parent: Option<u32>,
+    pub parent64: Option<u64>,
+    pub parents: Vec<u32>,
+    pub parents64: Vec<u64>,
+    pub light_set: [Option<u32>; 3],
+    pub light_set64: [Option<u64>; 3],
+    pub entity_sets: Vec<EntitySet>,
+    pub default_entity_sets: Vec<u32>,
+    pub issues: Vec<String>,
+}
+
+impl MapComposition {
+    /// Whether the map belongs to a named content set. Both the flag and the
+    /// set name are checked so a map with either mark is never presented as
+    /// unconditional streamed content.
+    pub fn is_conditional(&self) -> bool {
+        self.flags & MAP_FLAG_CONTENT_SET != 0 || self.content_set.is_some()
+    }
+
+    /// Entity-set members stored outside the entity array.
+    pub fn entity_set_record_members(&self) -> usize {
+        self.entity_sets
+            .iter()
+            .flat_map(|set| set.members.iter())
+            .filter(|member| matches!(member, EntitySetMember::Record { .. }))
+            .count()
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -118,7 +190,8 @@ pub fn decode_source_map(
 ) -> Result<SourceMap, String> {
     let root = root_record(document)?;
     let name_hash32 = hash32(root, 8);
-    let (placements, invalid) = placements(document, root)?;
+    let (placements, invalid, targets) = placements(document, root)?;
+    let composition = composition(document, root, &targets);
     let bounds = map_bounds(root).or_else(|| {
         let mut bounds: Option<Bounds> = None;
         for placement in &placements {
@@ -134,7 +207,8 @@ pub fn decode_source_map(
         }
         bounds
     });
-    let source_entities = array_count(root, 208).unwrap_or(placements.len() + invalid.len());
+    let source_entities =
+        array_count(root, ROOT_ENTITIES).unwrap_or(placements.len() + invalid.len());
     Ok(SourceMap {
         resource,
         entry_name: entry_name.clone(),
@@ -148,6 +222,7 @@ pub fn decode_source_map(
         source_entities,
         placements,
         invalid,
+        composition,
     })
 }
 
@@ -173,11 +248,9 @@ fn root_record(document: &Document) -> Result<&Record, String> {
     Err("the document holds no CMapData record".to_string())
 }
 
-fn placements(
-    document: &Document,
-    root: &Record,
-) -> Result<(Vec<RawPlacement>, Vec<String>), String> {
-    let field = field_at(root, 208).ok_or_else(|| "the map has no entities field".to_string())?;
+fn placements(document: &Document, root: &Record) -> Result<Placements, String> {
+    let field =
+        field_at(root, ROOT_ENTITIES).ok_or_else(|| "the map has no entities field".to_string())?;
     let array = match &field.value {
         Value::Array(array) => array,
         other => {
@@ -193,11 +266,15 @@ fn placements(
         .map_err(|fault| format!("the entities array did not decode: {}", fault.category()))?;
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
+    let mut targets = Vec::new();
     match elements {
         ArrayElements::Records { records } => {
             for (index, record) in records.iter().enumerate() {
                 match parse_entity(record, index as u32) {
-                    Ok(placement) => valid.push(placement),
+                    Ok(placement) => {
+                        valid.push(placement);
+                        targets.push(EntityTarget::Offset(record.offset));
+                    }
                     Err(reason) => invalid.push(format!("entity {index}: {reason}")),
                 }
             }
@@ -210,7 +287,13 @@ fn placements(
                     continue;
                 };
                 match parse_entity(record, index as u32) {
-                    Ok(placement) => valid.push(placement),
+                    Ok(placement) => {
+                        valid.push(placement);
+                        targets.push(EntityTarget::Record {
+                            block: link.target.block,
+                            record: link.target.record,
+                        });
+                    }
                     Err(reason) => invalid.push(format!("entity {index}: {reason}")),
                 }
             }
@@ -226,7 +309,13 @@ fn placements(
                     continue;
                 };
                 match parse_entity(record, index as u32) {
-                    Ok(placement) => valid.push(placement),
+                    Ok(placement) => {
+                        valid.push(placement);
+                        targets.push(EntityTarget::Record {
+                            block: target.block,
+                            record: target.record,
+                        });
+                    }
                     Err(reason) => invalid.push(format!("entity {index}: {reason}")),
                 }
             }
@@ -238,7 +327,200 @@ fn placements(
             ));
         }
     }
-    Ok((valid, invalid))
+    Ok((valid, invalid, targets))
+}
+
+/// How one entity record was stored, so entity-set members can name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EntityTarget {
+    Record { block: u32, record: u32 },
+    Offset(u32),
+}
+
+type Placements = (Vec<RawPlacement>, Vec<String>, Vec<EntityTarget>);
+
+fn composition(document: &Document, root: &Record, targets: &[EntityTarget]) -> MapComposition {
+    let mut composition = MapComposition {
+        flags: u32_field(root, 128).unwrap_or(0),
+        content_flags: u32_field(root, 132).unwrap_or(0),
+        content_set: nonzero32(root, 124),
+        content_set64: nonzero64(root, 72),
+        override_name: nonzero32(root, 120),
+        parent: nonzero32(root, 104),
+        parent64: nonzero64(root, 40),
+        parents: array_hash32(root, 88),
+        parents64: array_hash64(root, 24),
+        light_set: [
+            nonzero32(root, 108),
+            nonzero32(root, 112),
+            nonzero32(root, 116),
+        ],
+        light_set64: [
+            nonzero64(root, 48),
+            nonzero64(root, 56),
+            nonzero64(root, 64),
+        ],
+        default_entity_sets: array_hash32(root, ROOT_DEFAULT_ENTITY_SETS),
+        ..MapComposition::default()
+    };
+    match field_at(root, ROOT_ENTITY_SETS).map(|field| &field.value) {
+        Some(Value::Array(array)) => match &array.elements {
+            Ok(ArrayElements::Structure { links, .. }) => {
+                for link in links {
+                    let Some(record) = record_at(document, link.target.block, link.target.record)
+                    else {
+                        composition
+                            .issues
+                            .push(format!("entity set {} names no record", link.index));
+                        continue;
+                    };
+                    composition.entity_sets.push(parse_entity_set(
+                        record,
+                        targets,
+                        &mut composition.issues,
+                    ));
+                }
+            }
+            Ok(ArrayElements::Records { records }) => {
+                for record in records {
+                    composition.entity_sets.push(parse_entity_set(
+                        record,
+                        targets,
+                        &mut composition.issues,
+                    ));
+                }
+            }
+            Ok(ArrayElements::Empty { .. }) => {}
+            Ok(other) => composition.issues.push(format!(
+                "the entitySets array holds {} elements",
+                other.kind()
+            )),
+            Err(fault) => composition.issues.push(format!(
+                "the entitySets array did not decode: {}",
+                fault.category()
+            )),
+        },
+        Some(other) => composition.issues.push(format!(
+            "the entitySets field is {}, not an array",
+            other.kind()
+        )),
+        None => composition
+            .issues
+            .push("the map has no entitySets field".to_string()),
+    }
+    composition
+}
+
+fn parse_entity_set(
+    record: &Record,
+    targets: &[EntityTarget],
+    issues: &mut Vec<String>,
+) -> EntitySet {
+    let name = hash32(record, 0).filter(|value| *value != 0);
+    let Some(field) = field_at(record, 8) else {
+        issues.push("an entity set has no member array".to_string());
+        return EntitySet {
+            name,
+            members: Vec::new(),
+        };
+    };
+    let mut members = Vec::new();
+    match &field.value {
+        Value::Array(array) => match &array.elements {
+            Ok(ArrayElements::Reference { links }) => {
+                for link in links {
+                    members.push(match link.target {
+                        Some(target) => member(targets, target),
+                        None => EntitySetMember::Unresolved,
+                    });
+                }
+            }
+            Ok(ArrayElements::Structure { links, .. }) => {
+                for link in links {
+                    members.push(member(targets, link.target));
+                }
+            }
+            Ok(ArrayElements::Empty { .. }) => {}
+            Ok(other) => issues.push(format!(
+                "an entity-set member array holds {} elements",
+                other.kind()
+            )),
+            Err(fault) => issues.push(format!(
+                "an entity-set member array did not decode: {}",
+                fault.category()
+            )),
+        },
+        other => issues.push(format!(
+            "an entity-set member field is {}, not an array",
+            other.kind()
+        )),
+    }
+    EntitySet { name, members }
+}
+
+fn member(targets: &[EntityTarget], target: lforge_rage9::psin::pso::Target) -> EntitySetMember {
+    match targets.iter().position(|candidate| match candidate {
+        EntityTarget::Record { block, record } => {
+            *block == target.block && *record == target.record
+        }
+        EntityTarget::Offset(offset) => *offset == target.offset,
+    }) {
+        Some(index) => EntitySetMember::Entity(index as u32),
+        None => EntitySetMember::Record {
+            block: target.block,
+            record: target.record,
+        },
+    }
+}
+
+fn nonzero32(record: &Record, offset: u32) -> Option<u32> {
+    hash32(record, offset).filter(|value| *value != 0)
+}
+
+fn nonzero64(record: &Record, offset: u32) -> Option<u64> {
+    u64_field(record, offset).filter(|value| *value != 0)
+}
+
+fn array_hash32(record: &Record, offset: u32) -> Vec<u32> {
+    match field_at(record, offset).map(|field| &field.value) {
+        Some(Value::Array(array)) => match &array.elements {
+            Ok(ArrayElements::Hash32 { values }) => values.clone(),
+            Ok(ArrayElements::Enum32 { values, .. }) => values.clone(),
+            Ok(ArrayElements::Scalars { values, .. }) => values
+                .iter()
+                .filter_map(|value| match value {
+                    Scalar::Hash32(value) | Scalar::U32(value) => Some(*value),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+fn array_hash64(record: &Record, offset: u32) -> Vec<u64> {
+    match field_at(record, offset).map(|field| &field.value) {
+        Some(Value::Array(array)) => match &array.elements {
+            Ok(ArrayElements::Kept {
+                width: 8, bytes, ..
+            }) => bytes
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| u64::from_le_bytes(*chunk))
+                .collect(),
+            Ok(ArrayElements::Scalars { values, .. }) => values
+                .iter()
+                .filter_map(|value| match value {
+                    Scalar::Hash64(value) | Scalar::U64(value) => Some(*value),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 fn parse_entity(record: &Record, index: u32) -> Result<RawPlacement, String> {

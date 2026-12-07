@@ -26,10 +26,12 @@ pub use discovery::{
     SupportScope,
 };
 pub use identity::{ResourceId, WorldBuildId};
-pub use placement::{MapTier, RawPlacement, SourceMap, SourceMapSummary};
+pub use placement::{
+    EntitySet, EntitySetMember, MapComposition, MapTier, RawPlacement, SourceMap, SourceMapSummary,
+};
 pub use probe::{
-    Placement, ProbeReport, ProbeRequest, ProbeStatus, Summary, probe as run_probe,
-    probe_with_cancel as run_probe_with_cancel,
+    CompositionReport, ContentSelection, ContentSetReport, Placement, ProbeReport, ProbeRequest,
+    ProbeStatus, Summary, probe as run_probe, probe_with_cancel as run_probe_with_cancel,
 };
 pub use resolve::{AssetEntry, AssetKind, AssetReference, Candidate};
 pub use transform::{Transform, TransformError};

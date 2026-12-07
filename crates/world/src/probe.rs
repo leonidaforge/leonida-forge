@@ -14,6 +14,72 @@ use crate::{Bounds, ProbeError, Resolution, UnresolvedReason, UnsupportedReason}
 
 pub const SCHEMA: &str = "leonida-forge.world-probe/1";
 
+/// Which maps a probe composes into the scene.
+///
+/// A map that stores a content-set name is conditional content: its maps form
+/// one named set, and the set a running game has active is not recorded in the
+/// installation. The streamed selection omits every conditional map; `All`
+/// reproduces a preview over every decoded map; `Sets` adds the conditional
+/// maps of the named sets to the streamed selection.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContentSelection {
+    /// Maps that carry no content-set name.
+    #[default]
+    Streamed,
+    /// Every decoded map, conditional content included.
+    All,
+    /// Streamed maps plus the conditional maps whose set name is listed.
+    Sets(Vec<u32>),
+}
+
+impl ContentSelection {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Streamed => "streamed",
+            Self::All => "all",
+            Self::Sets(_) => "sets",
+        }
+    }
+
+    pub fn requested_sets(&self) -> &[u32] {
+        match self {
+            Self::Sets(sets) => sets,
+            _ => &[],
+        }
+    }
+
+    pub fn selects_set(&self, name: u32) -> bool {
+        match self {
+            Self::Sets(sets) => sets.contains(&name),
+            Self::All => true,
+            Self::Streamed => false,
+        }
+    }
+
+    /// Whether the map contributes placements.
+    pub fn includes(&self, map: &SourceMap) -> bool {
+        match self {
+            Self::All => true,
+            Self::Streamed => !map.composition.is_conditional(),
+            Self::Sets(sets) => match map.composition.content_set {
+                Some(name) => sets.contains(&name),
+                None => !map.composition.is_conditional(),
+            },
+        }
+    }
+
+    fn validate(&self) -> Result<(), ProbeError> {
+        if let Self::Sets(sets) = self
+            && sets.is_empty()
+        {
+            return Err(ProbeError::InvalidRequest(
+                "a content-set selection needs at least one set".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeRequest {
     pub archive: PathBuf,
@@ -21,6 +87,7 @@ pub struct ProbeRequest {
     pub radius: f32,
     pub executable: Option<PathBuf>,
     pub limits: DiscoveryLimits,
+    pub content: ContentSelection,
 }
 
 impl ProbeRequest {
@@ -46,7 +113,7 @@ impl ProbeRequest {
                     .to_string(),
             ));
         }
-        Ok(())
+        self.content.validate()
     }
 }
 
@@ -128,6 +195,47 @@ pub struct MapReport {
     pub chairs: usize,
     pub tables: usize,
     pub unresolved_placements: usize,
+    pub flags: u32,
+    pub content_flags: u32,
+    pub content_set: Option<u32>,
+    pub conditional: bool,
+    pub entity_sets: usize,
+    pub default_entity_sets: usize,
+    pub composition_issues: usize,
+    pub selected: bool,
+}
+
+/// What one content-set name covers in the decoded maps.
+#[derive(Debug, Clone, Serialize)]
+pub struct ContentSetReport {
+    pub name: u32,
+    pub maps: usize,
+    pub entities: usize,
+    pub selected: bool,
+}
+
+/// Composition accounting for one probe.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CompositionReport {
+    /// `streamed`, `all` or `sets`.
+    pub mode: &'static str,
+    pub requested_sets: Vec<u32>,
+    pub maps_decoded: usize,
+    pub maps_streamed: usize,
+    pub maps_conditional: usize,
+    pub maps_selected: usize,
+    /// Conditional maps that store the flag but no set name.
+    pub ungrouped_conditional_maps: usize,
+    pub maps_with_unresolved_composition: usize,
+    /// Source placements in conditional maps.
+    pub conditional_entities: usize,
+    /// In-radius placements of maps the selection left out.
+    pub excluded_entities: usize,
+    pub entity_sets_declared: usize,
+    pub entity_set_members: usize,
+    pub entity_set_record_members: usize,
+    pub default_entity_sets_declared: usize,
+    pub content_sets: Vec<ContentSetReport>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -168,6 +276,8 @@ pub struct RequestReport {
     pub decoded_byte_budget: u64,
     pub placement_byte_budget: u64,
     pub support_byte_budget: u64,
+    pub content: &'static str,
+    pub content_sets: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -235,6 +345,7 @@ pub struct ProbeReport {
     pub maps: Vec<MapReport>,
     pub placements: Vec<Placement>,
     pub summary: Summary,
+    pub composition: CompositionReport,
     pub unresolved: Vec<Diagnostic>,
     pub ambiguous: Vec<Diagnostic>,
     pub diagnostics: DiagnosticsReport,
@@ -285,6 +396,32 @@ impl ProbeReport {
             self.summary.tables,
             self.summary.terrain_tiles
         ));
+        let composition = &self.composition;
+        output.push_str(&format!(
+            "composition: {} content, {} of {} maps selected ({} conditional in {} set(s), {} ungrouped), {} in-radius entities excluded\n",
+            composition.mode,
+            composition.maps_selected,
+            composition.maps_decoded,
+            composition.maps_conditional,
+            composition.content_sets.len(),
+            composition.ungrouped_conditional_maps,
+            composition.excluded_entities
+        ));
+        if composition.entity_sets_declared > 0 || composition.default_entity_sets_declared > 0 {
+            output.push_str(&format!(
+                "entity sets: {} declared ({} members, {} outside the entity array), {} default names (activation not supported)\n",
+                composition.entity_sets_declared,
+                composition.entity_set_members,
+                composition.entity_set_record_members,
+                composition.default_entity_sets_declared
+            ));
+        }
+        if composition.maps_with_unresolved_composition > 0 {
+            output.push_str(&format!(
+                "unresolved composition: {} map(s)\n",
+                composition.maps_with_unresolved_composition
+            ));
+        }
         if !self.unresolved.is_empty() {
             output.push_str(&format!("unresolved stages: {}\n", self.unresolved.len()));
         }
@@ -338,6 +475,51 @@ pub fn probe_with_cancel(
     let mut unresolved = Vec::new();
     let mut ambiguous = Vec::new();
     let mut summary = Summary::default();
+    let mut composition = CompositionReport {
+        mode: request.content.name(),
+        requested_sets: request.content.requested_sets().to_vec(),
+        maps_decoded: catalog.maps.len(),
+        ..CompositionReport::default()
+    };
+    let mut set_counts: std::collections::BTreeMap<u32, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for map in &catalog.maps {
+        if map.composition.is_conditional() {
+            composition.maps_conditional += 1;
+            composition.conditional_entities += map.placements.len();
+            match map.composition.content_set {
+                Some(name) => {
+                    let entry = set_counts.entry(name).or_default();
+                    entry.0 += 1;
+                    entry.1 += map.placements.len();
+                }
+                None => composition.ungrouped_conditional_maps += 1,
+            }
+        } else {
+            composition.maps_streamed += 1;
+        }
+        if !map.composition.issues.is_empty() {
+            composition.maps_with_unresolved_composition += 1;
+        }
+        composition.entity_sets_declared += map.composition.entity_sets.len();
+        composition.entity_set_members += map
+            .composition
+            .entity_sets
+            .iter()
+            .map(|set| set.members.len())
+            .sum::<usize>();
+        composition.entity_set_record_members += map.composition.entity_set_record_members();
+        composition.default_entity_sets_declared += map.composition.default_entity_sets.len();
+    }
+    composition.content_sets = set_counts
+        .into_iter()
+        .map(|(name, (maps, entities))| ContentSetReport {
+            name,
+            maps,
+            entities,
+            selected: request.content.selects_set(name),
+        })
+        .collect();
 
     for map in &catalog.maps {
         let map_summary = catalog.summary(map);
@@ -348,6 +530,10 @@ pub fn probe_with_cancel(
                 Resolution::Resolved(name) => Some(name),
                 _ => None,
             });
+        let selected = request.content.includes(map);
+        if selected {
+            composition.maps_selected += 1;
+        }
         maps.push(MapReport {
             resource: map.resource.clone(),
             entry_name: map.entry_name.clone(),
@@ -363,7 +549,23 @@ pub fn probe_with_cancel(
             chairs: map_summary.chairs,
             tables: map_summary.tables,
             unresolved_placements: map_summary.unresolved_placements,
+            flags: map.composition.flags,
+            content_flags: map.composition.content_flags,
+            content_set: map.composition.content_set,
+            conditional: map.composition.is_conditional(),
+            entity_sets: map.composition.entity_sets.len(),
+            default_entity_sets: map.composition.default_entity_sets.len(),
+            composition_issues: map.composition.issues.len(),
+            selected,
         });
+        if !selected {
+            composition.excluded_entities += map
+                .placements
+                .iter()
+                .filter(|raw| inside_sphere(raw.position, request.at, request.radius))
+                .count();
+            continue;
+        }
         for raw in map
             .placements
             .iter()
@@ -566,6 +768,8 @@ pub fn probe_with_cancel(
             decoded_byte_budget: request.limits.max_support_decoded_bytes,
             placement_byte_budget: request.limits.max_decoded_bytes,
             support_byte_budget: request.limits.max_support_decoded_bytes,
+            content: request.content.name(),
+            content_sets: request.content.requested_sets().to_vec(),
         },
         limits: LimitsReport {
             depth_reached: catalog.diagnostics.depth_reached,
@@ -596,6 +800,7 @@ pub fn probe_with_cancel(
         maps,
         placements,
         summary,
+        composition,
         unresolved,
         ambiguous,
         diagnostics: DiagnosticsReport {
@@ -853,7 +1058,7 @@ impl Serialize for ProbeStatus {
 
 impl Serialize for ProbeReport {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ProbeReport", 16)?;
+        let mut state = serializer.serialize_struct("ProbeReport", 17)?;
         state.serialize_field("schema", SCHEMA)?;
         state.serialize_field("world_state", "sample")?;
         state.serialize_field("status", &self.status)?;
@@ -867,6 +1072,7 @@ impl Serialize for ProbeReport {
         state.serialize_field("maps", &self.maps)?;
         state.serialize_field("placements", &self.placements)?;
         state.serialize_field("summary", &self.summary)?;
+        state.serialize_field("composition", &self.composition)?;
         state.serialize_field("unresolved", &self.unresolved)?;
         state.serialize_field("ambiguous", &self.ambiguous)?;
         state.serialize_field("diagnostics", &self.diagnostics)?;
@@ -915,6 +1121,7 @@ mod tests {
             radius: 1.0,
             executable: None,
             limits: DiscoveryLimits::default(),
+            content: ContentSelection::Streamed,
         };
         assert!(request.validate().is_ok());
         request.radius = 0.0;
@@ -935,10 +1142,182 @@ mod tests {
             radius: 1.0,
             executable: None,
             limits: DiscoveryLimits::default(),
+            content: ContentSelection::Streamed,
         };
         let cancel = AtomicBool::new(true);
         let error = probe_with_cancel(&request, &cancel).expect_err("a cancelled probe must fail");
         assert_eq!(error, ProbeError::Cancelled);
+    }
+
+    fn synthetic_map(flags: u32, content_set: Option<u32>) -> SourceMap {
+        SourceMap {
+            resource: ResourceId {
+                path: lforge_core::resource::ResourcePath::root("test".to_string()),
+                row: 0,
+                key32: None,
+                key64: None,
+                type_id: Some(73),
+            },
+            entry_name: "test.zmap".to_string(),
+            cell: "sb1".to_string(),
+            tier: MapTier::Hd,
+            name_hash32: None,
+            bounds: Bounds {
+                min: [0.0; 3],
+                max: [0.0; 3],
+            },
+            source_entities: 0,
+            placements: Vec::new(),
+            invalid: Vec::new(),
+            composition: crate::placement::MapComposition {
+                flags,
+                content_set,
+                ..crate::placement::MapComposition::default()
+            },
+        }
+    }
+
+    #[test]
+    fn the_streamed_selection_omits_every_content_set_map() {
+        let streamed = synthetic_map(0, None);
+        let lod = synthetic_map(2, None);
+        let clean = synthetic_map(1, Some(0x1F4A_8613));
+        let ungrouped = synthetic_map(1, None);
+        let selection = ContentSelection::Streamed;
+        assert!(selection.includes(&streamed));
+        assert!(selection.includes(&lod));
+        assert!(!selection.includes(&clean));
+        assert!(!selection.includes(&ungrouped));
+        assert!(ContentSelection::All.includes(&clean));
+        assert!(ContentSelection::All.includes(&ungrouped));
+    }
+
+    #[test]
+    fn a_named_set_adds_only_its_maps_to_the_streamed_selection() {
+        let streamed = synthetic_map(0, None);
+        let clean = synthetic_map(1, Some(0x1F4A_8613));
+        let damaged = synthetic_map(1, Some(0xA137_09B7));
+        let ungrouped = synthetic_map(1, None);
+        let selection = ContentSelection::Sets(vec![0x1F4A_8613]);
+        assert!(selection.includes(&streamed));
+        assert!(selection.includes(&clean));
+        assert!(!selection.includes(&damaged));
+        assert!(!selection.includes(&ungrouped));
+        assert!(selection.selects_set(0x1F4A_8613));
+        assert!(!selection.selects_set(0xA137_09B7));
+        assert_eq!(selection.requested_sets(), &[0x1F4A_8613]);
+    }
+
+    #[test]
+    fn a_set_name_alone_marks_a_map_conditional() {
+        let named = synthetic_map(0, Some(0x2BAC_2833));
+        assert!(named.composition.is_conditional());
+        let flagged = synthetic_map(1, None);
+        assert!(flagged.composition.is_conditional());
+        let streamed = synthetic_map(2, None);
+        assert!(!streamed.composition.is_conditional());
+    }
+
+    #[test]
+    fn a_content_set_selection_needs_at_least_one_set() {
+        let error = ContentSelection::Sets(Vec::new())
+            .validate()
+            .expect_err("an empty set selection must be refused");
+        assert!(matches!(error, ProbeError::InvalidRequest(_)));
+        assert!(ContentSelection::Streamed.validate().is_ok());
+        assert!(ContentSelection::All.validate().is_ok());
+        assert!(ContentSelection::Sets(vec![0x1F4A_8613]).validate().is_ok());
+    }
+
+    const AYOKA_CLEAN_SET: u32 = 0x1F4A_8613;
+    const AYOKA_DAMAGED_SET: u32 = 0xA137_09B7;
+
+    fn placement_keys(report: &ProbeReport) -> std::collections::BTreeSet<(String, u32)> {
+        report
+            .placements
+            .iter()
+            .map(|placement| (placement.map.identity(), placement.index))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn a_named_content_set_adds_only_its_maps_entities() {
+        use std::collections::{BTreeSet, HashMap};
+
+        let Some(root) = game_root() else {
+            eprintln!("GTA6_ROOT is not set; content-set test skipped");
+            return;
+        };
+        let archive = scope(
+            &root,
+            "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf",
+        );
+        let executable = Some(root.join("game_scarlett_master.exe"));
+        let limits = DiscoveryLimits {
+            max_depth: 8,
+            max_archives: 4096,
+            max_maps: 3200,
+            max_decoded_bytes: 512 * 1024 * 1024,
+            max_support_decoded_bytes: 512 * 1024 * 1024,
+        };
+        let request = |content| ProbeRequest {
+            archive: archive.clone(),
+            at: [1655.0, 1341.0, 5.0],
+            radius: 30.0,
+            executable: executable.clone(),
+            limits,
+            content,
+        };
+        let base = probe(&request(ContentSelection::Streamed)).expect("streamed probe");
+        let clean = probe(&request(ContentSelection::Sets(vec![AYOKA_CLEAN_SET])))
+            .expect("clean set probe");
+        let damaged = probe(&request(ContentSelection::Sets(vec![AYOKA_DAMAGED_SET])))
+            .expect("damaged set probe");
+
+        // The sampled area holds 114 conditional maps in 31 named sets.
+        assert_eq!(base.composition.mode, "streamed");
+        assert_eq!(base.composition.maps_streamed, 3_018);
+        assert_eq!(base.composition.maps_conditional, 114);
+        assert_eq!(base.composition.maps_selected, 3_018);
+        assert_eq!(base.composition.content_sets.len(), 31);
+        assert_eq!(base.composition.ungrouped_conditional_maps, 0);
+        assert_eq!(base.composition.excluded_entities, 18);
+        // The four maps that declare entity sets reference 123 records, all
+        // outside their entity arrays, and declare no default set.
+        assert_eq!(base.composition.entity_sets_declared, 54);
+        assert_eq!(base.composition.entity_set_members, 123);
+        assert_eq!(base.composition.entity_set_record_members, 123);
+        assert_eq!(base.composition.default_entity_sets_declared, 0);
+
+        let base_keys = placement_keys(&base);
+        let clean_keys = placement_keys(&clean);
+        let damaged_keys = placement_keys(&damaged);
+        assert!(base_keys.is_subset(&clean_keys));
+        assert!(base_keys.is_subset(&damaged_keys));
+        let clean_added: BTreeSet<_> = clean_keys.difference(&base_keys).cloned().collect();
+        let damaged_added: BTreeSet<_> = damaged_keys.difference(&base_keys).cloned().collect();
+        assert_eq!(clean_added.len(), 7);
+        assert_eq!(damaged_added.len(), 10);
+        assert!(clean_added.is_disjoint(&damaged_added));
+
+        // Every added entity belongs to a map that carries the requested name.
+        let clean_sets: HashMap<String, Option<u32>> = clean
+            .maps
+            .iter()
+            .map(|map| (map.resource.identity(), map.content_set))
+            .collect();
+        for (identity, _) in &clean_added {
+            assert_eq!(clean_sets[identity], Some(AYOKA_CLEAN_SET));
+        }
+        let damaged_sets: HashMap<String, Option<u32>> = damaged
+            .maps
+            .iter()
+            .map(|map| (map.resource.identity(), map.content_set))
+            .collect();
+        for (identity, _) in &damaged_added {
+            assert_eq!(damaged_sets[identity], Some(AYOKA_DAMAGED_SET));
+        }
     }
 
     fn game_root() -> Option<PathBuf> {
@@ -971,6 +1350,7 @@ mod tests {
                 max_decoded_bytes: 512 * 1024 * 1024,
                 max_support_decoded_bytes: 256 * 1024 * 1024,
             },
+            content: ContentSelection::Streamed,
         };
         let report = probe(&request).expect("cafe probe");
         let map = report
@@ -1000,6 +1380,12 @@ mod tests {
         assert_eq!(report.summary.tables, 18);
         assert_eq!(report.summary.furniture_instances, 54);
         assert_eq!(report.summary.unresolved_furniture_assets, 0);
+        assert_eq!(report.composition.mode, "streamed");
+        assert_eq!(report.composition.maps_decoded, 8);
+        assert_eq!(report.composition.maps_conditional, 0);
+        assert_eq!(report.composition.maps_selected, 8);
+        assert_eq!(report.composition.excluded_entities, 0);
+        assert!(report.maps.iter().all(|map| map.selected));
         assert_eq!(report.summary.resolved_archetypes, 127);
         assert_eq!(report.summary.resolved_assets, 97);
         assert_eq!(report.summary.unresolved_assets, 30);
@@ -1039,6 +1425,7 @@ mod tests {
                 max_decoded_bytes: 512 * 1024 * 1024,
                 max_support_decoded_bytes: 512 * 1024 * 1024,
             },
+            content: ContentSelection::Streamed,
         };
         let report = probe(&request).expect("cafe support probe");
         assert_eq!(report.support_outcome, DiscoveryOutcome::Complete);
@@ -1074,6 +1461,7 @@ mod tests {
                 max_decoded_bytes: 64 * 1024 * 1024,
                 max_support_decoded_bytes: 64 * 1024 * 1024,
             },
+            content: ContentSelection::Streamed,
         };
         let report = probe(&request).expect("terrain probe");
         let hd = report
@@ -1120,6 +1508,7 @@ mod tests {
                 max_decoded_bytes: 512 * 1024 * 1024,
                 max_support_decoded_bytes: 1,
             },
+            content: ContentSelection::Streamed,
         };
         let report = probe(&request).expect("cafe byte-cap probe");
         assert_eq!(report.support_outcome, DiscoveryOutcome::Partial);
