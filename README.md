@@ -239,8 +239,9 @@ Select a stream and choose **Play**; nothing starts on its own.
 The transport has play and pause, stop, previous and next stream, a timeline that seeks on click and drag, elapsed and total time, and volume and mute.
 The selected stream's channel count and duration come from the Opus packet headers, not from the descriptor's declared value, whose unit is not established.
 Decoding runs on a worker thread that owns the payload and the output device, and it pushes interleaved samples into a bounded queue; closing the window stops the worker, joins it and releases the device.
-A device that does not accept 48 kHz is reported instead of being resampled.
+The output rate is the one the device reports. When a stream's rate differs from it, the worker resamples, and the header shows the device next to the stream's rate.
 Playback uses only the packets the container holds: no sample is synthesised and no stream bank is decoded ahead of the queue.
+**Export WAV…** decodes the selected stream from its first packet and writes it at the stream's own rate as signed 16-bit PCM, whatever the device is doing; the chosen destination appears only once the last frame has been written.
 
 Video playback is not implemented: the view says so, and no frame is decoded.
 **Open in Binary Inspector** shows the same payload as bytes, and **Save As…** writes it out.
@@ -253,7 +254,8 @@ The scope is the current archive or the whole installation, and queries match a 
 Nested archives are searched with the same spool limits as the browser.
 Root archives are independent, so the engine reads several at once: `--workers` sets how many for `lforge archive search`, and `0` picks a bounded default from the core count.
 A parallel run lists its rows root by root, in the same order and with the same counts as a single-threaded one.
-The status line counts scanned archives and matches, and says when a match limit, a scan limit or a cancellation ended the run.
+The status line counts archives opened and matches while the run goes, names the archive in hand, and says when a match limit, a scan limit or a cancellation ended the run.
+Rows arrive at each root boundary, so a query with few matches lists them before the run ends.
 **Cancel** stops the run and keeps the rows already found.
 Right-click a result to open it, reveal it in the explorer, open it in the Binary Inspector or save it.
 
