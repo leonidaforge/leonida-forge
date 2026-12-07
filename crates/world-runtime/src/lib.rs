@@ -22,6 +22,8 @@ use lforge_texture::StoreSet;
 use lforge_world::{AssetKind, Placement, ProbeError, ProbeReport, run_probe_with_cancel};
 pub use lforge_world::{DiscoveryLimits, MapTier, ProbeRequest, ProbeStatus};
 
+mod identity;
+
 /// How the runtime chooses placements from the resolver report.
 ///
 /// An empty filter includes every resolved placement. When either list is
@@ -492,7 +494,16 @@ impl TextureSources {
             return None;
         }
         match lforge_texture::DuplicateTable::from_bytes(&bytes) {
-            Ok(table) => Some(table),
+            Ok(table) => {
+                if table.conflicts() > 0 {
+                    log::warn!(
+                        "the duplicate table {} declares {} keys with different targets; those keys stay untranslated",
+                        entry.display(),
+                        table.conflicts()
+                    );
+                }
+                Some(table)
+            }
             Err(error) => {
                 log::warn!("skipping duplicate table {}: {error}", entry.display());
                 None
@@ -873,45 +884,60 @@ impl Stores<'_> {
         }
     }
 
-    /// Resolves a key that several stores index when every candidate holds the
-    /// same level-0 payload. Identical bytes mean the stores duplicate one
-    /// texture, so the reference keeps its meaning whichever store answers it.
-    /// Any difference, or any candidate that fails to decode, leaves the
-    /// reference ambiguous: equality across stores is evidence, similarity is
-    /// not.
+    /// Resolves a key that several stores index when every candidate is the
+    /// same texture. Equality is compared on the descriptor fields that change
+    /// interpretation and on every decoded level the descriptor exposes, so a
+    /// candidate with other dimensions, another format or another mip chain
+    /// keeps the reference ambiguous even when its level 0 bytes agree.
     fn resolve_identical(
         &self,
         stores: &StoreSet,
         candidates: &[(usize, u32)],
         effective_key: u64,
     ) -> Option<model::TextureResolution> {
-        // Comparing payloads costs a decode per candidate, so a key that many
-        // stores index stays ambiguous instead of spending an unbounded budget.
-        const MAX_CANDIDATES: usize = 8;
-        if candidates.len() < 2 || candidates.len() > MAX_CANDIDATES {
-            return None;
-        }
         let tracing = std::env::var_os("LFORGE_TEXTURE_TRACE").is_some();
-        let mut previous: Option<Vec<u8>> = None;
+        let mut descriptors = Vec::with_capacity(candidates.len());
+        let mut opened = Vec::with_capacity(candidates.len());
         for (store_index, texture_index) in candidates {
             let store = stores.open(*store_index).ok()?;
-            let level = store.level(*texture_index, 0, self.cancel).ok()?;
-            if previous
-                .as_ref()
-                .is_some_and(|previous| *previous != level.data)
-            {
-                return None;
-            }
-            previous = Some(level.data);
+            let info = store.textures().get(*texture_index as usize)?.clone();
+            descriptors.push(info);
+            opened.push(store);
         }
-        let (store_index, texture_index) = candidates[0];
+        let verdict = identity::compare(
+            &descriptors,
+            |candidate, level| {
+                opened[candidate]
+                    .level(candidates[candidate].1, level, self.cancel)
+                    .map_err(|error| error.to_string())
+            },
+            self.cancel,
+            self.budget.remaining(),
+        );
         if tracing {
+            let note = verdict
+                .reason()
+                .unwrap_or_else(|| "every candidate is the same texture".into());
+            let first = &descriptors[0];
             eprintln!(
-                "store identical key=0x{effective_key:016X} candidates={} resolved={store_index}#{texture_index}",
-                candidates.len()
+                "store identity key=0x{effective_key:016X} candidates={} levels={} format={} {}x{} verdict={verdict:?} {note}",
+                candidates.len(),
+                first.levels.len(),
+                first.format.name,
+                first.width,
+                first.height
             );
         }
-        Some(self.resolve_stored(stores, store_index, texture_index, effective_key))
+        match verdict {
+            identity::Verdict::Identical => {
+                let (store_index, texture_index) = candidates[0];
+                Some(self.resolve_stored(stores, store_index, texture_index, effective_key))
+            }
+            identity::Verdict::Cancelled => Some(model::TextureResolution::Failed(
+                "the load was cancelled during a texture comparison".into(),
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -1425,6 +1451,36 @@ enum AssetProblem {
     Fatal(LoadError),
 }
 
+/// Classifies a declared-split problem by whose fault it is.
+///
+/// A malformed page map belongs to the row, so the placement is reported and
+/// the rest of the area still loads. An unreadable chunk table belongs to the
+/// archive's metadata, which no row can work around.
+fn split_problem(problem: access::SplitProblem, display: &str) -> AssetProblem {
+    match problem {
+        access::SplitProblem::Row(reason) => AssetProblem::Asset(format!("{display}: {reason}")),
+        access::SplitProblem::Metadata(reason) => AssetProblem::Fatal(LoadError::Archive(reason)),
+    }
+}
+
+/// Classifies a read that reached a byte limit.
+///
+/// The per-asset cap is a property of the asset, so the placement is reported.
+/// The aggregate budget is a property of the request: when it is the smaller
+/// bound the remaining area cannot be decoded either, so the load stops.
+fn limit_problem(
+    display: &str,
+    max_bytes: u64,
+    max_asset_bytes: u64,
+    detail: &str,
+) -> AssetProblem {
+    if max_bytes < max_asset_bytes {
+        AssetProblem::Fatal(LoadError::Budget(format!("{display}: {detail}")))
+    } else {
+        AssetProblem::Asset(format!("{display}: {detail}"))
+    }
+}
+
 /// What one placement contributed.
 enum PlacementOutcome {
     Placed,
@@ -1532,10 +1588,20 @@ impl AssetReader {
         if let Some(declared) = entry.logical_size
             && declared > max_bytes
         {
-            return Err(AssetProblem::Asset(format!(
-                "{} declares {declared} bytes, over the {max_bytes} byte asset or aggregate limit",
-                resource.path.display()
-            )));
+            let detail = format!(
+                "declares {declared} bytes, over the {max_bytes} byte {}",
+                if max_bytes < max_asset_bytes {
+                    "aggregate budget left"
+                } else {
+                    "asset limit"
+                }
+            );
+            return Err(limit_problem(
+                &resource.path.display().to_string(),
+                max_bytes,
+                max_asset_bytes,
+                &detail,
+            ));
         }
         let mut bytes = Vec::new();
         let written = archive
@@ -1544,10 +1610,12 @@ impl AssetReader {
                 if cancel.load(Ordering::Relaxed) {
                     AssetProblem::Fatal(LoadError::Cancelled)
                 } else if error.contains("output limit") {
-                    AssetProblem::Asset(format!(
-                        "{} exceeds the {max_bytes} byte asset or aggregate limit",
-                        resource.path.display()
-                    ))
+                    limit_problem(
+                        &resource.path.display().to_string(),
+                        max_bytes,
+                        max_asset_bytes,
+                        &format!("exceeds the {max_bytes} byte limit"),
+                    )
                 } else {
                     AssetProblem::Asset(format!("{}: {error}", entry.display()))
                 }
@@ -1555,9 +1623,12 @@ impl AssetReader {
         // A paged resource declares its own system/graphics boundary. A
         // payload whose row carries no chunk table reports `None`, and the
         // decoder then infers the boundary from the content.
-        let split = archive
-            .resource_page_split(&entry, &bytes)
-            .map_err(AssetProblem::Asset)?;
+        let split = match archive.resource_page_split(&entry, &bytes) {
+            Ok(split) => split,
+            Err(problem) => {
+                return Err(split_problem(problem, &resource.path.display().to_string()));
+            }
+        };
         Ok(AssetContent {
             bytes,
             decoded_bytes: written.bytes,
@@ -1949,6 +2020,41 @@ mod tests {
         assert!(!problem.contains("no split payload"), "{problem}");
     }
 
+    #[test]
+    fn a_malformed_page_map_is_reported_as_an_asset_problem() {
+        let problem = split_problem(
+            access::SplitProblem::Row("bad page map".into()),
+            "asset.zdr",
+        );
+        match problem {
+            AssetProblem::Asset(reason) => {
+                assert!(reason.starts_with("asset.zdr: "), "{reason}");
+                assert!(reason.contains("bad page map"), "{reason}");
+            }
+            AssetProblem::Fatal(error) => panic!("a row fault must not stop the area: {error}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_row_metadata_stops_the_load() {
+        let problem = split_problem(access::SplitProblem::Metadata("toc".into()), "asset.zdr");
+        assert!(matches!(
+            problem,
+            AssetProblem::Fatal(LoadError::Archive(_))
+        ));
+    }
+
+    #[test]
+    fn the_per_asset_cap_is_reported_but_the_aggregate_budget_stops_the_load() {
+        let asset = limit_problem("asset.zdr", 1_024, 1_024, "exceeds the limit");
+        assert!(matches!(asset, AssetProblem::Asset(_)));
+        let aggregate = limit_problem("asset.zdr", 1_024, 4_096, "exceeds the limit");
+        assert!(matches!(
+            aggregate,
+            AssetProblem::Fatal(LoadError::Budget(_))
+        ));
+    }
+
     struct NoTex;
 
     impl TextureProvider for NoTex {
@@ -1967,6 +2073,21 @@ mod tests {
             eprintln!("GTA6_ROOT is not set; unfiltered cafe fixture skipped");
             return;
         };
+        let request = unfiltered_cafe_request(&root);
+        // Before the declared page split was preferred, the area failed at
+        // levels.rpf!...sb1_merged.rpf!0x0432653945C36229.zdr, whose graphics
+        // segment carries no mesh-blob marker. The resource declares a
+        // 7,728-byte system page and a 2,336-byte graphics page.
+        let loaded = load(&request, &AtomicBool::new(false)).expect("unfiltered cafe area");
+        assert_eq!(loaded.counts.selected, 143);
+        assert_eq!(loaded.counts.placed, 142);
+        assert_eq!(loaded.counts.skipped_dictionary, 1);
+        assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
+        assert!(loaded.counts.scene_materials > 0);
+    }
+
+    /// The standalone viewer's default café selection with no archetype filter.
+    fn unfiltered_cafe_request(root: &Path) -> WorldSceneRequest {
         let executable = root.join("game_scarlett_master.exe");
         let scope =
             |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
@@ -1994,7 +2115,7 @@ mod tests {
                 ..SceneFilter::default()
             },
         };
-        let request = WorldSceneRequest {
+        WorldSceneRequest {
             probes: vec![
                 probe(
                     scope("levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf"),
@@ -2015,17 +2136,48 @@ mod tests {
             max_decoded_bytes: 1024 * 1024 * 1024,
             texture_root: None,
             scene_limits: SceneLimits::default(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn a_one_byte_aggregate_budget_stops_the_area_load() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; aggregate budget fixture skipped");
+            return;
         };
-        // Before the declared page split was preferred, the area failed at
-        // levels.rpf!...sb1_merged.rpf!0x0432653945C36229.zdr, whose graphics
-        // segment carries no mesh-blob marker. The resource declares a
-        // 7,728-byte system page and a 2,336-byte graphics page.
-        let loaded = load(&request, &AtomicBool::new(false)).expect("unfiltered cafe area");
-        assert_eq!(loaded.counts.selected, 143);
-        assert_eq!(loaded.counts.placed, 142);
-        assert_eq!(loaded.counts.skipped_dictionary, 1);
-        assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
-        assert!(loaded.counts.scene_materials > 0);
+        let mut request = unfiltered_cafe_request(&root);
+        request.max_decoded_bytes = 1;
+        let error = match load(&request, &AtomicBool::new(false)) {
+            Ok(_) => panic!("a one-byte budget must stop the load"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, LoadError::Budget(_)), "{error}");
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn a_running_area_load_stops_when_the_caller_cancels() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; cancellation fixture skipped");
+            return;
+        };
+        let request = unfiltered_cafe_request(&root);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancel);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(4));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = std::time::Instant::now();
+        let result = load(&request, &cancel);
+        handle.join().expect("the cancel thread joins");
+        match result {
+            Err(LoadError::Cancelled) => {}
+            Err(error) => panic!("expected a cancellation, got {error}"),
+            Ok(_) => panic!("expected a cancellation, the area loaded"),
+        }
+        eprintln!("cancelled after {:?}", started.elapsed());
     }
 
     fn cafe_request(root: &Path) -> WorldSceneRequest {

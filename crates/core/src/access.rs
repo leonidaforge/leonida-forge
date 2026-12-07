@@ -38,6 +38,31 @@ use crate::resource::{EntryId, ResourcePath};
 /// The system/graphics split a resource row's page map declares.
 pub use lforge_rage9::rpf::resource::PageSplit;
 
+/// Why a declared resource split could not be produced.
+///
+/// The two causes are not interchangeable. A malformed page map is a fault of
+/// one row, so a caller that loads many rows can report that row and continue.
+/// An unreadable chunk table is a fault of the archive's metadata, which no row
+/// can work around.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitProblem {
+    /// The archive's row metadata could not be read.
+    Metadata(String),
+    /// The row's own page data is inconsistent.
+    Row(String),
+}
+
+impl fmt::Display for SplitProblem {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SplitProblem::Metadata(reason) => {
+                write!(formatter, "the row metadata could not be read: {reason}")
+            }
+            SplitProblem::Row(reason) => write!(formatter, "{reason}"),
+        }
+    }
+}
+
 /// The largest table-of-contents area the RPF9 format can declare. The
 /// length field is a `u32`, so this is a representation bound, not a policy
 /// limit.
@@ -1231,10 +1256,13 @@ impl Archive {
     ) -> Result<(rpf::resource::PageSplit, Vec<u8>), String> {
         let mut bytes = Vec::new();
         self.write_entry(entry, &mut bytes, u64::MAX, cancel)?;
-        let split = self.resource_page_split(entry, &bytes)?.ok_or_else(|| {
-            let row = entry.row.unwrap_or(0);
-            format!("row {row} has no chunk table, so it is not a resource")
-        })?;
+        let split = self
+            .resource_page_split(entry, &bytes)
+            .map_err(|problem| problem.to_string())?
+            .ok_or_else(|| {
+                let row = entry.row.unwrap_or(0);
+                format!("row {row} has no chunk table, so it is not a resource")
+            })?;
         Ok((split, bytes))
     }
 
@@ -1249,7 +1277,7 @@ impl Archive {
         &self,
         entry: &ArchiveEntry,
         bytes: &[u8],
-    ) -> Result<Option<rpf::resource::PageSplit>, String> {
+    ) -> Result<Option<rpf::resource::PageSplit>, SplitProblem> {
         let Some(row) = entry.row else {
             return Ok(None);
         };
@@ -1257,7 +1285,7 @@ impl Archive {
             .native
             .metadata
             .chunk_table(row)
-            .map_err(|err| format!("row {row}: {err}"))?;
+            .map_err(|err| SplitProblem::Metadata(format!("row {row}: {err}")))?;
         let Some(table) = table else {
             return Ok(None);
         };
@@ -1269,7 +1297,11 @@ impl Archive {
             rpf::RESOURCE_SYSTEM_LIMIT,
         )
         .map(Some)
-        .map_err(|err| format!("row {row} does not split into resource pages: {err}"))
+        .map_err(|err| {
+            SplitProblem::Row(format!(
+                "row {row} does not split into resource pages: {err}"
+            ))
+        })
     }
 
     /// Writes the decoded bytes of `entry` to `writer`, within an optional

@@ -140,12 +140,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     println!(
-        "scene: {} selected, {} placed, {} unique assets, {} dictionary skipped, {} unresolved skipped",
+        "scene: {} selected, {} placed, {} unique assets, {} dictionary skipped, {} unresolved skipped, {} assets skipped",
         loaded.counts.selected,
         loaded.counts.placed,
         loaded.counts.unique_assets,
         loaded.counts.skipped_dictionary,
-        loaded.counts.skipped_unresolved
+        loaded.counts.skipped_unresolved,
+        loaded.counts.skipped_asset
     );
     println!(
         "geometry: {} meshes, {} materials, {} texture slots, {} vertices, {} triangles, bounds {:?}",
