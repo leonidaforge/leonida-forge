@@ -843,14 +843,16 @@ impl WorldViewer {
                     )),
             );
         }
-        body = body.child(
-            div()
-                .px_3()
-                .pb_2()
-                .text_xs()
-                .text_color(rgb(theme::TEXT))
-                .child(content::summary(&self.content, &self.choices)),
-        );
+        if !self.choices.is_empty() || self.phase == Phase::Ready {
+            body = body.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT))
+                    .child(content::summary(&self.content, &self.choices)),
+            );
+        }
         if self.content_dirty {
             body = body.child(
                 div()
@@ -918,10 +920,15 @@ impl WorldViewer {
                             .child(div().text_xs().child(format!("0x{name:08x}")))
                             .child(div().text_xs().text_color(rgb(theme::TEXT_MUTED)).child(
                                 format!(
-                                    "{} {} · {} entities",
+                                    "{} {} · {} {}",
                                     choice.maps,
                                     if choice.maps == 1 { "map" } else { "maps" },
-                                    choice.entities
+                                    choice.entities,
+                                    if choice.entities == 1 {
+                                        "entity"
+                                    } else {
+                                        "entities"
+                                    }
                                 ),
                             )),
                     )
