@@ -325,13 +325,25 @@ impl AreaConfig {
             .placement_scopes
             .iter()
             .filter(|scope| !scope.trim().is_empty())
-            .map(|scope| probe(scope.clone(), self.placement_radius, None))
+            .map(|scope| {
+                probe(
+                    expand_scope(Some(game_root), scope),
+                    self.placement_radius,
+                    None,
+                )
+            })
             .collect();
         probes.extend(
             self.terrain_scopes
                 .iter()
                 .filter(|scope| !scope.trim().is_empty())
-                .map(|scope| probe(scope.clone(), self.terrain_radius, Some(true))),
+                .map(|scope| {
+                    probe(
+                        expand_scope(Some(game_root), scope),
+                        self.terrain_radius,
+                        Some(true),
+                    )
+                }),
         );
         Ok(WorldSceneRequest {
             probes,
@@ -514,10 +526,11 @@ mod tests {
     fn every_named_scope_becomes_one_probe() {
         let (_temp, host) = temporary_game();
         let mut area = AreaConfig::for_game_root(host.game_root.as_deref());
+        // A scope that already names its archive root is used as written.
         area.placement_scopes
-            .push("levels/next/cell_metadata.rpf".into());
+            .push("levels.rpf!next/cell.rpf".into());
         area.terrain_scopes
-            .push("levels/next/terrain_metadata.rpf".into());
+            .push("levels.rpf!next/terrain.rpf".into());
         let request = area.build_request(&host, false).unwrap();
         assert_eq!(request.probes.len(), 4);
         assert_eq!(

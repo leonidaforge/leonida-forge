@@ -160,13 +160,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         loaded.scene.bounds
     );
     println!(
-        "budget: {} / {} decoded bytes ({} asset, {} texture), {} cache hits, {} unique assets",
+        "budget: {} / {} decoded bytes ({} asset, {} texture), {} cache hits, {} unique payloads",
         loaded.budget.decoded_bytes,
         loaded.budget.limit,
         loaded.budget.asset_bytes,
         loaded.budget.texture_bytes,
         loaded.budget.cache_hits,
-        loaded.budget.unique_assets
+        loaded.budget.unique_payloads
     );
     if let Some(textures) = loaded.textures {
         println!(

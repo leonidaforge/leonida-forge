@@ -227,7 +227,8 @@ pub struct SceneCounts {
     /// members of one dictionary count as two assets.
     pub unique_assets: usize,
     /// Resource payloads read from the archive. Every member of a dictionary
-    /// shares one payload.
+    /// shares one payload, so this stays below the asset count when
+    /// dictionaries are loaded.
     pub unique_payloads: usize,
     /// Placements a later probe offered again. Two scopes can name the same
     /// map, and the placement is contributed once.
@@ -255,7 +256,9 @@ pub struct BudgetReport {
     pub texture_bytes: u64,
     pub decoded_bytes: u64,
     pub cache_hits: usize,
-    pub unique_assets: usize,
+    /// Asset payloads the budget charged. A drawable dictionary is one
+    /// payload however many of its members a load decodes.
+    pub unique_payloads: usize,
 }
 
 /// External texture-provider outcomes for one load.
@@ -1108,7 +1111,6 @@ fn load_inner(
         ));
     }
     counts.unique_assets = assets.len();
-    counts.unique_payloads = payloads.len();
     diagnostics.extend(
         scene
             .validate()
@@ -1136,7 +1138,7 @@ fn load_inner(
         texture_bytes,
         decoded_bytes,
         cache_hits: counts.cache_hits,
-        unique_assets: counts.unique_payloads,
+        unique_payloads: counts.unique_payloads,
     };
 
     Ok(WorldScene {
@@ -1446,6 +1448,7 @@ fn append_placement(
                 budget
                     .reserve_asset(content.decoded_bytes)
                     .map_err(LoadError::Budget)?;
+                counts.unique_payloads = counts.unique_payloads.saturating_add(1);
                 let payload = match Payload::new(content) {
                     Ok(payload) => Arc::new(payload),
                     Err(reason) => {
@@ -1455,7 +1458,12 @@ fn append_placement(
                         )));
                     }
                 };
-                payloads.insert(payload_key, Arc::clone(&payload));
+                // A dictionary serves several members from one payload, so it
+                // is kept for the rest of the load. A drawable or fragment is
+                // one asset, and an asset-cache hit covers a repeat placement.
+                if asset.kind == AssetKind::DrawableDictionary {
+                    payloads.insert(payload_key, Arc::clone(&payload));
+                }
                 payload
             }
         };
@@ -2789,11 +2797,14 @@ mod tests {
             loaded.counts.selected,
             loaded.counts.placed
         );
-        // The scope holds 3,351 placement maps, so the 2,048-map baseline of
-        // the older fixture was a truncated scope rather than a complete one.
-        assert_eq!(composition.maps_in_scope, 3_351);
-        assert_eq!(composition.maps_decoded, 3_351);
-        assert_eq!(loaded.counts.selected, loaded.counts.placed);
+        // The scope holds 3,132 placement maps behind 3,351 archive rows, so
+        // the 2,048-map baseline of the older fixture truncated the scope
+        // rather than covering it: the complete scope contributes 174
+        // placements where the truncated one contributed 143.
+        assert_eq!(composition.maps_in_scope, 3_132);
+        assert_eq!(composition.maps_decoded, 3_132);
+        assert_eq!(loaded.counts.selected, 174);
+        assert_eq!(loaded.counts.placed, 174);
         assert!(loaded.counts.skipped_dictionary == 0);
         assert!(loaded.counts.skipped_asset == 0, "{:?}", loaded.diagnostics);
 
