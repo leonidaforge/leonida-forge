@@ -186,6 +186,9 @@ pub struct MapReport {
     pub cell: String,
     pub tier: MapTier,
     pub name: Option<String>,
+    /// The stored map-name hash, when the map has one. It identifies the map
+    /// even when no name table resolves it.
+    pub name_hash32: Option<u32>,
     pub bounds: Bounds,
     pub source_entities: usize,
     pub valid_entities: usize,
@@ -617,6 +620,7 @@ pub fn probe_with_cancel(
             cell: map.cell.clone(),
             tier: map.tier,
             name,
+            name_hash32: map.name_hash32,
             bounds: map.bounds,
             source_entities: map_summary.source_entities,
             valid_entities: map_summary.valid_entities,
