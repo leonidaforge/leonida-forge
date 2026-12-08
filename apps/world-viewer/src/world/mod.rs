@@ -2,6 +2,7 @@
 
 mod area;
 mod camera;
+mod content;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +25,7 @@ use crate::{theme, ui};
 use area::{AreaConfig, neutral_scene, parse_coordinate};
 pub(crate) use area::{ConfigSource, WorldViewerConfig};
 use camera::{FreeCamera, MoveKey};
+use content::{ManualContent, MapFact, SetChoice};
 
 const SIDEBAR_WIDTH: f32 = 360.0;
 const TICK: Duration = Duration::from_millis(16);
@@ -103,6 +105,7 @@ struct LoadSummary {
     texture_slots: u64,
     partial: bool,
     content_mode: &'static str,
+    requested_sets: Vec<u32>,
     conditional_maps: usize,
     content_sets: usize,
     excluded_entities: usize,
@@ -111,11 +114,13 @@ struct LoadSummary {
 impl LoadSummary {
     fn from_scene(scene: &WorldScene) -> Self {
         let mut content_mode = "streamed";
+        let mut requested_sets = Vec::new();
         let mut conditional_maps = 0;
         let mut content_sets = std::collections::BTreeSet::new();
         let mut excluded_entities = 0;
         for report in &scene.reports {
             content_mode = report.composition.mode;
+            requested_sets = report.composition.requested_sets.clone();
             conditional_maps += report.composition.maps_conditional;
             excluded_entities += report.composition.excluded_entities;
             content_sets.extend(report.composition.content_sets.iter().map(|set| set.name));
@@ -139,6 +144,7 @@ impl LoadSummary {
                     .iter()
                     .any(|report| report.status != ProbeStatus::Complete),
             content_mode,
+            requested_sets,
             conditional_maps,
             content_sets: content_sets.len(),
             excluded_entities,
@@ -180,6 +186,9 @@ pub struct WorldViewer {
     camera_coordinate: gpui::Entity<TextField>,
     sidebar_scroll: ScrollHandle,
     textures: bool,
+    content: ManualContent,
+    choices: Vec<SetChoice>,
+    content_dirty: bool,
     camera: FreeCamera,
     keys: HashSet<MoveKey>,
     fast: bool,
@@ -208,6 +217,7 @@ impl WorldViewer {
         let config = source.current();
         let default_area = source.area(&config);
         let area = default_area.clone();
+        let content = ManualContent::from_selection(&area.content);
         let placement_scope = text_field(cx, &area.placement_scope);
         let terrain_scope = text_field(cx, &area.terrain_scope);
         let area_center = text_field(cx, &format_center(area.center));
@@ -237,6 +247,9 @@ impl WorldViewer {
             camera_coordinate,
             sidebar_scroll: ScrollHandle::new(),
             textures,
+            content,
+            choices: Vec::new(),
+            content_dirty: false,
             camera: FreeCamera::looking_at(Vec3::ZERO, Vec3::ZERO),
             keys: HashSet::new(),
             fast: false,
@@ -308,7 +321,7 @@ impl WorldViewer {
             placement_radius,
             terrain_radius,
             map_budget: self.area.map_budget,
-            content: self.area.content.clone(),
+            content: self.content.selection(),
         }
         .validated()
     }
@@ -409,6 +422,8 @@ impl WorldViewer {
         match result {
             Ok(loaded) => {
                 let summary = LoadSummary::from_scene(&loaded);
+                self.choices = set_choices(&loaded);
+                self.content_dirty = false;
                 let scene = if self.textures {
                     loaded.scene
                 } else {
@@ -441,8 +456,21 @@ impl WorldViewer {
                 let content = if summary.content_mode == "all" {
                     " · all content".to_string()
                 } else if summary.conditional_maps > 0 {
+                    let chosen = if summary.requested_sets.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " · sets {}",
+                            summary
+                                .requested_sets
+                                .iter()
+                                .map(|name| format!("0x{name:08x}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
                     format!(
-                        " · {} content, {} conditional maps in {} sets",
+                        " · {} content{chosen}, {} conditional maps in {} sets",
                         summary.content_mode, summary.conditional_maps, summary.content_sets
                     )
                 } else {
@@ -765,6 +793,149 @@ impl WorldViewer {
         self.start_load(cx);
     }
 
+    fn set_content(&mut self, manual: ManualContent, cx: &mut Context<Self>) {
+        if self.loads.is_active() {
+            self.detail = Some("Cancel the current load before changing content sets.".into());
+            cx.notify();
+            return;
+        }
+        if self.content == manual {
+            return;
+        }
+        self.content = manual;
+        self.content_dirty = true;
+        cx.notify();
+    }
+
+    fn toggle_content_set(&mut self, name: u32, cx: &mut Context<Self>) {
+        let mut manual = self.content.clone();
+        manual.toggle(name);
+        self.set_content(manual, cx);
+    }
+
+    /// One row per content set the loaded area presents. A set that several
+    /// maps carry is one control, because the stored name is all the maps of
+    /// that set have in common.
+    fn content_section(&self, cx: &Context<Self>) -> impl IntoElement {
+        let loading = matches!(self.phase, Phase::Loading | Phase::Cancelling);
+        let mut body = div().flex().flex_col();
+        if loading {
+            body = body.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child("Content sets are fixed while a load runs."),
+            );
+        } else {
+            body = body.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .px_3()
+                    .pb_2()
+                    .child(ui::button("content-base", "Base preview").on_click(
+                        cx.listener(|this, _, _, cx| this.set_content(ManualContent::Base, cx)),
+                    ))
+                    .child(ui::button("content-all", "All content").on_click(
+                        cx.listener(|this, _, _, cx| this.set_content(ManualContent::All, cx)),
+                    )),
+            );
+        }
+        body = body.child(
+            div()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(rgb(theme::TEXT))
+                .child(content::summary(&self.content, &self.choices)),
+        );
+        if self.content_dirty {
+            body = body.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(theme::ACCENT))
+                    .child("Selection changed · press Load Area to apply it."),
+            );
+        }
+        if self.choices.is_empty() {
+            body = body.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(match self.phase {
+                        Phase::Ready => "This area has no conditional maps.",
+                        _ => "Load an area to list the sets its maps carry.",
+                    }),
+            );
+            return body;
+        }
+        for choice in &self.choices {
+            let selected = self.content.is_selected(choice.name);
+            let name = choice.name;
+            let members = if choice.hidden > 0 {
+                format!("{} +{} more", choice.members.join(", "), choice.hidden)
+            } else {
+                choice.members.join(", ")
+            };
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_3()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(if loading {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_DISABLED))
+                                    .child(if selected { "Included" } else { "Excluded" })
+                                    .into_any_element()
+                            } else {
+                                ui::button(
+                                    format!("content-set-{name:08x}"),
+                                    if selected {
+                                        "Exclude set"
+                                    } else {
+                                        "Include set"
+                                    },
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_content_set(name, cx)
+                                }))
+                                .into_any_element()
+                            })
+                            .child(div().text_xs().child(format!("0x{name:08x}")))
+                            .child(div().text_xs().text_color(rgb(theme::TEXT_MUTED)).child(
+                                format!(
+                                    "{} {} · {} entities",
+                                    choice.maps,
+                                    if choice.maps == 1 { "map" } else { "maps" },
+                                    choice.entities
+                                ),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_MUTED))
+                            .child(members),
+                    ),
+            );
+        }
+        body
+    }
+
     fn viewport(&self, cx: &Context<Self>) -> impl IntoElement {
         let message = match self.phase {
             Phase::Loading => Some("Loading native world data…".to_string()),
@@ -862,6 +1033,8 @@ impl WorldViewer {
                         ),
                     ),
             )
+            .child(section("Content sets"))
+            .child(self.content_section(cx))
             .child(section("Camera"))
             .child(property("Position", position))
             .child(property("Speed", format!("{:.1} u/s", self.camera.speed)))
@@ -1088,6 +1261,32 @@ fn text_field(cx: &mut Context<WorldViewer>, text: &str) -> gpui::Entity<TextFie
     let field = cx.new(|cx| TextField::new("", cx));
     field.update(cx, |field, cx| field.set_text(text, cx));
     field
+}
+
+/// The content sets the loaded area presents, grouped by stored set name.
+fn set_choices(scene: &WorldScene) -> Vec<SetChoice> {
+    let mut maps = Vec::new();
+    for report in &scene.reports {
+        for map in &report.maps {
+            let Some(name) = map.content_set else {
+                continue;
+            };
+            let display = map.resource.display();
+            let tail = display.rsplit(['!', '/', '\\']).next().unwrap_or(&display);
+            maps.push((
+                name,
+                MapFact {
+                    name: map.name.clone(),
+                    name_hash32: map.name_hash32,
+                    entry_name: map.entry_name.clone(),
+                    identity: format!("{tail}:{}", map.resource.row),
+                    tier: map.tier.name(),
+                    entities: map.source_entities,
+                },
+            ));
+        }
+    }
+    content::choices(&maps)
 }
 
 fn section(title: &'static str) -> impl IntoElement {

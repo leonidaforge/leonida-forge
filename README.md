@@ -151,6 +151,20 @@ lforge debug world probe "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/
   --content-set 0x1F4A8613
 ```
 
+The sidebar also selects sets by hand for the loaded area. Its **Content sets**
+section groups the area's decoded maps by the set name they carry and offers
+**Include set** or **Exclude set** on each. A set that several maps carry is one
+control, because the stored name is all those maps share; the row states how
+many maps and entities it covers and names them. **Base preview** clears the
+selection and **All content** composes every decoded map. Sets are independent:
+nothing in the data makes two of them exclusive. The pending selection is shown
+under the buttons, is kept across **Retry**, and applies on the next **Load
+Area**, which evaluates it before any asset work. A hash is shown when no name
+table resolves the map, and a label two maps share gains the map's archive and
+row identity. The section lists only the sets the loaded area presents, so it is
+a manual inspection of that area and not a browser for every set in the
+installation.
+
 The entity-set arrays some interior maps declare are parsed but not composed:
 a set holds `CEntityDef` records the map stores outside its `entities` array,
 every member resolves to a placement, and the activation and add-or-replace
