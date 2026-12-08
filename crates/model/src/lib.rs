@@ -938,6 +938,70 @@ pub fn dictionary_info(system: &[u8], graphics: &[u8]) -> Option<DictionaryInfo>
     })
 }
 
+/// Why a member key does not select exactly one dictionary member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberKeyError {
+    /// No member stores the key.
+    Absent,
+    /// More than one member stores the key. The entries are member positions.
+    Ambiguous(Vec<usize>),
+    /// The member that stores the key does not reference a drawable.
+    NotADrawable {
+        index: usize,
+        state: DictionaryMemberState,
+    },
+}
+
+impl MemberKeyError {
+    pub fn text(&self) -> String {
+        match self {
+            Self::Absent => "the dictionary stores no member with this key".to_string(),
+            Self::Ambiguous(indices) => format!(
+                "the dictionary stores this key in {} members ({indices:?})",
+                indices.len()
+            ),
+            Self::NotADrawable { index, state } => {
+                format!("member {index} stores this key but is {}", state.name())
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for MemberKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+/// Selects the member whose stored key equals `key`.
+///
+/// The key table is the authority for membership, so selection is a lookup in
+/// it and nothing else: a member is never chosen by position, by the order of
+/// the value array or by a name resemblance. An absent key and a key stored
+/// by more than one member both fail, because neither identifies one member.
+pub fn select_member(info: &DictionaryInfo, key: u32) -> Result<DictionaryMember, MemberKeyError> {
+    let indices: Vec<usize> = info
+        .members
+        .iter()
+        .filter(|member| member.hash == key)
+        .map(|member| member.index)
+        .collect();
+    let index = match indices.as_slice() {
+        [] => return Err(MemberKeyError::Absent),
+        [only] => *only,
+        many => return Err(MemberKeyError::Ambiguous(many.to_vec())),
+    };
+    let member = info
+        .members
+        .iter()
+        .find(|member| member.index == index)
+        .expect("the selected member exists");
+    match member.state {
+        DictionaryMemberState::Drawable if member.drawable.is_some() => Ok(member.clone()),
+        state => Err(MemberKeyError::NotADrawable { index, state }),
+    }
+}
+
 /// One decoded dictionary member.
 #[derive(Debug, Clone)]
 pub struct DecodedDictionaryMember {

@@ -1,6 +1,104 @@
 use super::*;
 use lforge_rage9::dictionary::SlotState;
 
+fn member(index: usize, hash: u32, state: DictionaryMemberState) -> DictionaryMember {
+    DictionaryMember {
+        index,
+        hash,
+        drawable: (state == DictionaryMemberState::Drawable).then_some(0x1000 + index * 0x20),
+        name: None,
+        name_hash: None,
+        hash_matches_name: None,
+        state,
+    }
+}
+
+fn info(members: Vec<DictionaryMember>) -> DictionaryInfo {
+    DictionaryInfo {
+        page_map: 0,
+        word_10: 0,
+        word_18: 0,
+        count: members.len() as u16,
+        capacity: members.len() as u16,
+        empty: members.is_empty(),
+        hash_sorted: true,
+        members,
+        issues: Vec::new(),
+    }
+}
+
+#[test]
+fn a_member_key_selects_the_member_that_stores_it() {
+    let dictionary = info(vec![
+        member(0, 0xAAAA_AAAA, DictionaryMemberState::Drawable),
+        member(1, 0xCCCC_CCCC, DictionaryMemberState::Drawable),
+        member(2, 0xEEEE_EEEE, DictionaryMemberState::Drawable),
+    ]);
+    let selected = select_member(&dictionary, 0xCCCC_CCCC).expect("a stored key selects");
+    assert_eq!(selected.index, 1);
+    assert_eq!(selected.hash, 0xCCCC_CCCC);
+    // The first member is not a fallback for another key.
+    let first = select_member(&dictionary, 0xAAAA_AAAA).expect("the first key selects");
+    assert_eq!(first.index, 0);
+}
+
+#[test]
+fn an_absent_member_key_is_not_resolved_by_position() {
+    let dictionary = info(vec![member(
+        0,
+        0xAAAA_AAAA,
+        DictionaryMemberState::Drawable,
+    )]);
+    assert_eq!(
+        select_member(&dictionary, 0x1234_5678),
+        Err(MemberKeyError::Absent)
+    );
+    assert_eq!(
+        select_member(&info(Vec::new()), 0x1234_5678),
+        Err(MemberKeyError::Absent)
+    );
+}
+
+#[test]
+fn a_key_two_members_store_is_ambiguous() {
+    let dictionary = info(vec![
+        member(0, 0xAAAA_AAAA, DictionaryMemberState::Drawable),
+        member(1, 0xAAAA_AAAA, DictionaryMemberState::Drawable),
+    ]);
+    assert_eq!(
+        select_member(&dictionary, 0xAAAA_AAAA),
+        Err(MemberKeyError::Ambiguous(vec![0, 1]))
+    );
+}
+
+#[test]
+fn a_key_that_belongs_to_a_non_drawable_member_is_reported() {
+    for state in [
+        DictionaryMemberState::Null,
+        DictionaryMemberState::NotAPointer,
+        DictionaryMemberState::NotADrawable,
+    ] {
+        let dictionary = info(vec![member(3, 0xAAAA_AAAA, state)]);
+        assert_eq!(
+            select_member(&dictionary, 0xAAAA_AAAA),
+            Err(MemberKeyError::NotADrawable { index: 3, state })
+        );
+    }
+}
+
+#[test]
+fn a_drawable_state_without_a_drawable_pointer_is_not_selected() {
+    let mut broken = member(0, 0xAAAA_AAAA, DictionaryMemberState::Drawable);
+    broken.drawable = None;
+    assert_eq!(
+        select_member(&info(vec![broken]), 0xAAAA_AAAA),
+        Err(MemberKeyError::NotADrawable {
+            index: 0,
+            state: DictionaryMemberState::Drawable
+        })
+    );
+}
+
 #[test]
 fn a_member_name_hash_covers_the_name_without_its_final_extension() {
     let joaat = lforge_rage9::rpf::names::joaat;

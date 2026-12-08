@@ -16,7 +16,7 @@ const DEFAULT_TERRAIN_SCOPE: &str =
 const DEFAULT_CENTER: [f32; 3] = [1890.0, 1160.0, 4.8];
 const DEFAULT_PLACEMENT_RADIUS: f32 = 8.0;
 const DEFAULT_TERRAIN_RADIUS: f32 = 80.0;
-const DEFAULT_MAP_BUDGET: usize = 2_048;
+const DEFAULT_MAP_BUDGET: usize = 6_144;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorldViewerConfig {
@@ -26,8 +26,8 @@ pub(crate) struct WorldViewerConfig {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AreaOverride {
-    placement_scope: Option<String>,
-    terrain_scope: Option<String>,
+    placement_scopes: Option<Vec<String>>,
+    terrain_scopes: Option<Vec<String>>,
     center: Option<[f32; 3]>,
     placement_radius: Option<f32>,
     terrain_radius: Option<f32>,
@@ -37,11 +37,17 @@ pub(crate) struct AreaOverride {
 
 impl AreaOverride {
     fn apply(&self, mut area: AreaConfig, root: Option<&Path>) -> AreaConfig {
-        if let Some(scope) = &self.placement_scope {
-            area.placement_scope = expand_scope(root, scope);
+        if let Some(scopes) = &self.placement_scopes {
+            area.placement_scopes = scopes
+                .iter()
+                .map(|scope| expand_scope(root, scope))
+                .collect();
         }
-        if let Some(scope) = &self.terrain_scope {
-            area.terrain_scope = expand_scope(root, scope);
+        if let Some(scopes) = &self.terrain_scopes {
+            area.terrain_scopes = scopes
+                .iter()
+                .map(|scope| expand_scope(root, scope))
+                .collect();
         }
         if let Some(center) = self.center {
             area.center = center;
@@ -109,16 +115,20 @@ impl ConfigSource {
                     ))
                 }
                 "--placement-scope" => {
-                    area.placement_scope = Some(
-                        args.next()
-                            .ok_or("--placement-scope needs a metadata scope")?,
-                    )
+                    let value = args
+                        .next()
+                        .ok_or("--placement-scope needs a metadata scope")?;
+                    area.placement_scopes
+                        .get_or_insert_with(Vec::new)
+                        .extend(parse_scopes(&value));
                 }
                 "--terrain-scope" => {
-                    area.terrain_scope = Some(
-                        args.next()
-                            .ok_or("--terrain-scope needs a metadata scope, or an empty string")?,
-                    )
+                    let value = args
+                        .next()
+                        .ok_or("--terrain-scope needs a metadata scope, or an empty string")?;
+                    area.terrain_scopes
+                        .get_or_insert_with(Vec::new)
+                        .extend(parse_scopes(&value));
                 }
                 "--center" => {
                     let value = args.next().ok_or("--center needs x,y,z")?;
@@ -202,8 +212,11 @@ fn default_settings_path() -> Option<PathBuf> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AreaConfig {
-    pub placement_scope: String,
-    pub terrain_scope: String,
+    /// Every placement metadata archive the area spans. One archive holds the
+    /// maps of one cell, so a bounded area that crosses a cell boundary names
+    /// one scope per cell.
+    pub placement_scopes: Vec<String>,
+    pub terrain_scopes: Vec<String>,
     pub center: [f32; 3],
     pub placement_radius: f32,
     pub terrain_radius: f32,
@@ -218,8 +231,8 @@ impl AreaConfig {
             None => String::new(),
         };
         Self {
-            placement_scope: scope(DEFAULT_PLACEMENT_SCOPE),
-            terrain_scope: scope(DEFAULT_TERRAIN_SCOPE),
+            placement_scopes: vec![scope(DEFAULT_PLACEMENT_SCOPE)],
+            terrain_scopes: vec![scope(DEFAULT_TERRAIN_SCOPE)],
             center: DEFAULT_CENTER,
             placement_radius: DEFAULT_PLACEMENT_RADIUS,
             terrain_radius: DEFAULT_TERRAIN_RADIUS,
@@ -229,7 +242,11 @@ impl AreaConfig {
     }
 
     pub(crate) fn validated(self) -> Result<Self, String> {
-        if self.placement_scope.trim().is_empty() {
+        if !self
+            .placement_scopes
+            .iter()
+            .any(|scope| !scope.trim().is_empty())
+        {
             return Err("A placement metadata scope is required.".into());
         }
         if !self.center.iter().all(|value| value.is_finite()) {
@@ -304,18 +321,18 @@ impl AreaConfig {
                 ..SceneFilter::default()
             },
         };
-        let mut probes = vec![probe(
-            self.placement_scope.clone(),
-            self.placement_radius,
-            None,
-        )];
-        if !self.terrain_scope.trim().is_empty() {
-            probes.push(probe(
-                self.terrain_scope.clone(),
-                self.terrain_radius,
-                Some(true),
-            ));
-        }
+        let mut probes: Vec<SceneProbe> = self
+            .placement_scopes
+            .iter()
+            .filter(|scope| !scope.trim().is_empty())
+            .map(|scope| probe(scope.clone(), self.placement_radius, None))
+            .collect();
+        probes.extend(
+            self.terrain_scopes
+                .iter()
+                .filter(|scope| !scope.trim().is_empty())
+                .map(|scope| probe(scope.clone(), self.terrain_radius, Some(true))),
+        );
         Ok(WorldSceneRequest {
             probes,
             archive_root,
@@ -378,6 +395,24 @@ pub(crate) fn content_selection(
         ("sets", true) => Err("--content sets needs at least one --content-set".into()),
         _ => Err("--content needs streamed, all or sets".into()),
     }
+}
+
+/// Splits a scope field into the metadata archives it names.
+///
+/// One archive holds the maps of one cell, so a bounded area that crosses a
+/// cell boundary names one scope per cell. Both the comma and the newline
+/// separate entries, so a long list stays readable in the field.
+pub(crate) fn parse_scopes(text: &str) -> Vec<String> {
+    text.split([',', '\n', '\r'])
+        .map(str::trim)
+        .filter(|scope| !scope.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The text a scope field shows for a scope list.
+pub(crate) fn format_scopes(scopes: &[String]) -> String {
+    scopes.join(", ")
 }
 
 pub(crate) fn parse_coordinate(text: &str) -> Result<[f32; 3], String> {
@@ -445,8 +480,8 @@ mod tests {
     #[test]
     fn default_area_has_no_model_or_tile_selection() {
         let area = AreaConfig::for_game_root(Some(Path::new(r"C:\games\GTA VI")));
-        assert!(area.placement_scope.contains("sb1_metadata.rpf"));
-        assert!(area.terrain_scope.contains("n01_e01_n04_e04_metadata.rpf"));
+        assert!(area.placement_scopes[0].contains("sb1_metadata.rpf"));
+        assert!(area.terrain_scopes[0].contains("n01_e01_n04_e04_metadata.rpf"));
         assert_eq!(area.center, DEFAULT_CENTER);
     }
 
@@ -459,7 +494,7 @@ mod tests {
         assert!(request.probes[0].filter.tiers.is_empty());
         assert_eq!(request.probes[0].filter.terrain, None);
         assert_eq!(request.probes[0].request.limits.max_archives, 4_096);
-        assert_eq!(request.probes[0].request.limits.max_maps, 2_048);
+        // The default budget covers a whole native city scope; the largest\n        // single built-up scope holds 5,761 placement maps.\n        assert_eq!(request.probes[0].request.limits.max_maps, 6_144);
         assert_eq!(request.probes[1].filter.tiers, vec![MapTier::Hd]);
         assert_eq!(request.probes[1].filter.terrain, Some(true));
         assert!(request.texture_root.is_none());
@@ -469,10 +504,45 @@ mod tests {
         );
 
         let mut without_terrain = area;
-        without_terrain.terrain_scope.clear();
+        without_terrain.terrain_scopes.clear();
         let request = without_terrain.build_request(&host, true).unwrap();
         assert_eq!(request.probes.len(), 1);
         assert_eq!(request.texture_root, host.game_root.clone());
+    }
+
+    #[test]
+    fn every_named_scope_becomes_one_probe() {
+        let (_temp, host) = temporary_game();
+        let mut area = AreaConfig::for_game_root(host.game_root.as_deref());
+        area.placement_scopes
+            .push("levels/next/cell_metadata.rpf".into());
+        area.terrain_scopes
+            .push("levels/next/terrain_metadata.rpf".into());
+        let request = area.build_request(&host, false).unwrap();
+        assert_eq!(request.probes.len(), 4);
+        assert_eq!(
+            request.probes[0].request.archive.to_string_lossy(),
+            area.placement_scopes[0]
+        );
+        assert_eq!(
+            request.probes[1].request.archive.to_string_lossy(),
+            area.placement_scopes[1]
+        );
+        assert_eq!(request.probes[1].filter.terrain, None);
+        assert_eq!(request.probes[1].request.radius, area.placement_radius);
+        assert_eq!(
+            request.probes[2].request.archive.to_string_lossy(),
+            area.terrain_scopes[0]
+        );
+        assert_eq!(
+            request.probes[3].request.archive.to_string_lossy(),
+            area.terrain_scopes[1]
+        );
+        assert_eq!(request.probes[3].filter.terrain, Some(true));
+        assert_eq!(request.probes[3].request.radius, area.terrain_radius);
+        // An empty scope entry is not a probe.
+        area.placement_scopes.push("  ".into());
+        assert_eq!(area.build_request(&host, false).unwrap().probes.len(), 4);
     }
 
     #[test]
@@ -499,7 +569,7 @@ mod tests {
     fn the_map_budget_override_reaches_the_probes() {
         let (_temp, host) = temporary_game();
         let mut area = AreaConfig::for_game_root(host.game_root.as_deref());
-        assert_eq!(area.map_budget, 2_048);
+        assert_eq!(area.map_budget, 6_144);
         area.map_budget = 3_200;
         let request = area.build_request(&host, false).unwrap();
         assert_eq!(request.probes[0].request.limits.max_maps, 3_200);
@@ -547,13 +617,13 @@ mod tests {
         .unwrap();
         let area = source.area(&source.current());
         assert_eq!(
-            area.placement_scope,
-            format!(
+            area.placement_scopes,
+            [format!(
                 "{}!levels/custom/metadata.rpf",
                 Path::new("C:/game").join("levels.rpf").display()
-            )
+            )]
         );
-        assert!(area.terrain_scope.is_empty());
+        assert!(area.terrain_scopes.is_empty());
         assert_eq!(area.center, [-1.5, 2.0, 3.25]);
         assert_eq!(area.placement_radius, 200.0);
         assert_eq!(area.terrain_radius, 80.0);
@@ -576,8 +646,8 @@ mod tests {
         assert!(parse_coordinate("1,2").is_err());
         assert!(parse_coordinate("1,NaN,3").is_err());
         let area = AreaConfig {
-            placement_scope: "x!y".into(),
-            terrain_scope: String::new(),
+            placement_scopes: vec!["x!y".into()],
+            terrain_scopes: Vec::new(),
             center: [0.0; 3],
             placement_radius: 0.0,
             terrain_radius: 1.0,
@@ -585,6 +655,29 @@ mod tests {
             content: ContentSelection::Streamed,
         };
         assert!(area.validated().is_err());
+    }
+
+    #[test]
+    fn a_scope_list_is_split_on_commas_and_newlines() {
+        assert_eq!(
+            parse_scopes("a.rpf, b.rpf\nc.rpf"),
+            vec![
+                "a.rpf".to_string(),
+                "b.rpf".to_string(),
+                "c.rpf".to_string()
+            ]
+        );
+        assert_eq!(parse_scopes("  "), Vec::<String>::new());
+        assert_eq!(format_scopes(&parse_scopes("a.rpf,b.rpf")), "a.rpf, b.rpf");
+        let source = ConfigSource::from_args([
+            "--placement-scope".to_string(),
+            "a.rpf,b.rpf".to_string(),
+            "--placement-scope".to_string(),
+            "c.rpf".to_string(),
+        ])
+        .unwrap();
+        let area = source.area(&WorldViewerConfig::default());
+        assert_eq!(area.placement_scopes.len(), 3);
     }
 
     #[test]

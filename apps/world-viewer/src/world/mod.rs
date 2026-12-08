@@ -22,7 +22,7 @@ use lforge_world_runtime::{LoadError, ProbeStatus, WorldScene, load};
 use crate::text_field::TextField;
 use crate::{theme, ui};
 
-use area::{AreaConfig, neutral_scene, parse_coordinate};
+use area::{AreaConfig, format_scopes, neutral_scene, parse_coordinate, parse_scopes};
 pub(crate) use area::{ConfigSource, WorldViewerConfig};
 use camera::{FreeCamera, MoveKey};
 use content::{ManualContent, MapFact, SetChoice};
@@ -109,6 +109,10 @@ struct LoadSummary {
     conditional_maps: usize,
     content_sets: usize,
     excluded_entities: usize,
+    /// Placement maps the probes decoded, and the number their scopes hold.
+    maps_decoded: usize,
+    maps_in_scope: usize,
+    map_budget: usize,
 }
 
 impl LoadSummary {
@@ -118,11 +122,17 @@ impl LoadSummary {
         let mut conditional_maps = 0;
         let mut content_sets = std::collections::BTreeSet::new();
         let mut excluded_entities = 0;
+        let mut maps_decoded = 0;
+        let mut maps_in_scope = 0;
+        let mut map_budget = 0;
         for report in &scene.reports {
             content_mode = report.composition.mode;
             requested_sets = report.composition.requested_sets.clone();
             conditional_maps += report.composition.maps_conditional;
             excluded_entities += report.composition.excluded_entities;
+            maps_decoded += report.composition.maps_decoded;
+            maps_in_scope += report.composition.maps_in_scope;
+            map_budget = map_budget.max(report.composition.map_budget);
             content_sets.extend(report.composition.content_sets.iter().map(|set| set.name));
         }
         Self {
@@ -148,6 +158,9 @@ impl LoadSummary {
             conditional_maps,
             content_sets: content_sets.len(),
             excluded_entities,
+            maps_decoded,
+            maps_in_scope,
+            map_budget,
         }
     }
 }
@@ -218,8 +231,8 @@ impl WorldViewer {
         let default_area = source.area(&config);
         let area = default_area.clone();
         let content = ManualContent::from_selection(&area.content);
-        let placement_scope = text_field(cx, &area.placement_scope);
-        let terrain_scope = text_field(cx, &area.terrain_scope);
+        let placement_scope = text_field(cx, &format_scopes(&area.placement_scopes));
+        let terrain_scope = text_field(cx, &format_scopes(&area.terrain_scopes));
         let area_center = text_field(cx, &format_center(area.center));
         let placement_radius = text_field(cx, &format!("{:.1}", area.placement_radius));
         let terrain_radius = text_field(cx, &format!("{:.1}", area.terrain_radius));
@@ -315,8 +328,8 @@ impl WorldViewer {
             .parse::<f32>()
             .map_err(|_| "Enter a terrain radius.")?;
         AreaConfig {
-            placement_scope: self.placement_scope.read(cx).text().to_string(),
-            terrain_scope: self.terrain_scope.read(cx).text().to_string(),
+            placement_scopes: parse_scopes(self.placement_scope.read(cx).text()),
+            terrain_scopes: parse_scopes(self.terrain_scope.read(cx).text()),
             center: parse_coordinate(self.area_center.read(cx).text())?,
             placement_radius,
             terrain_radius,
@@ -328,10 +341,10 @@ impl WorldViewer {
 
     fn set_area_fields(&self, area: &AreaConfig, cx: &mut Context<Self>) {
         self.placement_scope.update(cx, |field, cx| {
-            field.set_text(area.placement_scope.clone(), cx)
+            field.set_text(format_scopes(&area.placement_scopes), cx)
         });
         self.terrain_scope.update(cx, |field, cx| {
-            field.set_text(area.terrain_scope.clone(), cx)
+            field.set_text(format_scopes(&area.terrain_scopes), cx)
         });
         self.area_center.update(cx, |field, cx| {
             field.set_text(format_center(area.center), cx)
@@ -375,8 +388,8 @@ impl WorldViewer {
 
         // A set inventory describes the maps of one scope. A new scope gives a
         // new inventory, so the old one MUST NOT stand in for it.
-        if area.placement_scope != self.area.placement_scope
-            || area.terrain_scope != self.area.terrain_scope
+        if area.placement_scopes != self.area.placement_scopes
+            || area.terrain_scopes != self.area.terrain_scopes
         {
             self.choices.clear();
         }
@@ -500,13 +513,25 @@ impl WorldViewer {
                     summary.skipped_unresolved
                 );
                 self.detail = Some(format!(
-                    "{} unique assets · {} meshes · {} materials · {} texture slots · {} vertices · {} triangles",
+                    "{} unique assets · {} meshes · {} materials · {} texture slots · {} vertices · {} triangles{}{}",
                     summary.unique_assets,
                     summary.meshes,
                     summary.materials,
                     summary.texture_slots,
                     summary.vertices,
-                    summary.triangles
+                    summary.triangles,
+                    format!(
+                        " · {} of {} maps",
+                        summary.maps_decoded, summary.maps_in_scope
+                    ),
+                    if summary.maps_decoded < summary.maps_in_scope {
+                        format!(
+                            " (map budget {}, the rest of the scope is not loaded)",
+                            summary.map_budget
+                        )
+                    } else {
+                        String::new()
+                    }
                 ));
                 self.phase = Phase::Ready;
                 self.image = None;
@@ -543,9 +568,9 @@ impl WorldViewer {
         }
         self.config = self.source.current();
         let old = self.default_area.clone();
-        let current_placement = self.placement_scope.read(cx).text().to_string();
-        let current_terrain = self.terrain_scope.read(cx).text().to_string();
-        if current_placement == old.placement_scope && current_terrain == old.terrain_scope {
+        let current_placement = parse_scopes(self.placement_scope.read(cx).text());
+        let current_terrain = parse_scopes(self.terrain_scope.read(cx).text());
+        if current_placement == old.placement_scopes && current_terrain == old.terrain_scopes {
             self.default_area = self.source.area(&self.config);
             self.area = self.default_area.clone();
             self.set_area_fields(&self.default_area.clone(), cx);

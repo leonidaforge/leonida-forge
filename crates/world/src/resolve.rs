@@ -57,15 +57,21 @@ impl AssetKind {
     }
 }
 
-/// A resolved asset reference. The dictionary resource and a dictionary member
-/// are distinct values; member selection is not implemented.
+/// A resolved asset reference. For a drawable dictionary the reference names
+/// the dictionary resource and carries the key of the member to select.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetReference {
     pub kind: AssetKind,
     pub hash64: u64,
     pub resource: ResourceId,
     pub name: Option<String>,
-    pub dictionary_member: Option<u32>,
+    /// The dictionary key table entry that selects the member.
+    ///
+    /// A dictionary placement's archetype names one member: the archetype's own
+    /// 32-bit name hash is the key the dictionary stores for it. The key is not
+    /// a position, so it stays meaningful when the dictionary orders its
+    /// members differently, and it is not an archive row hash.
+    pub dictionary_member_key: Option<u32>,
 }
 
 /// Resolves metadata names through the existing built-in indexed table.
@@ -185,7 +191,7 @@ impl AssetIndex {
                     hash64,
                     resource: entry.resource.clone(),
                     name: entry.name.clone(),
-                    dictionary_member: None,
+                    dictionary_member_key: None,
                 })
             }
             many => {
@@ -207,7 +213,7 @@ impl AssetIndex {
                         hash64,
                         resource: chosen.resource.clone(),
                         name: chosen.name.clone(),
-                        dictionary_member: None,
+                        dictionary_member_key: None,
                     })
                 } else {
                     Resolution::Ambiguous(
@@ -312,8 +318,11 @@ fn semantic_eq(left: &ArchetypeDefinition, right: &ArchetypeDefinition) -> bool 
         && left.drawable_dictionary64 == right.drawable_dictionary64
 }
 
-/// Resolves the asset named by an archetype, without selecting a dictionary
-/// member.
+/// Resolves the asset named by an archetype.
+///
+/// A dictionary-backed archetype resolves to its dictionary resource plus the
+/// member key the archetype name implies, so the caller can select one member
+/// instead of treating the dictionary as one drawable.
 pub fn resolve_asset(archetype: &Archetype, assets: &AssetIndex) -> Resolution<AssetReference> {
     let kind = match archetype.asset_type {
         AssetType::Fragment => AssetKind::Fragment,
@@ -328,7 +337,15 @@ pub fn resolve_asset(archetype: &Archetype, assets: &AssetIndex) -> Resolution<A
     let Some(hash64) = archetype.asset_hash64.filter(|value| *value != 0) else {
         return Resolution::Unresolved(UnresolvedReason::NoAsset);
     };
-    assets.resolve(kind, hash64)
+    match assets.resolve(kind, hash64) {
+        Resolution::Resolved(mut asset) => {
+            if kind == AssetKind::DrawableDictionary {
+                asset.dictionary_member_key = Some(archetype.name_hash32);
+            }
+            Resolution::Resolved(asset)
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -478,5 +495,72 @@ mod tests {
         ));
         let result = index.resolve(0x55);
         assert!(matches!(result, Resolution::Ambiguous(candidates) if candidates.len() == 2));
+    }
+
+    fn dictionary_archetype(name_hash32: u32, dictionary64: u64) -> Archetype {
+        let mut archetype = to_archetype(definition(
+            "a.ztyp",
+            0x10,
+            name_hash32,
+            0,
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        archetype.asset_type = AssetType::DrawableDictionary;
+        archetype.asset_hash64 = Some(dictionary64);
+        archetype.dictionary_hash64 = Some(dictionary64);
+        archetype
+    }
+
+    #[test]
+    fn a_dictionary_archetype_resolves_to_its_own_member_key() {
+        let mut index = AssetIndex::default();
+        index.insert(asset("bridge.zdd", 0xD1C7, 4));
+        let archetype = dictionary_archetype(0xECBE_7F60, 0xD1C7);
+        let asset = resolve_asset(&archetype, &index)
+            .as_resolved()
+            .cloned()
+            .expect("the dictionary asset resolves");
+        assert_eq!(asset.kind, AssetKind::DrawableDictionary);
+        // The member key is the archetype's name hash, not the dictionary hash
+        // and not a position.
+        assert_eq!(asset.dictionary_member_key, Some(0xECBE_7F60));
+        assert_eq!(asset.hash64, 0xD1C7);
+    }
+
+    #[test]
+    fn two_archetypes_of_one_dictionary_select_different_members() {
+        let mut index = AssetIndex::default();
+        index.insert(asset("children.zdd", 0x5EED, 4));
+        let first = resolve_asset(&dictionary_archetype(0x89F3_67D1, 0x5EED), &index)
+            .as_resolved()
+            .cloned()
+            .expect("first member");
+        let second = resolve_asset(&dictionary_archetype(0xA825_B289, 0x5EED), &index)
+            .as_resolved()
+            .cloned()
+            .expect("second member");
+        assert_eq!(first.resource.identity(), second.resource.identity());
+        assert_ne!(first.dictionary_member_key, second.dictionary_member_key);
+    }
+
+    #[test]
+    fn a_drawable_archetype_carries_no_member_key() {
+        let mut index = AssetIndex::default();
+        index.insert(asset("prop.zdr", 0x1234, 2));
+        let mut archetype = to_archetype(definition(
+            "a.ztyp",
+            0x10,
+            0x99,
+            0,
+            [0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        archetype.asset_type = AssetType::Drawable;
+        archetype.asset_hash64 = Some(0x1234);
+        let asset = resolve_asset(&archetype, &index)
+            .as_resolved()
+            .cloned()
+            .expect("the drawable resolves");
+        assert_eq!(asset.kind, AssetKind::Drawable);
+        assert_eq!(asset.dictionary_member_key, None);
     }
 }

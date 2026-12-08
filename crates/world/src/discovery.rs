@@ -155,6 +155,9 @@ pub struct DiscoveryDiagnostics {
     pub archives_opened: usize,
     pub rows_visited: usize,
     pub maps_decoded: usize,
+    /// Placement maps the scope holds, whether or not the map budget let them
+    /// be decoded. A budget smaller than this count truncates the scope.
+    pub maps_in_scope: usize,
     pub map_failures: Vec<String>,
     pub placement_failures: Vec<String>,
     pub support_failures: Vec<String>,
@@ -285,6 +288,7 @@ pub fn discover_with_cancel(
         .filter(|entry| entry.type_id == Some(73))
         .collect();
     map_entries.sort_by_key(|entry| entry.row);
+    diagnostics.maps_in_scope = map_entries.len();
     for entry in map_entries {
         if cancel.load(Ordering::Relaxed) {
             return Err(ProbeError::Cancelled);

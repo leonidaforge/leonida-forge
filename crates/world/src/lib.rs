@@ -135,7 +135,6 @@ pub enum UnsupportedReason {
     NonFiniteTransform,
     ParentHierarchyNotApplied,
     GrassInstances,
-    DictionaryMemberSelection,
 }
 
 impl UnsupportedReason {
@@ -148,7 +147,6 @@ impl UnsupportedReason {
             Self::NonFiniteTransform => "the stored transform has a non-finite component",
             Self::ParentHierarchyNotApplied => "parent hierarchy is present but not applied",
             Self::GrassInstances => "grass instance quantization is not decoded",
-            Self::DictionaryMemberSelection => "dictionary member selection is not implemented",
         }
     }
 }

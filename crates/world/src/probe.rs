@@ -246,6 +246,10 @@ pub struct CompositionReport {
     /// `streamed`, `all` or `sets`.
     pub mode: &'static str,
     pub requested_sets: Vec<u32>,
+    /// Placement maps the scope archive holds.
+    pub maps_in_scope: usize,
+    /// The map budget the request allowed.
+    pub map_budget: usize,
     pub maps_decoded: usize,
     pub maps_streamed: usize,
     pub maps_conditional: usize,
@@ -542,6 +546,8 @@ pub fn probe_with_cancel(
     let mut composition = CompositionReport {
         mode: request.content.name(),
         requested_sets: request.content.requested_sets().to_vec(),
+        maps_in_scope: catalog.diagnostics.maps_in_scope,
+        map_budget: request.limits.max_maps,
         maps_decoded: catalog.maps.len(),
         ..CompositionReport::default()
     };
@@ -1242,7 +1248,10 @@ impl Serialize for AssetReference {
         state.serialize_field("hash64", &format!("0x{:016X}", self.hash64))?;
         state.serialize_field("resource", &self.resource)?;
         state.serialize_field("name", &self.name)?;
-        state.serialize_field("dictionary_member", &self.dictionary_member)?;
+        state.serialize_field(
+            "dictionary_member_key",
+            &self.dictionary_member_key.map(|key| format!("0x{key:08X}")),
+        )?;
         state.end()
     }
 }

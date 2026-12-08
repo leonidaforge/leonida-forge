@@ -131,6 +131,24 @@ terrain probe. `--textures` starts in textured mode; the sidebar toggles it
 later. `--placement-radius` and `--terrain-radius` must both be positive even
 when terrain is disabled.
 
+A metadata archive holds the maps of one cell or cell group, so an area that
+crosses such a boundary needs the neighbouring archives. Both scope fields and
+both flags take a comma-separated list: each placement scope becomes one
+placement probe at the placement radius, each terrain scope one HD-terrain
+probe at the terrain radius, and a placement a second scope offers again is
+contributed once.
+
+```sh
+cargo run -p lforge-world-viewer --bin leonida-forge-world-viewer -- \
+  --game-root "$GTA6_ROOT" \
+  --executable "$GTA6_ROOT/game.exe" \
+  --placement-scope "levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
+  --terrain-scope "levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04_metadata.rpf,levels/americas/map/terrain/n01_e05_n04_e08/n01_e05_n04_e08_metadata.rpf" \
+  --center "2040,1160,4.8" \
+  --placement-radius 200 \
+  --terrain-radius 200
+```
+
 Placement maps are composed by their native content-set name. A map that stores
 a non-zero content-set name is conditional content: it belongs to one named
 variant such as a clean or damaged bridge, and the variant a running game has
@@ -142,8 +160,10 @@ in the requested radius were excluded.
 of all variants rather than a game state. `--content-set <hash>` (repeatable)
 adds the maps of one named set to the streamed base; a second set can be
 compared by loading it separately. `--map-budget <n>` raises the decoded-map
-cap when a variant sits past the default 2,048 maps of a large metadata
-archive. The same typed input is available on the CLI:
+cap. The default of 6,144 covers the largest single city scope of the sampled
+installation; the detail line reports how many maps of a scope were decoded, and
+says so when the budget stopped short of the rest. The same typed input is
+available on the CLI:
 
 ```sh
 lforge debug world probe "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \

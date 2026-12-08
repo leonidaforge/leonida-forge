@@ -217,11 +217,21 @@ pub struct SceneCounts {
     pub selected: usize,
     pub placed: usize,
     pub skipped_unresolved: usize,
+    /// Dictionary placements whose dictionary was readable but did not yield
+    /// the one member the archetype names. The reason names the member key.
     pub skipped_dictionary: usize,
     /// Placements whose asset was missing, unreadable or unsupported. The
     /// rest of the area still loads and the reason is in the diagnostics.
     pub skipped_asset: usize,
+    /// Decoded assets: a drawable, a fragment or one dictionary member. Two
+    /// members of one dictionary count as two assets.
     pub unique_assets: usize,
+    /// Resource payloads read from the archive. Every member of a dictionary
+    /// shares one payload.
+    pub unique_payloads: usize,
+    /// Placements a later probe offered again. Two scopes can name the same
+    /// map, and the placement is contributed once.
+    pub duplicate_placements: usize,
     pub cache_hits: usize,
     pub terrain_instances: usize,
     pub scene_meshes: u64,
@@ -1010,7 +1020,9 @@ fn load_inner(
 
     let mut reports = Vec::with_capacity(request.probes.len());
     let mut scene = Scene::default();
-    let mut cache: HashMap<AssetCacheKey, Arc<DecodedAsset>> = HashMap::new();
+    let mut assets: HashMap<AssetCacheKey, Arc<DecodedAsset>> = HashMap::new();
+    let mut payloads: HashMap<PayloadKey, Arc<Payload>> = HashMap::new();
+    let mut contributed: HashSet<(String, u32)> = HashSet::new();
     let mut counts = SceneCounts::default();
     let mut diagnostics = Vec::new();
     let archive_root_identity = request
@@ -1042,6 +1054,13 @@ fn load_inner(
             if !scene_probe.filter.includes(placement) {
                 continue;
             }
+            // Scopes can overlap, so a placement is contributed once. Its
+            // identity is the map resource and the entity index inside it: two
+            // coincident entities of one map are two placements.
+            if !first_sighting(&mut contributed, placement) {
+                counts.duplicate_placements = counts.duplicate_placements.saturating_add(1);
+                continue;
+            }
             counts.selected = counts.selected.saturating_add(1);
             if placement.map.path.display().contains("terrain") {
                 counts.terrain_instances = counts.terrain_instances.saturating_add(1);
@@ -1052,7 +1071,8 @@ fn load_inner(
                 cancel,
                 &budget,
                 &mut scene,
-                &mut cache,
+                &mut assets,
+                &mut payloads,
                 &mut counts,
                 &mut diagnostics,
                 placement,
@@ -1087,7 +1107,8 @@ fn load_inner(
             "no resolved placement produced geometry".into(),
         ));
     }
-    counts.unique_assets = cache.len();
+    counts.unique_assets = assets.len();
+    counts.unique_payloads = payloads.len();
     diagnostics.extend(
         scene
             .validate()
@@ -1115,7 +1136,7 @@ fn load_inner(
         texture_bytes,
         decoded_bytes,
         cache_hits: counts.cache_hits,
-        unique_assets: counts.unique_assets,
+        unique_assets: counts.unique_payloads,
     };
 
     Ok(WorldScene {
@@ -1133,6 +1154,9 @@ struct AssetCacheKey {
     build: String,
     identity: String,
     kind: &'static str,
+    /// The dictionary member a placement selects. Two members of one
+    /// dictionary differ only here, so they never share a decoded asset.
+    member: Option<u32>,
     max_asset_bytes: u64,
 }
 
@@ -1150,9 +1174,122 @@ impl AssetCacheKey {
                 resource.type_id
             ),
             kind: asset.kind.name(),
+            member: asset.dictionary_member_key,
             max_asset_bytes,
         }
     }
+}
+
+/// One readable resource payload. Several placements can name the same
+/// payload: every member of a drawable dictionary lives in one, and repeated
+/// placements of one drawable resolve to one.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct PayloadKey {
+    build: String,
+    identity: String,
+    max_asset_bytes: u64,
+}
+
+impl PayloadKey {
+    fn new(build: &str, resource: &lforge_world::ResourceId, max_asset_bytes: u64) -> Self {
+        Self {
+            build: build.to_string(),
+            identity: format!(
+                "{}|row:{}|key32:{:?}|key64:{:?}|type:{:?}",
+                resource.path.identity(),
+                resource.row,
+                resource.key32,
+                resource.key64,
+                resource.type_id
+            ),
+            max_asset_bytes,
+        }
+    }
+}
+
+/// A payload whose system and graphics boundary has been resolved once.
+struct Payload {
+    bytes: Vec<u8>,
+    system_len: usize,
+}
+
+impl Payload {
+    fn new(content: AssetContent) -> Result<Self, String> {
+        let system_len = resource_system_len(&content.bytes, content.split.as_ref())?;
+        Ok(Self {
+            bytes: content.bytes,
+            system_len,
+        })
+    }
+
+    fn system(&self) -> &[u8] {
+        &self.bytes[..self.system_len]
+    }
+
+    fn graphics(&self) -> &[u8] {
+        &self.bytes[self.system_len..]
+    }
+}
+
+/// Why a payload did not produce a scene.
+enum DecodeFailure {
+    /// The resource itself is not a decodable asset of the named kind.
+    Asset(String),
+    /// The dictionary is readable but does not yield the selected member.
+    DictionaryMember(String),
+}
+
+fn decode_asset(
+    asset: &lforge_world::AssetReference,
+    payload: &Payload,
+    provider: &dyn TextureProvider,
+) -> Result<Scene, DecodeFailure> {
+    let system = payload.system();
+    let graphics = payload.graphics();
+    match asset.kind {
+        AssetKind::Fragment => model::decode_fragment(system, graphics, provider)
+            .map(|decoded| decoded.scene)
+            .map_err(|error| DecodeFailure::Asset(error.to_string())),
+        AssetKind::Drawable => model::decode(system, graphics, provider)
+            .map(|decoded| decoded.scene)
+            .map_err(|error| DecodeFailure::Asset(error.to_string())),
+        AssetKind::DrawableDictionary => {
+            decode_dictionary_member(asset, system, graphics, provider)
+        }
+    }
+}
+
+/// Decodes the one dictionary member a dictionary placement names.
+///
+/// The member is selected by the key the dictionary's own key table stores,
+/// which the archetype name supplies. Nothing here falls back to the first
+/// member, a name resemblance or the dictionary as a whole: a key the table
+/// does not resolve to exactly one drawable member is a reported failure.
+fn decode_dictionary_member(
+    asset: &lforge_world::AssetReference,
+    system: &[u8],
+    graphics: &[u8],
+    provider: &dyn TextureProvider,
+) -> Result<Scene, DecodeFailure> {
+    let Some(key) = asset.dictionary_member_key else {
+        return Err(DecodeFailure::DictionaryMember(
+            "the archetype named no dictionary member key".into(),
+        ));
+    };
+    let info = model::dictionary_info(system, graphics)
+        .ok_or_else(|| DecodeFailure::Asset("the resource is not a drawable dictionary".into()))?;
+    let member = model::select_member(&info, key).map_err(|error| {
+        DecodeFailure::DictionaryMember(format!("member key 0x{key:08X}: {error}"))
+    })?;
+    model::decode_dictionary_member(system, graphics, member.index, provider)
+        .map(|decoded| decoded.scene)
+        .map_err(|error| {
+            DecodeFailure::DictionaryMember(format!(
+                "member key 0x{key:08X} (position {}, {}): {error}",
+                member.index,
+                member.name.as_deref().unwrap_or("unnamed")
+            ))
+        })
 }
 
 struct DecodedAsset {
@@ -1242,7 +1379,8 @@ fn append_placement(
     cancel: &AtomicBool,
     budget: &DecodeBudget,
     scene: &mut Scene,
-    cache: &mut HashMap<AssetCacheKey, Arc<DecodedAsset>>,
+    assets: &mut HashMap<AssetCacheKey, Arc<DecodedAsset>>,
+    payloads: &mut HashMap<PayloadKey, Arc<Payload>>,
     counts: &mut SceneCounts,
     diagnostics: &mut Vec<String>,
     placement: &Placement,
@@ -1274,53 +1412,73 @@ fn append_placement(
         ));
         return Ok(PlacementOutcome::Reported);
     };
-    if asset.kind == AssetKind::DrawableDictionary {
-        counts.skipped_dictionary = counts.skipped_dictionary.saturating_add(1);
-        diagnostics.push(format!(
-            "drawable dictionary {} is resolved but not decoded at runtime",
-            asset.resource.path.display()
-        ));
-        return Ok(PlacementOutcome::Reported);
-    }
 
     let key = AssetCacheKey::new(build, asset, max_asset_bytes);
-    let source = if let Some(source) = cache.get(&key) {
+    let source = if let Some(source) = assets.get(&key) {
         counts.cache_hits = counts.cache_hits.saturating_add(1);
         Arc::clone(source)
     } else {
-        let remaining = budget.remaining();
-        if remaining == 0 {
-            return Err(LoadError::Budget(
-                "no aggregate decoded bytes remain for the next asset".into(),
-            ));
-        }
-        let content = match reader.read_asset(&asset.resource, max_asset_bytes, remaining, cancel) {
-            Ok(content) => content,
-            Err(AssetProblem::Asset(reason)) => {
+        // One resource payload can serve several placements: a drawable
+        // dictionary holds every member in one payload, and neighbouring
+        // placements often share a drawable. The payload is read and its bytes
+        // are charged once; the member decode is charged only in scene counts.
+        let payload_key = PayloadKey::new(build, &asset.resource, max_asset_bytes);
+        let payload = match payloads.get(&payload_key) {
+            Some(payload) => Arc::clone(payload),
+            None => {
+                let remaining = budget.remaining();
+                if remaining == 0 {
+                    return Err(LoadError::Budget(
+                        "no aggregate decoded bytes remain for the next asset".into(),
+                    ));
+                }
+                let content =
+                    match reader.read_asset(&asset.resource, max_asset_bytes, remaining, cancel) {
+                        Ok(content) => content,
+                        Err(AssetProblem::Asset(reason)) => {
+                            return Ok(PlacementOutcome::Skipped(format!(
+                                "{}: {reason}",
+                                asset.resource.path.display()
+                            )));
+                        }
+                        Err(AssetProblem::Fatal(error)) => return Err(error),
+                    };
+                budget
+                    .reserve_asset(content.decoded_bytes)
+                    .map_err(LoadError::Budget)?;
+                let payload = match Payload::new(content) {
+                    Ok(payload) => Arc::new(payload),
+                    Err(reason) => {
+                        return Ok(PlacementOutcome::Skipped(format!(
+                            "{}: {reason}",
+                            asset.resource.path.display()
+                        )));
+                    }
+                };
+                payloads.insert(payload_key, Arc::clone(&payload));
+                payload
+            }
+        };
+        let decoded = match decode_asset(asset, &payload, provider) {
+            Ok(decoded) => decoded,
+            // One unreadable or unsupported asset must not hide the rest of
+            // the area. The placement is reported instead.
+            Err(DecodeFailure::Asset(error)) => {
                 return Ok(PlacementOutcome::Skipped(format!(
-                    "{}: {reason}",
+                    "{}: {error}",
                     asset.resource.path.display()
                 )));
             }
-            Err(AssetProblem::Fatal(error)) => return Err(error),
+            // The dictionary is readable but does not yield the member the
+            // archetype names. The message names the key, never a substitute.
+            Err(DecodeFailure::DictionaryMember(error)) => {
+                counts.skipped_dictionary = counts.skipped_dictionary.saturating_add(1);
+                diagnostics.push(format!("{}: {error}", asset.resource.path.display()));
+                return Ok(PlacementOutcome::Reported);
+            }
         };
-        budget
-            .reserve_asset(content.decoded_bytes)
-            .map_err(LoadError::Budget)?;
-        let decoded =
-            match decode_asset(asset.kind, &content.bytes, content.split.as_ref(), provider) {
-                Ok(decoded) => decoded,
-                // One unreadable or unsupported asset must not hide the rest of
-                // the area. The placement is reported instead.
-                Err(error) => {
-                    return Ok(PlacementOutcome::Skipped(format!(
-                        "{}: {error}",
-                        asset.resource.path.display()
-                    )));
-                }
-            };
         let source = Arc::new(DecodedAsset::new(decoded));
-        cache.insert(key, Arc::clone(&source));
+        assets.insert(key, Arc::clone(&source));
         source
     };
 
@@ -1366,6 +1524,16 @@ fn append_placement(
     counts.scene_materials = materials;
     counts.scene_textures = textures;
     Ok(PlacementOutcome::Placed)
+}
+
+/// Whether this placement has not been contributed yet.
+///
+/// Two scopes can decode the same map, and then they offer the same entities.
+/// Position, archetype and appearance are shared by genuinely distinct
+/// entities, so identity is the native placement: the map resource it belongs
+/// to and its index inside that map.
+fn first_sighting(seen: &mut HashSet<(String, u32)>, placement: &Placement) -> bool {
+    seen.insert((placement.map.path.identity(), placement.index))
 }
 
 fn append_scene(target: &mut Scene, source: &Scene, transform: glam::Mat4) {
@@ -1420,28 +1588,6 @@ fn resource_system_len(
         ));
     }
     Ok(system_len as usize)
-}
-
-fn decode_asset(
-    kind: AssetKind,
-    bytes: &[u8],
-    declared: Option<&access::PageSplit>,
-    provider: &dyn TextureProvider,
-) -> Result<Scene, String> {
-    let system_len = resource_system_len(bytes, declared)?;
-    let system = &bytes[..system_len];
-    let graphics = &bytes[system_len..];
-    match kind {
-        AssetKind::Fragment => model::decode_fragment(system, graphics, provider)
-            .map(|decoded| decoded.scene)
-            .map_err(|error| error.to_string()),
-        AssetKind::Drawable => model::decode(system, graphics, provider)
-            .map(|decoded| decoded.scene)
-            .map_err(|error| error.to_string()),
-        AssetKind::DrawableDictionary => {
-            Err("drawable dictionaries need an explicit member selection".into())
-        }
-    }
 }
 
 /// Why one placement could not contribute to the scene.
@@ -1887,7 +2033,7 @@ mod tests {
             hash64: 4,
             resource: resource.clone(),
             name: None,
-            dictionary_member: None,
+            dictionary_member_key: None,
         };
         let key = AssetCacheKey::new("build-a", &asset, 1024);
         assert_eq!(key, AssetCacheKey::new("build-a", &asset, 1024));
@@ -2008,20 +2154,139 @@ mod tests {
         assert!(problem.contains("longer than"), "{problem}");
     }
 
+    fn reference(kind: AssetKind, member: Option<u32>) -> AssetReference {
+        AssetReference {
+            kind,
+            hash64: 0x1234,
+            resource: lforge_world::ResourceId {
+                path: ResourcePath::root("levels.rpf"),
+                row: 0,
+                key32: None,
+                key64: Some(0x1234),
+                type_id: Some(kind.expected_type()),
+            },
+            name: None,
+            dictionary_member_key: member,
+        }
+    }
+
+    fn payload(bytes: Vec<u8>) -> Payload {
+        Payload::new(AssetContent {
+            bytes,
+            decoded_bytes: 0,
+            split: Some(one_page_split(0x180)),
+        })
+        .expect("the payload splits")
+    }
+
     #[test]
     fn an_unsupported_payload_reports_a_decode_error_rather_than_a_split_error() {
         // Zeroed bytes have a declared split but no drawable root. The failure
         // names the parse, so a caller can skip this placement and keep the
         // rest of the area.
-        let bytes = vec![0u8; 0x400];
         let problem = decode_asset(
-            AssetKind::Drawable,
-            &bytes,
-            Some(&one_page_split(0x180)),
+            &reference(AssetKind::Drawable, None),
+            &payload(vec![0u8; 0x400]),
             &NoTex,
         )
         .expect_err("zeroed bytes hold no drawable");
-        assert!(!problem.contains("no split payload"), "{problem}");
+        match problem {
+            DecodeFailure::Asset(reason) => {
+                assert!(!reason.contains("no split payload"), "{reason}")
+            }
+            DecodeFailure::DictionaryMember(reason) => {
+                panic!("a drawable is not a dictionary member: {reason}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_dictionary_placement_without_a_member_key_is_reported() {
+        let problem = decode_asset(
+            &reference(AssetKind::DrawableDictionary, None),
+            &payload(vec![0u8; 0x400]),
+            &NoTex,
+        )
+        .expect_err("a dictionary placement needs a key");
+        match problem {
+            DecodeFailure::DictionaryMember(reason) => {
+                assert!(reason.contains("member key"), "{reason}")
+            }
+            DecodeFailure::Asset(reason) => panic!("the key is the problem: {reason}"),
+        }
+    }
+
+    #[test]
+    fn a_dictionary_payload_that_is_not_a_dictionary_is_an_asset_problem() {
+        let problem = decode_asset(
+            &reference(AssetKind::DrawableDictionary, Some(0x1234_5678)),
+            &payload(vec![0u8; 0x400]),
+            &NoTex,
+        )
+        .expect_err("zeroed bytes hold no dictionary");
+        match problem {
+            DecodeFailure::Asset(reason) => {
+                assert!(reason.contains("drawable dictionary"), "{reason}")
+            }
+            DecodeFailure::DictionaryMember(reason) => {
+                panic!("the payload is unreadable, not a missing member: {reason}")
+            }
+        }
+    }
+
+    #[test]
+    fn a_payload_split_longer_than_the_payload_is_refused_before_decoding() {
+        let problem = match Payload::new(AssetContent {
+            bytes: vec![0u8; 0x100],
+            decoded_bytes: 0,
+            split: Some(one_page_split(0x180)),
+        }) {
+            Ok(_) => panic!("the declared split is longer than the payload"),
+            Err(problem) => problem,
+        };
+        assert!(problem.contains("longer than"), "{problem}");
+    }
+
+    #[test]
+    fn two_members_of_one_dictionary_do_not_share_a_decoded_asset() {
+        let dictionary = reference(AssetKind::DrawableDictionary, Some(0x89F3_67D1));
+        let sibling = reference(AssetKind::DrawableDictionary, Some(0xA825_B289));
+        let plain = reference(AssetKind::Drawable, None);
+        let key = |asset: &AssetReference| AssetCacheKey::new("build", asset, 1024);
+        assert_ne!(key(&dictionary), key(&sibling));
+        assert_ne!(key(&dictionary), key(&plain));
+        assert_eq!(key(&dictionary), key(&dictionary));
+        // One payload serves both members.
+        let payload_key = |asset: &AssetReference| PayloadKey::new("build", &asset.resource, 1024);
+        assert_eq!(payload_key(&dictionary), payload_key(&sibling));
+    }
+
+    #[test]
+    fn an_overlapping_scope_contributes_no_placement_twice() {
+        let mut seen = HashSet::new();
+        let first = placement(Some("chair"), [1.0, 2.0, 3.0]);
+        let mut second = first.clone();
+        second.position = [1.0, 2.0, 3.0];
+        assert!(first_sighting(&mut seen, &first));
+        // The same map and entity index is the same native placement, even
+        // when a second scope offers it again.
+        assert!(!first_sighting(&mut seen, &second));
+        // Another entity of the same map is a different placement, and so is
+        // the same index of another map.
+        let mut other_index = first.clone();
+        other_index.index = 1;
+        assert!(first_sighting(&mut seen, &other_index));
+        let mut other_map = first.clone();
+        other_map.map.path = other_map
+            .map
+            .path
+            .clone()
+            .push(lforge_core::resource::EntryId::new(
+                None,
+                Some(73),
+                Some("b".into()),
+            ));
+        assert!(first_sighting(&mut seen, &other_map));
     }
 
     #[test]
@@ -2084,8 +2349,10 @@ mod tests {
         // 7,728-byte system page and a 2,336-byte graphics page.
         let loaded = load(&request, &AtomicBool::new(false)).expect("unfiltered cafe area");
         assert_eq!(loaded.counts.selected, 143);
-        assert_eq!(loaded.counts.placed, 142);
-        assert_eq!(loaded.counts.skipped_dictionary, 1);
+        // The area used to skip one dictionary-backed placement. It now selects
+        // that placement's member in `sb_01_water_slod_children.zdd`.
+        assert_eq!(loaded.counts.placed, 143);
+        assert_eq!(loaded.counts.skipped_dictionary, 0);
         assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
         assert!(loaded.counts.scene_materials > 0);
     }
@@ -2381,7 +2648,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GTA6_ROOT and the sampled build"]
-    fn the_lowlands_fixture_keeps_dictionary_placements_explicit() {
+    fn the_lowlands_fixture_places_every_dictionary_member() {
         let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
             eprintln!("GTA6_ROOT is not set; runtime lowlands fixture skipped");
             return;
@@ -2416,19 +2683,35 @@ mod tests {
             scene_limits: SceneLimits::default(),
         };
         let loaded = load(&request, &AtomicBool::new(false)).expect("native lowlands fixture");
+
+        // Every placement in this area is now placed. The area used to skip
+        // twelve dictionary-backed placements; each one selects one member of
+        // its dictionary, and the eight dictionaries that serve them add
+        // 108,040 vertices and 70,269 triangles over the pre-dictionary
+        // baseline of 1,401,281 and 1,241,932.
         assert_eq!(loaded.counts.selected, 119);
-        assert_eq!(loaded.counts.placed, 107);
-        assert_eq!(loaded.counts.skipped_dictionary, 12);
-        assert_eq!(loaded.counts.unique_assets, 69);
+        assert_eq!(loaded.counts.placed, 119);
+        assert_eq!(loaded.counts.skipped_dictionary, 0);
+        assert_eq!(loaded.counts.skipped_asset, 0);
+        assert_eq!(loaded.counts.unique_assets, 81);
+        assert_eq!(loaded.counts.unique_payloads, 77);
         assert_eq!(loaded.counts.cache_hits, 38);
-        assert_eq!(loaded.counts.scene_vertices, 1_401_281);
-        assert_eq!(loaded.counts.scene_triangles, 1_241_932);
-        assert!(
-            loaded
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.contains("drawable dictionary"))
-        );
+        assert_eq!(loaded.counts.scene_vertices, 1_509_321);
+        assert_eq!(loaded.counts.scene_triangles, 1_312_201);
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        // The twelve anchors carry a member key, and the keys are the
+        // archetype names: two placements of one dictionary select different
+        // members, so the keys cannot be interchangeable.
+        let keys: Vec<u32> = loaded.reports[0]
+            .placements
+            .iter()
+            .filter_map(|placement| placement.asset.as_resolved())
+            .filter(|asset| asset.kind == AssetKind::DrawableDictionary)
+            .filter_map(|asset| asset.dictionary_member_key)
+            .collect();
+        assert_eq!(keys.len(), 12);
+        let unique: std::collections::BTreeSet<u32> = keys.iter().copied().collect();
+        assert_eq!(unique.len(), 12, "{keys:08X?}");
     }
 
     /// The same lowlands selection with texture resolution enabled. It is a
@@ -2488,6 +2771,66 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_complete_cafe_scope_includes_maps_that_reach_beyond_the_area() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; complete cafe scope fixture skipped");
+            return;
+        };
+        let mut request = unfiltered_cafe_request(&root);
+        request.probes.truncate(1);
+        request.probes[0].request.limits.max_maps = 6_144;
+        let loaded = load(&request, &AtomicBool::new(false)).expect("complete cafe scope");
+        let composition = &loaded.reports[0].composition;
+        eprintln!(
+            "scope: {} maps in scope, {} decoded, {} selected placements, {} placed",
+            composition.maps_in_scope,
+            composition.maps_decoded,
+            loaded.counts.selected,
+            loaded.counts.placed
+        );
+        // The scope holds 3,351 placement maps, so the 2,048-map baseline of
+        // the older fixture was a truncated scope rather than a complete one.
+        assert_eq!(composition.maps_in_scope, 3_351);
+        assert_eq!(composition.maps_decoded, 3_351);
+        assert_eq!(loaded.counts.selected, loaded.counts.placed);
+        assert!(loaded.counts.skipped_dictionary == 0);
+        assert!(loaded.counts.skipped_asset == 0, "{:?}", loaded.diagnostics);
+
+        // Selection is by entity position, so a map contributes even when its
+        // own bounds reach far beyond the requested area.
+        let bounds: HashMap<String, lforge_world::Bounds> = loaded.reports[0]
+            .maps
+            .iter()
+            .map(|map| (map.resource.path.identity(), map.bounds))
+            .collect();
+        let centre = request.probes[0].request.at;
+        let radius = request.probes[0].request.radius;
+        let mut from_wide_maps = 0;
+        let mut widest = 0.0f32;
+        for placement in &loaded.reports[0].placements {
+            let Some(map) = bounds.get(&placement.map.path.identity()) else {
+                continue;
+            };
+            let reach = (0..3)
+                .map(|axis| {
+                    (map.min[axis] - centre[axis])
+                        .abs()
+                        .max((map.max[axis] - centre[axis]).abs())
+                })
+                .fold(0.0f32, f32::max);
+            if reach > radius * 2.0 {
+                from_wide_maps += 1;
+                widest = widest.max(reach);
+            }
+        }
+        eprintln!(
+            "placements from maps reaching over twice the radius: {from_wide_maps}, widest reach {widest}"
+        );
+        assert!(from_wide_maps > 0, "every contributing map fitted the area");
+    }
+
+    #[test]
     fn request_with_missing_archive_root_is_rejected() {
         let request = WorldSceneRequest {
             probes: vec![SceneProbe {
@@ -2512,5 +2855,124 @@ mod tests {
             .err()
             .expect("request must fail");
         assert!(matches!(error, LoadError::InvalidRequest(_)));
+    }
+
+    /// A built-up area that straddles the boundary between two terrain cell
+    /// groups. The groups hold their own tiles, so the area is coherent only
+    /// when both scopes are loaded.
+    fn boundary_area_request(root: &Path) -> WorldSceneRequest {
+        let scope =
+            |nested: &str| PathBuf::from(format!("{}!{nested}", root.join("levels.rpf").display()));
+        let executable = root.join("game_scarlett_master.exe");
+        let limits = DiscoveryLimits {
+            max_depth: 8,
+            max_archives: 4_096,
+            max_maps: 6_144,
+            max_decoded_bytes: 2 * 1024 * 1024 * 1024,
+            max_support_decoded_bytes: 1024 * 1024 * 1024,
+        };
+        let terrain = |nested: &str| SceneProbe {
+            request: ProbeRequest {
+                archive: scope(nested),
+                at: [2040.0, 1160.0, 4.8],
+                radius: 200.0,
+                executable: Some(executable.clone()),
+                limits,
+                content: lforge_world::ContentSelection::Streamed,
+            },
+            filter: SceneFilter {
+                tiers: vec![MapTier::Hd],
+                terrain: Some(true),
+                ..SceneFilter::default()
+            },
+        };
+        WorldSceneRequest {
+            probes: vec![
+                terrain("levels/americas/map/terrain/n01_e01_n04_e04/n01_e01_n04_e04_metadata.rpf"),
+                terrain("levels/americas/map/terrain/n01_e05_n04_e08/n01_e05_n04_e08_metadata.rpf"),
+            ],
+            archive_root: root.join("levels.rpf"),
+            executable,
+            max_asset_bytes: 64 * 1024 * 1024,
+            max_decoded_bytes: 1024 * 1024 * 1024,
+            texture_root: None,
+            scene_limits: SceneLimits::default(),
+        }
+    }
+
+    /// The world-space box of one mesh: its vertices under the mesh transform.
+    fn world_box(mesh: &lforge_scene::Mesh) -> ([f32; 3], [f32; 3]) {
+        let mut min = [f32::INFINITY; 3];
+        let mut max = [f32::NEG_INFINITY; 3];
+        for primitive in &mesh.primitives {
+            for vertex in &primitive.vertices {
+                let point = mesh
+                    .transform
+                    .transform_point3(glam::Vec3::from_array(vertex.position));
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(point[axis]);
+                    max[axis] = max[axis].max(point[axis]);
+                }
+            }
+        }
+        (min, max)
+    }
+
+    #[test]
+    #[ignore = "requires GTA6_ROOT and the sampled build"]
+    fn the_two_terrain_scopes_of_a_boundary_area_meet_at_the_shared_edge() {
+        let Some(root) = std::env::var_os("GTA6_ROOT").map(PathBuf::from) else {
+            eprintln!("GTA6_ROOT is not set; boundary terrain fixture skipped");
+            return;
+        };
+        let request = boundary_area_request(&root);
+        let loaded = load(&request, &AtomicBool::new(false)).expect("native boundary area");
+        // Both scopes contribute, and neither scope's tiles were taken twice.
+        assert_eq!(loaded.reports.len(), 2);
+        for report in &loaded.reports {
+            assert_eq!(report.status, lforge_world::ProbeStatus::Complete);
+            assert!(
+                report.placements.iter().any(|placement| {
+                    placement.tier == MapTier::Hd && placement.position[0] != 0.0
+                }),
+                "a terrain scope contributed no tile"
+            );
+        }
+        assert_eq!(loaded.counts.duplicate_placements, 0);
+        assert_eq!(loaded.counts.placed, loaded.counts.selected);
+        let positions: Vec<[f32; 3]> = loaded
+            .reports
+            .iter()
+            .flat_map(|report| &report.placements)
+            .filter(|placement| placement.tier == MapTier::Hd)
+            .map(|placement| placement.position)
+            .collect();
+        eprintln!("boundary tiles: {} {positions:?}", positions.len());
+        let mut boxes: Vec<([f32; 3], [f32; 3])> = Vec::new();
+        for mesh in &loaded.scene.meshes {
+            let (min, max) = world_box(mesh);
+            if min[0].is_finite() {
+                boxes.push((min, max));
+            }
+        }
+        let left = boxes
+            .iter()
+            .filter(|(_, max)| max[0] <= 2048.0 + 1e-3)
+            .map(|(_, max)| max[0])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let right = boxes
+            .iter()
+            .filter(|(min, _)| min[0] >= 2048.0 - 1e-3)
+            .map(|(min, _)| min[0])
+            .fold(f32::INFINITY, f32::min);
+        eprintln!("boundary seam: left edge {left} right edge {right}");
+        assert!(
+            left.is_finite() && right.is_finite(),
+            "one side has no geometry"
+        );
+        assert!(
+            (right - left).abs() < 0.5,
+            "the shared edge does not meet: {left} then {right}"
+        );
     }
 }
