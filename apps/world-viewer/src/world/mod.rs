@@ -373,6 +373,13 @@ impl WorldViewer {
             }
         };
 
+        // A set inventory describes the maps of one scope. A new scope gives a
+        // new inventory, so the old one MUST NOT stand in for it.
+        if area.placement_scope != self.area.placement_scope
+            || area.terrain_scope != self.area.terrain_scope
+        {
+            self.choices.clear();
+        }
         self.area = area;
         let generation = self.loads.begin();
         self.cancel_requested = false;
@@ -1273,11 +1280,17 @@ fn text_field(cx: &mut Context<WorldViewer>, text: &str) -> gpui::Entity<TextFie
 /// The content sets the loaded area presents, grouped by stored set name.
 fn set_choices(scene: &WorldScene) -> Vec<SetChoice> {
     let mut maps = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for report in &scene.reports {
         for map in &report.maps {
             let Some(name) = map.content_set else {
                 continue;
             };
+            // Overlapping placement and terrain scopes can decode one map
+            // twice; the identity decides whether it is the same resource.
+            if !seen.insert(map.resource.identity()) {
+                continue;
+            }
             let display = map.resource.display();
             let tail = display.rsplit(['!', '/', '\\']).next().unwrap_or(&display);
             maps.push((
