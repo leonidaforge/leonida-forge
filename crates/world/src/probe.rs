@@ -1601,6 +1601,7 @@ mod tests {
             .expect("clean set probe");
         let damaged = probe(&request(ContentSelection::Sets(vec![AYOKA_DAMAGED_SET])))
             .expect("damaged set probe");
+        let all = probe(&request(ContentSelection::All)).expect("all probe");
 
         // The sampled area holds 114 conditional maps in 31 named sets.
         assert_eq!(base.composition.mode, "streamed");
@@ -1610,6 +1611,17 @@ mod tests {
         assert_eq!(base.composition.content_sets.len(), 31);
         assert_eq!(base.composition.ungrouped_conditional_maps, 0);
         assert_eq!(base.composition.excluded_entities, 18);
+        // The four composition modes this viewer offers, at the same centre.
+        assert_eq!(base.summary.selected_entities, 359);
+        assert_eq!(clean.summary.selected_entities, 366);
+        assert_eq!(clean.composition.maps_selected, 3_025);
+        assert_eq!(clean.composition.excluded_entities, 11);
+        assert_eq!(damaged.summary.selected_entities, 369);
+        assert_eq!(damaged.composition.maps_selected, 3_023);
+        assert_eq!(damaged.composition.excluded_entities, 8);
+        assert_eq!(all.summary.selected_entities, 377);
+        assert_eq!(all.composition.maps_selected, 3_132);
+        assert_eq!(all.composition.excluded_entities, 0);
         // The four maps that declare entity sets reference 123 records, all
         // outside their entity arrays, every one decodes as a `CEntityDef`
         // placement, and no map declares a default set.
