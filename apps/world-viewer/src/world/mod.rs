@@ -504,8 +504,19 @@ impl WorldViewer {
                 } else {
                     String::new()
                 };
+                // The status line survives the render, so the map coverage
+                // belongs here: a budget that stopped short of a scope has to
+                // stay visible.
+                let maps = if summary.maps_decoded < summary.maps_in_scope {
+                    format!(
+                        " · {} of {} maps (budget {})",
+                        summary.maps_decoded, summary.maps_in_scope, summary.map_budget
+                    )
+                } else {
+                    format!(" · {} maps", summary.maps_in_scope)
+                };
                 self.status = format!(
-                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved{assets}{content}{excluded}",
+                    "{partial}{}/{} selected · {} terrain · {} unsupported · {} unresolved{assets}{maps}{content}{excluded}",
                     summary.placed,
                     summary.selected,
                     summary.terrain_instances,
@@ -513,25 +524,13 @@ impl WorldViewer {
                     summary.skipped_unresolved
                 );
                 self.detail = Some(format!(
-                    "{} unique assets · {} meshes · {} materials · {} texture slots · {} vertices · {} triangles{}{}",
+                    "{} unique assets · {} meshes · {} materials · {} texture slots · {} vertices · {} triangles",
                     summary.unique_assets,
                     summary.meshes,
                     summary.materials,
                     summary.texture_slots,
                     summary.vertices,
                     summary.triangles,
-                    format!(
-                        " · {} of {} maps",
-                        summary.maps_decoded, summary.maps_in_scope
-                    ),
-                    if summary.maps_decoded < summary.maps_in_scope {
-                        format!(
-                            " (map budget {}, the rest of the scope is not loaded)",
-                            summary.map_budget
-                        )
-                    } else {
-                        String::new()
-                    }
                 ));
                 self.phase = Phase::Ready;
                 self.image = None;
@@ -1041,8 +1040,11 @@ impl WorldViewer {
             .border_l_1()
             .border_color(rgb(theme::BORDER))
             .child(section("Area"))
-            .child(labeled("Placement metadata scope", &self.placement_scope))
-            .child(labeled("Terrain metadata scope (optional)", &self.terrain_scope))
+            .child(labeled("Placement metadata scopes", &self.placement_scope))
+            .child(labeled(
+                "Terrain metadata scopes (optional)",
+                &self.terrain_scope,
+            ))
             .child(labeled("Center X,Y,Z", &self.area_center))
             .child(
                 div()

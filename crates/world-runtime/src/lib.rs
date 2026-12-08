@@ -2764,17 +2764,21 @@ mod tests {
         let textures = loaded.textures.expect("texture accounting");
         eprintln!("textured lowlands report: {textures:?}");
         assert_eq!(loaded.counts.skipped_asset, 0, "{:?}", loaded.diagnostics);
-        assert_eq!(textures.lookups, 1156);
+        // The twelve dictionary members that now load carry their own
+        // materials, so the fixture covers 135 more references than the
+        // pre-dictionary baseline of 1,156 lookups, 725 unique textures and
+        // 290,940,848 bytes. Every reference still resolves.
+        assert_eq!(textures.lookups, 1291);
         // Six keys are indexed by both a maps store and the terrain store with
         // the same suffix. Their level-0 payloads are byte-identical, so the
         // stores hold one texture and the reference resolves instead of
         // staying ambiguous.
-        assert_eq!(textures.resolved, 1156);
-        assert_eq!(textures.unique, 725);
+        assert_eq!(textures.resolved, 1291);
+        assert_eq!(textures.unique, 820);
         assert_eq!(textures.missing, 0);
         assert_eq!(textures.failed, 0);
         assert_eq!(textures.ambiguous, 0);
-        assert_eq!(textures.bytes, 290_940_848);
+        assert_eq!(textures.bytes, 294_771_568);
         assert!(!textures.limit_hit);
     }
 

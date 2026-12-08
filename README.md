@@ -162,8 +162,11 @@ adds the maps of one named set to the streamed base; a second set can be
 compared by loading it separately. `--map-budget <n>` raises the decoded-map
 cap. The default of 6,144 covers the largest single city scope of the sampled
 installation; the detail line reports how many maps of a scope were decoded, and
-says so when the budget stopped short of the rest. The same typed input is
-available on the CLI:
+says so when the budget stopped short of the rest. A load also has an aggregate
+decoded-byte budget of 1 GiB: a dense area that exceeds it fails with the
+resource that crossed it rather than dropping geometry silently, so a smaller
+radius is the way to inspect the same place. The same typed input is available
+on the CLI:
 
 ```sh
 lforge debug world probe "$GTA6_ROOT/levels.rpf!levels/americas/map/environment/island_01/city/sb1/sb1_metadata.rpf" \
